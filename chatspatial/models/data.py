@@ -2036,9 +2036,7 @@ class CellCommunicationParameters(StrictParameters):
         description=(
             "Gaussian kernel bandwidth, in spatial coordinate units, of a LIANA "
             "spatial graph (li.ut.spatial_neighbors) built for spatial analysis. "
-            "None uses adata.obsp['spatial_connectivities'], and builds it with "
-            "squidpy.gr.spatial_neighbors (Delaunay, radius 200, or 300 above "
-            "3000 observations) when it does not exist."
+            "None uses the existing adata.obsp['spatial_connectivities']."
         ),
     )
     liana_cutoff: float = Field(

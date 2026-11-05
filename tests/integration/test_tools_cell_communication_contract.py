@@ -39,15 +39,11 @@ class DummyCtx:
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_validate_ccc_params_requires_graph_or_coordinates_for_liana_spatial(
+async def test_validate_ccc_params_requires_spatial_connectivity_for_liana_spatial(
     minimal_spatial_adata,
 ):
-    # A missing graph is built from the coordinates; with neither, LIANA+
-    # spatial analysis has nothing to run on.
     adata = minimal_spatial_adata.copy()
     adata.obs["cell_type"] = ["T"] * 30 + ["B"] * 30
-    for key in list(adata.obsm):
-        del adata.obsm[key]
     params = CellCommunicationParameters(
         method="liana",
         species="human",
@@ -55,7 +51,7 @@ async def test_validate_ccc_params_requires_graph_or_coordinates_for_liana_spati
         perform_spatial_analysis=True,
     )
 
-    with pytest.raises(DataNotFoundError, match="spatial_connectivities"):
+    with pytest.raises(DataNotFoundError, match="Spatial connectivity required"):
         await _validate_ccc_params(adata, params, DummyCtx(adata))
 
 

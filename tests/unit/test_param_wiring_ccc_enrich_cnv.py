@@ -139,7 +139,6 @@ async def test_liana_bandwidth_and_cutoff_build_the_graph_bivariate_uses(
     assert "spatial_connectivities" not in adata.obsp
     assert out.statistics["bandwidth"] == 150
     assert out.statistics["cutoff"] == 0.2
-    assert "spatial_graph_built" not in out.statistics
 
 
 @pytest.mark.asyncio
@@ -163,73 +162,18 @@ async def test_liana_without_bandwidth_uses_existing_graph_and_flags_cutoff(
     assert calls["bivariate"]["connectivity_key"] == "spatial_connectivities"
     assert holder["graph"] is existing
     assert "bandwidth" not in out.statistics
-    assert "spatial_graph_built" not in out.statistics
     assert any("liana_cutoff" in w for w in ctx.warnings)
 
 
 @pytest.mark.asyncio
-async def test_liana_without_graph_or_bandwidth_builds_the_squidpy_graph(
-    minimal_spatial_adata, monkeypatch: pytest.MonkeyPatch
-):
-    """Without a graph or liana_bandwidth, the 1.6.0 squidpy graph is built."""
-    adata = _with_cell_types(minimal_spatial_adata)
-    assert "spatial_connectivities" not in adata.obsp
-    calls: dict = {}
-    holder: dict = {}
-    built = sp.identity(adata.n_obs, format="csr")
-
-    def _squidpy_neighbors(data, **kwargs):
-        calls["squidpy_neighbors"] = kwargs
-        data.obsp["spatial_connectivities"] = built
-
-    fake_sq = SimpleNamespace(gr=SimpleNamespace(spatial_neighbors=_squidpy_neighbors))
-    fake_li = _fake_liana(calls, holder)
-    monkeypatch.setattr(
-        ccc,
-        "require",
-        lambda name, *_a, **_k: fake_sq if name == "squidpy" else fake_li,
-    )
-    ctx = _Ctx()
-    params = CellCommunicationParameters(
-        method="liana", species="human", cell_type_key="cell_type"
-    )
-    # Coordinates are enough: validation must not demand a precomputed graph.
-    await ccc._validate_ccc_params(adata, params, ctx)
-
-    out = await ccc._analyze_communication_liana(adata, params, ctx)
-
-    assert "spatial_neighbors" not in calls  # no LIANA kernel graph
-    assert calls["squidpy_neighbors"] == {
-        "spatial_key": "spatial",
-        "coord_type": "generic",
-        "n_neighs": min(30, max(6, adata.n_obs // 100)),
-        "radius": 200,
-        "delaunay": True,
-        "set_diag": False,
-    }
-    assert calls["bivariate"]["connectivity_key"] == "spatial_connectivities"
-    assert holder["graph"] is built
-    assert out.statistics["spatial_graph_built"]["builder"] == (
-        "squidpy.gr.spatial_neighbors"
-    )
-    assert out.statistics["spatial_graph_built"]["radius"] == 200
-    assert "bandwidth" not in out.statistics
-    assert any(
-        "squidpy.gr.spatial_neighbors" in w and "radius 200" in w for w in ctx.warnings
-    )
-
-
-@pytest.mark.asyncio
-async def test_liana_validation_requires_a_graph_or_coordinates(
+async def test_liana_validation_still_requires_a_graph_without_bandwidth(
     minimal_spatial_adata,
 ):
     adata = _with_cell_types(minimal_spatial_adata)
-    for key in list(adata.obsm):
-        del adata.obsm[key]
     params = CellCommunicationParameters(
         method="liana", species="human", cell_type_key="cell_type"
     )
-    with pytest.raises(DataNotFoundError, match="spatial coordinates"):
+    with pytest.raises(DataNotFoundError, match="liana_bandwidth"):
         await ccc._validate_ccc_params(adata, params, _Ctx())
 
 
