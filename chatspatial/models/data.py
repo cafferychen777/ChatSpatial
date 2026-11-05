@@ -1201,6 +1201,42 @@ class IntegrationParameters(StrictParameters):
     align_spatial: bool = True
     reference_batch: Optional[str] = None
 
+    # Classical method strength parameters
+    harmony_theta: float = Field(
+        2.0,
+        ge=0.0,
+        le=10.0,
+        description=(
+            "Diversity penalty. Higher mixes batches more strongly; 0 disables "
+            "the penalty. Harmony only."
+        ),
+    )
+    bbknn_neighbors_within_batch: int = Field(
+        3,
+        ge=1,
+        le=50,
+        description=(
+            "Neighbors taken from each batch per cell, so a cell has this many "
+            "times the batch count neighbors. Raise for large samples. BBKNN only."
+        ),
+    )
+    scanorama_knn: int = Field(
+        20,
+        ge=1,
+        le=100,
+        description="Nearest neighbors used to match cells across batches. Scanorama only.",
+    )
+    scanorama_sigma: float = Field(
+        15.0,
+        gt=0.0,
+        le=100.0,
+        description=(
+            "Gaussian kernel sharpness for smoothing correction vectors. Higher "
+            "makes each cell's correction more local; lower averages over more "
+            "matched cells. Scanorama only."
+        ),
+    )
+
     # Common scvi-tools parameters
     use_gpu: bool = False
     n_epochs: Optional[int] = Field(default=None, gt=0)
