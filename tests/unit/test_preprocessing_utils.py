@@ -1728,3 +1728,91 @@ def test_qc_metrics_ignore_zero_count_spots_in_mito_summary():
     assert np.isfinite(metrics["median_mito_pct"])
     assert np.isfinite(metrics["max_mito_pct"])
     assert metrics["max_mito_pct"] == pytest.approx(50.0)
+
+
+# ---------------------------------------------------------------------------
+# Where adata.raw and layers['counts'] come from
+# ---------------------------------------------------------------------------
+
+
+def _counts_matrix(n_obs: int = 40, n_vars: int = 80) -> np.ndarray:
+    rng = np.random.default_rng(11)
+    return rng.poisson(4, size=(n_obs, n_vars)).astype(np.float32)
+
+
+def _log_of(counts: np.ndarray) -> np.ndarray:
+    totals = counts.sum(axis=1, keepdims=True)
+    return np.log1p(counts / totals * 1e4).astype(np.float32)
+
+
+def _counts_adata(X: np.ndarray) -> AnnData:
+    adata = AnnData(X=X.copy())
+    adata.var_names = [f"g{i}" for i in range(X.shape[1])]
+    adata.obs_names = [f"c{i}" for i in range(X.shape[0])]
+    return adata
+
+
+def _counts_params(normalization: str) -> PreprocessingParameters:
+    return PreprocessingParameters(
+        normalization=normalization,
+        n_hvgs=20,
+        filter_genes_min_cells=1,
+        filter_cells_min_genes=1,
+        remove_mito_genes=False,
+        remove_ribo_genes=False,
+        filter_mito_pct=None,
+        scale=False,
+    )
+
+
+def _dense(matrix) -> np.ndarray:
+    return matrix.toarray() if sp.issparse(matrix) else np.asarray(matrix)
+
+
+@pytest.mark.asyncio
+async def test_log_x_keeps_the_integer_counts_layer_and_raw_reads_it():
+    """X log1p + integer layers['counts'] and no raw: the DLPFC fixture layout."""
+    counts = _counts_matrix()
+    adata = _counts_adata(_log_of(counts))
+    adata.layers["counts"] = counts.copy()
+    ctx = DummyCtx(adata)
+
+    await preprocess_data("log_with_counts", ctx, _counts_params("none"))
+
+    out = ctx.saved_adata
+    assert out is not None
+    np.testing.assert_array_equal(_dense(out.layers["counts"]), counts)
+    np.testing.assert_array_equal(_dense(out.raw.X), counts)
+    assert out.uns["preprocessing"]["counts_source"] == "layers['counts']"
+    assert not any("No integer counts" in w for w in ctx.warnings)
+
+
+@pytest.mark.asyncio
+async def test_count_x_without_layer_fills_raw_and_counts_from_x():
+    counts = _counts_matrix()
+    adata = _counts_adata(counts)
+    ctx = DummyCtx(adata)
+
+    await preprocess_data("counts_only", ctx, _counts_params("log"))
+
+    out = ctx.saved_adata
+    assert out is not None
+    np.testing.assert_array_equal(_dense(out.raw.X), counts)
+    np.testing.assert_array_equal(_dense(out.layers["counts"]), counts)
+    assert out.uns["preprocessing"]["counts_source"] == "raw"
+    assert not any("No integer counts" in w for w in ctx.warnings)
+
+
+@pytest.mark.asyncio
+async def test_log_x_without_any_counts_keeps_x_and_warns():
+    log_x = _log_of(_counts_matrix())
+    adata = _counts_adata(log_x)
+    ctx = DummyCtx(adata)
+
+    await preprocess_data("log_only", ctx, _counts_params("none"))
+
+    out = ctx.saved_adata
+    assert out is not None
+    np.testing.assert_allclose(_dense(out.raw.X), log_x)
+    np.testing.assert_allclose(_dense(out.layers["counts"]), log_x)
+    assert any("No integer counts" in w for w in ctx.warnings)

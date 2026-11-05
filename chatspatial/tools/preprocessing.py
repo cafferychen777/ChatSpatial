@@ -283,26 +283,65 @@ def _zero_non_finite_residuals(adata) -> int:
     return affected
 
 
-def _preserve_raw_counts(adata, params: PreprocessingParameters) -> None:
-    """Freeze raw counts and record the preprocessing input contract."""
+def _holds_integer_counts(matrix: Any) -> bool:
+    """Whether ``matrix`` holds non-negative integer counts."""
+    if matrix is None:
+        return False
+    is_int, has_negatives, _ = check_is_integer_counts(matrix)
+    return bool(is_int and not has_negatives)
+
+
+async def _preserve_raw_counts(
+    adata, params: PreprocessingParameters, ctx: ToolContext
+) -> None:
+    """Freeze raw counts and record the preprocessing input contract.
+
+    ``adata.raw`` and ``layers['counts']`` are where count-based methods
+    (SpaGCN, deconvolution, scVI, pseudobulk tests) read counts after
+    normalization rewrites ``X``. Data that arrives already log-transformed
+    often keeps its counts in ``layers['counts']`` without ``adata.raw``, so
+    ``X`` is not copied over integer counts that already exist: when ``X`` is
+    not counts, an integer ``layers['counts']`` is the source for both.
+    """
     import anndata as ad_module
 
+    existing_layer = adata.layers["counts"] if "counts" in adata.layers else None
+    layer_is_counts = _holds_integer_counts(existing_layer)
+    x_is_counts = _holds_integer_counts(adata.X)
+
     if adata.raw is None:
+        raw_source = existing_layer if layer_is_counts and not x_is_counts else adata.X
         adata.raw = ad_module.AnnData(
-            X=adata.X.copy(),
+            X=raw_source.copy(),
             var=adata.var,
             obs=adata.obs.copy(),
             uns={},
         )
-    if adata.raw is not None and adata.raw.shape == adata.shape:
+    raw_is_counts = _holds_integer_counts(adata.raw.X)
+
+    if layer_is_counts:
+        counts_source = "layers['counts']"
+    elif adata.raw.shape == adata.shape and (raw_is_counts or not x_is_counts):
         adata.layers["counts"] = adata.raw.X
+        counts_source = "raw"
     else:
         adata.layers["counts"] = adata.X.copy()
+        counts_source = "X"
+
+    if not (layer_is_counts or raw_is_counts or x_is_counts):
+        await ctx.warning(
+            "No integer counts were found in adata.X, adata.raw or "
+            "adata.layers['counts'], so adata.raw and layers['counts'] hold the "
+            "input expression, which is not counts. Methods that model counts "
+            "(SpaGCN, deconvolution, scVI, pseudobulk tests) will reject it or "
+            "misread it. Load the raw counts to use them."
+        )
 
     adata.uns["preprocessing"] = {
         "normalization": params.normalization,
         "raw_preserved": True,
         "counts_layer": True,
+        "counts_source": counts_source,
         "n_genes_before_norm": adata.n_vars,
         "gene_annotations": {
             "mt_column": "mt" if "mt" in adata.var.columns else None,
@@ -586,7 +625,7 @@ async def preprocess_data(
         mito_pct_col,
     )
     adata = await _run_scrublet(adata, params, ctx, qc_metrics)
-    _preserve_raw_counts(adata, params)
+    await _preserve_raw_counts(adata, params, ctx)
 
     # Update QC metrics after filtering
     qc_metrics.update(
