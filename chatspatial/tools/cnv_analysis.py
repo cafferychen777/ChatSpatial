@@ -499,6 +499,14 @@ async def infer_cnv(
         result = await _infer_cnv_infercnvpy(data_id, adata, params, ctx)
     else:
         result = _infer_cnv_numbat(data_id, adata, params, ctx)
+        n_missing = int((result.statistics or {}).get("n_cells_missing", 0))
+        if n_missing > 0:
+            await ctx.warning(
+                f"Numbat returned no result for {n_missing} of {adata.n_obs} "
+                "observations (filtered inside Numbat). They have NaN in "
+                "obsm['X_cnv_numbat'] and numbat_p_cnv, and 'unassigned' in "
+                "numbat_clone and numbat_compartment: not analyzed, not 'no CNV'."
+            )
 
     await ctx.set_adata(data_id, adata)
     return result
@@ -980,7 +988,9 @@ def _infer_cnv_numbat(
         iter_suffix = str(_iter_num(clone_post_file))
 
         # 1. Read clone posteriors (cell-level assignments)
-        clone_post = pd.read_csv(clone_post_file, sep="\t")
+        # Read cell barcodes as text: pandas would otherwise turn barcodes
+        # such as "0001" into integers that no longer match obs_names.
+        clone_post = pd.read_csv(clone_post_file, sep="\t", dtype={"cell": str})
 
         # 2. Read genotype matrix (CNV states per segment)
         geno_file = _resolve_numbat_table_path(out_dir, "geno", iter_suffix)
@@ -991,7 +1001,7 @@ def _infer_cnv_numbat(
                 f"Expected output files in: {out_dir}"
             )
 
-        geno = pd.read_csv(geno_file, sep="\t")
+        geno = pd.read_csv(geno_file, sep="\t", dtype={"cell": str})
 
         # 3. Read consensus segments (optional metadata)
         segs_file = _resolve_numbat_table_path(out_dir, "segs_consensus", iter_suffix)

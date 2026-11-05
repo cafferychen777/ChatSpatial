@@ -64,6 +64,7 @@ from ..utils.dependency_manager import require, require_module, validate_r_envir
 from ..utils.exceptions import (
     ChatSpatialError,
     DataCompatibilityError,
+    DataError,
     DataNotFoundError,
     DependencyError,
     ParameterError,
@@ -405,10 +406,20 @@ async def analyze_cell_communication(
         # The backends run on an isolated copy of the subset; results are
         # published on the full dataset.
         subset_mask = _subset_mask(source_adata, params)
+        # Cells without a cell-type label would otherwise form a "nan" group.
+        analysis_mask, n_missing_labels = _exclude_unlabeled(
+            source_adata, params, subset_mask
+        )
+        if n_missing_labels:
+            await ctx.warning(
+                f"Excluded {n_missing_labels} observations with no label in "
+                f"adata.obs['{params.cell_type_key}'] from {params.method}; "
+                "they belong to no cell type."
+            )
         analysis_source = (
             source_adata
-            if subset_mask is None
-            else _subset_for_analysis(source_adata, subset_mask, params)
+            if analysis_mask is None
+            else _subset_for_analysis(source_adata, analysis_mask, params)
         )
 
         # === Method-specific validation ===
@@ -418,16 +429,19 @@ async def analyze_cell_communication(
         # those mutations on a candidate until analysis, metadata, and export
         # have all completed successfully.
         adata = source_adata.copy()
-        analysis_adata = adata if subset_mask is None else analysis_source
+        analysis_adata = adata if analysis_mask is None else analysis_source
 
         # === Run analysis (returns CCCStorage) ===
         storage = await _run_ccc_analysis(analysis_adata, params, ctx)
+        if n_missing_labels:
+            storage.statistics["n_obs_missing_cell_type"] = n_missing_labels
         if subset_mask is not None:
             storage.statistics["subset_key"] = params.subset_key
             storage.statistics["subset_categories"] = list(
                 params.subset_categories or []
             )
-            storage.statistics["n_obs_analyzed"] = int(subset_mask.sum())
+        if analysis_mask is not None:
+            storage.statistics["n_obs_analyzed"] = int(analysis_mask.sum())
             # Per-observation scores cover the subset only; place them in the
             # full observation axis with missing values elsewhere.
             for key in ("spatial_scores", "spatial_pvals"):
@@ -436,7 +450,7 @@ async def analyze_cell_communication(
                     expanded = np.full(
                         (adata.n_obs, values.shape[1]), np.nan, dtype=float
                     )
-                    expanded[subset_mask] = values
+                    expanded[analysis_mask] = values
                     storage.method_data[key] = expanded
 
         # === Extract autocrine loops and integrate into storage ===
@@ -524,7 +538,9 @@ async def analyze_cell_communication(
             top_autocrine_loops=storage.autocrine.top_pairs,
             results_key=method_ccc_key,
             statistics=storage.statistics,
-            n_obs_analyzed=int(subset_mask.sum()) if subset_mask is not None else None,
+            n_obs_analyzed=(
+                int(analysis_mask.sum()) if analysis_mask is not None else None
+            ),
         )
         await ctx.set_adata(data_id, adata)
         return result
@@ -556,6 +572,47 @@ def _subset_mask(
     return mask
 
 
+def _uses_cell_type_labels(params: CellCommunicationParameters) -> bool:
+    """Whether the selected backend groups observations by cell type.
+
+    LIANA's spatial (bivariate) mode scores each observation without groups.
+    """
+    if params.method == "liana":
+        return not params.perform_spatial_analysis
+    return True
+
+
+def _exclude_unlabeled(
+    adata: Any,
+    params: CellCommunicationParameters,
+    subset_mask: Optional[np.ndarray],
+) -> tuple[Optional[np.ndarray], int]:
+    """Combine the subset with the observations that carry a cell-type label.
+
+    Returns the observations to analyze (``None`` for all of them) and the
+    number excluded for a missing (NaN/None/empty) label.
+    """
+    if not _uses_cell_type_labels(params):
+        return subset_mask, 0
+    if params.cell_type_key not in adata.obs.columns:
+        # LIANA without the column runs spatially; the others fail validation.
+        return subset_mask, 0
+    labels = adata.obs[params.cell_type_key]
+    labeled = (labels.notna() & (labels.astype(str).str.strip() != "")).to_numpy()
+    scope = np.ones(adata.n_obs, dtype=bool) if subset_mask is None else subset_mask
+    n_missing = int(np.count_nonzero(scope & ~labeled))
+    if n_missing == 0:
+        return subset_mask, 0
+    if not (scope & labeled).any():
+        where = " in the selected subset" if subset_mask is not None else ""
+        raise DataError(
+            f"No observations{where} have a label in "
+            f"adata.obs['{params.cell_type_key}'] ({n_missing} missing). "
+            f"Annotate cell types before running {params.method}."
+        )
+    return scope & labeled, n_missing
+
+
 def _subset_for_analysis(
     adata: Any, mask: np.ndarray, params: CellCommunicationParameters
 ) -> Any:
@@ -565,6 +622,18 @@ def _subset_for_analysis(
     if key in subset.obs and isinstance(subset.obs[key].dtype, pd.CategoricalDtype):
         subset.obs[key] = subset.obs[key].cat.remove_unused_categories()
     return subset
+
+
+def _reject_pipe_in_labels(adata: Any, params: CellCommunicationParameters) -> None:
+    """Reject labels that would make ``"sender|receiver"`` columns ambiguous."""
+    labels = pd.unique(adata.obs[params.cell_type_key].astype(str))
+    with_pipe = [label for label in labels if "|" in label]
+    if with_pipe:
+        raise ParameterError(
+            f"{params.method} names cell-type pairs 'sender|receiver', so labels "
+            f"in adata.obs['{params.cell_type_key}'] cannot contain '|': "
+            f"{with_pipe[:5]}. Rename these labels and rerun."
+        )
 
 
 async def _validate_ccc_params(
@@ -587,6 +656,7 @@ async def _validate_ccc_params(
 
     elif params.method == "cellphonedb":
         validate_obs_column(adata, params.cell_type_key, "Cell type")
+        _reject_pipe_in_labels(adata, params)
         raw_result = get_raw_data_source(adata, prefer_complete_genes=True)
         if len(raw_result.var_names) < 5000:
             await ctx.warning(
@@ -601,6 +671,8 @@ async def _validate_ccc_params(
 
     elif params.method in ("cellchat_r", "fastccc"):
         validate_obs_column(adata, params.cell_type_key, "Cell type")
+        if params.method == "fastccc":
+            _reject_pipe_in_labels(adata, params)
 
 
 async def _run_ccc_analysis(
@@ -1142,6 +1214,36 @@ def _ensure_fastccc_database_dir(output_dir: str) -> str:
     return str(database_dir)
 
 
+def _cellphonedb_label_codes(labels: Iterable[str]) -> dict[str, str]:
+    """Map cell type labels to neutral codes for CellPhoneDB's text inputs.
+
+    Codes follow the sorted labels, so CellPhoneDB's column order matches the
+    order it would give the labels themselves.
+    """
+    unique_labels = sorted({str(label) for label in labels})
+    width = len(str(max(len(unique_labels) - 1, 0)))
+    return {
+        label: f"celltype{index:0{width}d}" for index, label in enumerate(unique_labels)
+    }
+
+
+def _restore_cellphonedb_labels(table: Any, code_to_label: dict[str, str]) -> Any:
+    """Rename CellPhoneDB label and ``"sender|receiver"`` columns back to labels."""
+    if table is None or not hasattr(table, "columns"):
+        return table
+
+    def _rename(column: Any) -> Any:
+        name = str(column)
+        if name in code_to_label:
+            return code_to_label[name]
+        sender, separator, receiver = name.partition("|")
+        if separator and sender in code_to_label and receiver in code_to_label:
+            return f"{code_to_label[sender]}|{code_to_label[receiver]}"
+        return column
+
+    return table.rename(columns=_rename)
+
+
 async def _analyze_communication_cellphonedb(
     adata: Any, params: CellCommunicationParameters, ctx: "ToolContext"
 ) -> CCCStorage:
@@ -1194,11 +1296,19 @@ async def _analyze_communication_cellphonedb(
         # Check if data is sparse (used for efficient matrix access)
         is_sparse = sp.issparse(adata_for_analysis.X)
 
-        # Prepare meta data
+        # CellPhoneDB reads its text inputs back with pandas type inference,
+        # which turns barcodes such as "0001" into integers that no longer
+        # match the counts header and labels such as "NA" into "nan". Neutral
+        # codes cross the file boundary instead; labels are restored on the
+        # result tables below and barcodes never appear in them.
+        cell_labels = adata_for_analysis.obs[cell_type_col].astype(str).to_numpy()
+        label_codes = _cellphonedb_label_codes(cell_labels)
+        code_to_label = {code: label for label, code in label_codes.items()}
+        cell_codes = [f"cell{i}" for i in range(adata_for_analysis.n_obs)]
         meta_df = pd.DataFrame(
             {
-                "Cell": adata_for_analysis.obs.index,
-                "cell_type": adata_for_analysis.obs[cell_type_col].astype(str),
+                "Cell": cell_codes,
+                "cell_type": [label_codes[label] for label in cell_labels],
             }
         )
 
@@ -1208,7 +1318,7 @@ async def _analyze_communication_cellphonedb(
             and get_spatial_key(adata_for_analysis) is not None
         ):
             microenvs_file = await _create_microenvironments_file(
-                adata_for_analysis, params, ctx
+                adata_for_analysis, params, ctx, label_codes=label_codes
             )
 
         # CellPhoneDB documents debug_seed as a single-threaded testing option
@@ -1216,6 +1326,14 @@ async def _analyze_communication_cellphonedb(
         # Leave it disabled by default and restore the caller's RNG state only
         # when the user explicitly opts into that upstream behavior.
         debug_seed = params.cellphonedb_debug_seed
+        if debug_seed is not None and params.cellphonedb_iterations < 50:
+            # The single-threaded loop debug_seed selects reports progress
+            # with `i % round(iterations / 100)`, a modulo by zero below 50.
+            raise ParameterError(
+                "cellphonedb_debug_seed runs CellPhoneDB single-threaded, which "
+                "needs cellphonedb_iterations of at least 50 "
+                f"(got {params.cellphonedb_iterations})."
+            )
         rng_state = np.random.get_state() if debug_seed is not None else None
 
         # Run CellPhoneDB statistical analysis
@@ -1230,8 +1348,8 @@ async def _analyze_communication_cellphonedb(
                 with open(counts_file, "w", newline="") as f:
                     writer = csv.writer(f, delimiter="\t")
 
-                    # Write header: empty first column + cell names
-                    header = [""] + list(adata_for_analysis.obs_names)
+                    # Write header: empty first column + cell codes
+                    header = [""] + cell_codes
                     writer.writerow(header)
 
                     # Convert to CSC for efficient column access (genes)
@@ -1316,10 +1434,16 @@ async def _analyze_communication_cellphonedb(
                     )
 
                 # Extract results from CellPhoneDB v5 dict format
-                deconvoluted = result.get("deconvoluted")
-                means = result.get("means")
-                pvalues = result.get("pvalues")
-                significant_means = result.get("significant_means")
+                deconvoluted = _restore_cellphonedb_labels(
+                    result.get("deconvoluted"), code_to_label
+                )
+                means = _restore_cellphonedb_labels(result.get("means"), code_to_label)
+                pvalues = _restore_cellphonedb_labels(
+                    result.get("pvalues"), code_to_label
+                )
+                significant_means = _restore_cellphonedb_labels(
+                    result.get("significant_means"), code_to_label
+                )
                 # Results stored in unified CCCStorage.method_data
         finally:
             if rng_state is not None:
@@ -1540,7 +1664,10 @@ async def _analyze_communication_cellphonedb(
 
 
 async def _create_microenvironments_file(
-    adata: Any, params: CellCommunicationParameters, ctx: "ToolContext"
+    adata: Any,
+    params: CellCommunicationParameters,
+    ctx: "ToolContext",
+    label_codes: Optional[dict[str, str]] = None,
 ) -> Optional[str]:
     """Create a caller-owned CellPhoneDB microenvironments file."""
     temp_path: str | None = None
@@ -1634,6 +1761,8 @@ async def _create_microenvironments_file(
             temp_path = temp_file.name
             temp_file.write("cell_type\tmicroenvironment\n")
             for cell_type, microenv in microenvs:
+                if label_codes is not None:
+                    cell_type = label_codes[str(cell_type)]
                 temp_file.write(f"{cell_type}\t{microenv}\n")
 
         return temp_path
@@ -1650,6 +1779,19 @@ async def _create_microenvironments_file(
                 )
         await ctx.warning(f"Failed to create microenvironments file: {e}")
         return None
+
+
+def _cellchat_r_labels(labels: Iterable[str]) -> dict[str, str]:
+    """Map cell type labels to the names passed to CellChat.
+
+    CellChat's ``setIdent`` stops on a label equal to ``"0"``. When any label
+    starts with a digit, every label gets the same ``cluster_`` prefix, which
+    keeps the mapping one-to-one so results can be renamed back.
+    """
+    unique_labels = list(dict.fromkeys(str(label) for label in labels))
+    if any(label[:1].isdigit() for label in unique_labels):
+        return {label: f"cluster_{label}" for label in unique_labels}
+    return {label: label for label in unique_labels}
 
 
 def _analyze_communication_cellchat_r(
@@ -1750,16 +1892,13 @@ def _analyze_communication_cellchat_r(
                 columns=adata.obs_names,
             )
 
-            # Prepare metadata
-            # CellChat doesn't allow labels starting with '0', so add prefix for numeric
-            cell_labels = adata.obs[params.cell_type_key].astype(str).values
-            # Check if any label is '0' or starts with a digit - add 'cluster_' prefix
-            if any(
-                label == "0" or (label and label[0].isdigit()) for label in cell_labels
-            ):
-                cell_labels = [f"cluster_{label}" for label in cell_labels]
+            # Prepare metadata. CellChat rejects the label "0", so labels are
+            # renamed for R and the names CellChat returns are mapped back.
+            cell_labels = adata.obs[params.cell_type_key].astype(str).to_numpy()
+            label_to_r = _cellchat_r_labels(cell_labels)
+            r_to_label = {r_label: label for label, r_label in label_to_r.items()}
             meta_df = pd.DataFrame(
-                {"labels": cell_labels},
+                {"labels": [label_to_r[label] for label in cell_labels]},
                 index=adata.obs_names,
             )
 
@@ -1854,18 +1993,6 @@ def _analyze_communication_cellchat_r(
                 cellchat <- subsetData(cellchat)
                 cellchat <- identifyOverExpressedGenes(cellchat)
                 cellchat <- identifyOverExpressedInteractions(cellchat)
-            """
-            )
-
-            # Project data (optional but recommended)
-            ro.r(
-                """
-                # Project data onto PPI network (optional)
-                tryCatch({
-                    cellchat <- projectData(cellchat, PPI.human)
-                }, error = function(e) {
-                    message("Skipping data projection: ", e$message)
-                })
             """
             )
 
@@ -1980,8 +2107,10 @@ def _analyze_communication_cellchat_r(
             prob_matrix = ro.r("net$prob")
             pval_matrix = ro.r("net$pval")
             lr_axis_names = [str(x) for x in ro.r("dimnames(net$prob)[[3]]")]
-            # Get cell type names for later use
-            cell_type_names = [str(x) for x in ro.r("rownames(net$prob)")]
+            # Report the user's labels, not the names used inside R.
+            cell_type_names = [
+                r_to_label.get(str(x), str(x)) for x in ro.r("rownames(net$prob)")
+            ]
 
             # Convert results to Python objects with explicit type conversion
             lr_pairs_df_py = pd.DataFrame(lr_pairs_df)

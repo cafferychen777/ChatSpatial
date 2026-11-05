@@ -908,6 +908,71 @@ async def test_infer_cnv_numbat_success_parses_outputs_and_writes_metadata(
     assert environment.robjects.local_context_exits == 1
 
 
+@pytest.mark.asyncio
+async def test_infer_cnv_numbat_numeric_barcodes_and_dropped_cells_reach_ctx(
+    minimal_spatial_adata, monkeypatch: pytest.MonkeyPatch, tmp_path
+):
+    """Numbat drops cells it cannot phase; the client is told how many."""
+    adata = minimal_spatial_adata.copy()
+    # Zero-padded numeric barcodes would be read back as integers by pandas.
+    adata.obs_names = [f"{i:04d}" for i in range(adata.n_obs)]
+    adata.obs["cell_type"] = ["L2/3 IT"] * 30 + ["CD4+ T"] * 30
+    adata.uns["numbat_allele_data_raw"] = _numbat_allele_data(adata.obs_names[0])
+    dropped = {"0003", "0010", "0041"}
+
+    def _runner(env: dict):
+        out_dir = env["out_dir"]
+        # Numbat writes the analyzed cells in its own order.
+        analyzed = [c for c in reversed(list(env["cell_barcodes"])) if c not in dropped]
+        p_cnv = [int(c) / 100 for c in analyzed]
+        pd.DataFrame(
+            {
+                "cell": analyzed,
+                "clone_opt": ["c1"] * len(analyzed),
+                "p_cnv": p_cnv,
+                "compartment_opt": ["tumor"] * len(analyzed),
+            }
+        ).to_csv(f"{out_dir}/clone_post_2.tsv", sep="\t", index=False)
+        pd.DataFrame({"cell": analyzed, "seg1": p_cnv}).to_csv(
+            f"{out_dir}/geno_2.tsv", sep="\t", index=False
+        )
+
+    _install_fake_rpy2_stack_with_runner(monkeypatch, _runner)
+    monkeypatch.setattr(cnv, "export_analysis_result", lambda *_a, **_k: [])
+    monkeypatch.setattr(cnv, "store_analysis_metadata", lambda *_a, **_k: None)
+
+    def _mkdtemp(prefix, dir):
+        _ = prefix, dir
+        p = tmp_path / "numbat_out_numeric"
+        p.mkdir(parents=True, exist_ok=True)
+        return str(p)
+
+    monkeypatch.setattr(__import__("tempfile"), "mkdtemp", _mkdtemp)
+    ctx = DummyCtx(adata)
+
+    await cnv.infer_cnv(
+        "d_numeric",
+        ctx,
+        CNVParameters(
+            method="numbat",
+            reference_key="cell_type",
+            reference_categories=["L2/3 IT"],
+        ),
+    )
+
+    out = ctx.committed
+    assert any("no result for 3 of 60" in w for w in ctx.warnings)
+    p_cnv = out.obs["numbat_p_cnv"]
+    for cell in out.obs_names:
+        if cell in dropped:
+            assert np.isnan(p_cnv[cell])
+            assert out.obs.loc[cell, "numbat_clone"] == "unassigned"
+        else:
+            assert p_cnv[cell] == pytest.approx(int(cell) / 100)
+    seg = out.obsm["X_cnv_numbat"][:, 0]
+    np.testing.assert_allclose(seg, p_cnv.to_numpy(), equal_nan=True)
+
+
 def test_infer_cnv_numbat_missing_output_files_preserves_data_error(
     minimal_spatial_adata, monkeypatch: pytest.MonkeyPatch, tmp_path
 ):

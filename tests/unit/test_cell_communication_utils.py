@@ -1643,7 +1643,7 @@ async def test_analyze_communication_cellphonedb_success_with_correction_stats(
         species="human",
         cell_type_key="cell_type",
         cellphonedb_use_microenvironments=False,
-        cellphonedb_iterations=5,
+        cellphonedb_iterations=50,
         cellphonedb_pvalue=0.05,
         cellphonedb_correction_method="fdr_bh",
         cellphonedb_debug_seed=debug_seed,
