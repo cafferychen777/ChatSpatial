@@ -60,6 +60,15 @@ class _ScviSettings(TypedDict):
     use_gpu: bool
 
 
+class _ClassicalSettings(TypedDict, total=False):
+    """Strength arguments of the classical backends, shared with provenance."""
+
+    theta: float
+    neighbors_within_batch: int
+    knn: int
+    sigma: float
+
+
 def _available_obs_key(columns: pd.Index, preferred: str) -> str:
     """Return a deterministic observation-column name without overwriting data."""
     if preferred not in columns:
@@ -468,7 +477,7 @@ def _prepare_classical_integration(combined: ad.AnnData, n_pcs: int) -> ad.AnnDa
     return combined
 
 
-def _integrate_harmony(combined: ad.AnnData, batch_key: str) -> None:
+def _integrate_harmony(combined: ad.AnnData, batch_key: str, theta: float) -> None:
     """Apply Harmony and construct the corrected neighbor graph."""
     harmonypy = require("harmonypy", feature="Harmony integration")
     try:
@@ -476,6 +485,7 @@ def _integrate_harmony(combined: ad.AnnData, batch_key: str) -> None:
             data_mat=combined.obsm["X_pca"],
             meta_data=pd.DataFrame({batch_key: combined.obs[batch_key].values}),
             vars_use=[batch_key],
+            theta=theta,
             max_iter_harmony=10,
             verbose=True,
         )
@@ -490,7 +500,9 @@ def _integrate_harmony(combined: ad.AnnData, batch_key: str) -> None:
         ) from exc
 
 
-def _integrate_scanorama(combined: ad.AnnData, batch_key: str, n_pcs: int) -> None:
+def _integrate_scanorama(
+    combined: ad.AnnData, batch_key: str, n_pcs: int, *, knn: int, sigma: float
+) -> None:
     """Apply the Scanpy wrapper or its row-order-preserving raw fallback."""
     scanorama = require("scanorama", feature="Scanorama integration")
     try:
@@ -502,6 +514,8 @@ def _integrate_scanorama(combined: ad.AnnData, batch_key: str, n_pcs: int) -> No
                 key=batch_key,
                 basis="X_pca",
                 adjusted_basis="X_scanorama",
+                knn=knn,
+                sigma=sigma,
             )
         else:
             batch_indices = [
@@ -510,7 +524,9 @@ def _integrate_scanorama(combined: ad.AnnData, batch_key: str, n_pcs: int) -> No
             ]
             datasets = [combined[index].X for index in batch_indices]
             genes = [combined[index].var_names.tolist() for index in batch_indices]
-            integrated, _ = scanorama.integrate(datasets, genes, dimred=n_pcs)
+            integrated, _ = scanorama.integrate(
+                datasets, genes, dimred=n_pcs, knn=knn, sigma=sigma
+            )
             combined.obsm["X_scanorama"] = _reassemble_scanorama_embeddings(
                 batch_indices, integrated, combined.n_obs
             )
@@ -521,21 +537,46 @@ def _integrate_scanorama(combined: ad.AnnData, batch_key: str, n_pcs: int) -> No
         ) from exc
 
 
+def _classical_method_settings(
+    method: str, params: IntegrationParameters | None
+) -> _ClassicalSettings:
+    """Return the backend strength arguments of one classical method."""
+    settings = params if params is not None else IntegrationParameters()
+    if method == "harmony":
+        return {"theta": settings.harmony_theta}
+    if method == "bbknn":
+        return {"neighbors_within_batch": settings.bbknn_neighbors_within_batch}
+    if method == "scanorama":
+        return {"knn": settings.scanorama_knn, "sigma": settings.scanorama_sigma}
+    return {}
+
+
 def _apply_classical_batch_correction(
     combined: ad.AnnData,
     *,
     method: str,
     batch_key: str,
     n_pcs: int,
+    settings: _ClassicalSettings,
 ) -> None:
     """Dispatch one classical integration backend."""
     if method == "harmony":
-        _integrate_harmony(combined, batch_key)
+        _integrate_harmony(combined, batch_key, theta=settings["theta"])
     elif method == "bbknn":
         bbknn = require("bbknn", feature="BBKNN integration")
-        bbknn.bbknn(combined, batch_key=batch_key, neighbors_within_batch=3)
+        bbknn.bbknn(
+            combined,
+            batch_key=batch_key,
+            neighbors_within_batch=settings["neighbors_within_batch"],
+        )
     elif method == "scanorama":
-        _integrate_scanorama(combined, batch_key, n_pcs)
+        _integrate_scanorama(
+            combined,
+            batch_key,
+            n_pcs,
+            knn=settings["knn"],
+            sigma=settings["sigma"],
+        )
     else:
         logger.warning(
             "Integration method '%s' not recognized. Using uncorrected PCA embedding.",
@@ -654,11 +695,13 @@ def integrate_multiple_samples(
 
     combined = _prepare_classical_integration(combined, n_pcs)
 
+    method_settings = _classical_method_settings(method, params)
     _apply_classical_batch_correction(
         combined,
         method=method,
         batch_key=batch_key,
         n_pcs=n_pcs,
+        settings=method_settings,
     )
     sc.tl.umap(combined)
     _store_integration_metadata(
@@ -669,6 +712,7 @@ def integrate_multiple_samples(
             "batch_key": batch_key,
             "n_pcs": n_pcs,
             "n_batches": int(combined.obs[batch_key].nunique()),
+            **method_settings,
         },
         results_keys=_integration_results_keys(combined, method),
     )

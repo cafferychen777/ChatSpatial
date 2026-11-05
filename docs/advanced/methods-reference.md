@@ -546,6 +546,10 @@ Batch integration.
 | `method` | `harmony` | `harmony`, `bbknn`, `scanorama`, `scvi` |
 | `batch_key` | `batch` | Batch column |
 | `batch_correction` | True | False concatenates the samples without correction |
+| `harmony_theta` | 2.0 | Harmony diversity penalty (0–10); higher mixes batches more strongly |
+| `bbknn_neighbors_within_batch` | 3 | BBKNN neighbors per batch for each cell (1–50) |
+| `scanorama_knn` | 20 | Scanorama neighbors for matching cells across batches (1–100) |
+| `scanorama_sigma` | 15.0 | Scanorama kernel sharpness for smoothing corrections (0–100) |
 
 With `batch_correction=false`, the samples are pooled without batch correction
 and need not be preprocessed: the pooled dataset keeps the genes present in

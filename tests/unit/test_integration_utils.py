@@ -658,8 +658,9 @@ def test_integrate_multiple_samples_scanorama_wrapper_path_uses_x_scanorama(
     captured: dict[str, object] = {}
     _install_classical_integration_mocks(monkeypatch, captured)
 
-    def _scanorama_integrate(combined, key, basis, adjusted_basis):
+    def _scanorama_integrate(combined, key, basis, adjusted_basis, knn, sigma):
         del key, basis
+        captured["scanorama"] = {"knn": knn, "sigma": sigma}
         _set_obsm(
             combined, adjusted_basis, np.zeros((combined.n_obs, 2), dtype=np.float32)
         )
@@ -672,6 +673,7 @@ def test_integrate_multiple_samples_scanorama_wrapper_path_uses_x_scanorama(
 
     assert out.n_obs == adata.n_obs
     assert "X_scanorama" in out.obsm
+    assert captured["scanorama"] == {"knn": 20, "sigma": 15.0}
     assert captured["analysis_name"] == "integration_scanorama"
     assert captured["results_keys"] == {"obsm": ["X_scanorama"]}
     assert captured["neighbors"][0]["use_rep"] == "X_scanorama"
@@ -1013,16 +1015,30 @@ def test_integrate_multiple_samples_scanorama_raw_fallback_path(
     monkeypatch.setattr(sce, "pp", SimpleNamespace(), raising=False)
 
     fake_scanorama = ModuleType("scanorama")
-    fake_scanorama.integrate = lambda datasets, genes_list, dimred=100: (
-        [np.zeros((ds.shape[0], 3), dtype=np.float32) for ds in datasets],
-        genes_list[0],
-    )
+
+    def _integrate(datasets, genes_list, dimred=100, knn=20, sigma=15):
+        captured["scanorama"] = {"dimred": dimred, "knn": knn, "sigma": sigma}
+        return (
+            [np.zeros((ds.shape[0], 3), dtype=np.float32) for ds in datasets],
+            genes_list[0],
+        )
+
+    fake_scanorama.integrate = _integrate
     monkeypatch.setitem(__import__("sys").modules, "scanorama", fake_scanorama)
 
+    from chatspatial.models.data import IntegrationParameters
+
     out = integrate_multiple_samples(
-        adata, method="scanorama", batch_key="batch", n_pcs=3
+        adata,
+        method="scanorama",
+        batch_key="batch",
+        n_pcs=3,
+        params=IntegrationParameters(
+            method="scanorama", scanorama_knn=7, scanorama_sigma=4.0
+        ),
     )
     assert "X_scanorama" in out.obsm
+    assert captured["scanorama"] == {"dimred": 3, "knn": 7, "sigma": 4.0}
     assert captured["neighbors"][0]["use_rep"] == "X_scanorama"
 
 
