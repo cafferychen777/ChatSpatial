@@ -653,14 +653,17 @@ async def _validate_ccc_params(
 ) -> None:
     """Validate CCC parameters before analysis."""
     if params.method == "liana":
+        # Without a precomputed graph, the analysis builds one from the
+        # coordinates (squidpy, or LIANA's kernel when liana_bandwidth is set).
         if (
             params.perform_spatial_analysis
-            and params.liana_bandwidth is None
             and "spatial_connectivities" not in adata.obsp
+            and get_spatial_key(adata) is None
         ):
             raise DataNotFoundError(
-                "Spatial connectivity required. Run sq.gr.spatial_neighbors() first, "
-                "or set liana_bandwidth to build a LIANA Gaussian-kernel graph."
+                "LIANA+ spatial analysis needs adata.obsp['spatial_connectivities'] "
+                "or spatial coordinates in adata.obsm to build a graph from "
+                "(set liana_bandwidth for a LIANA Gaussian-kernel graph)."
             )
         validate_obs_column(adata, params.cell_type_key, "Cell type")
         if params.species == "mouse" and params.liana_resource == "consensus":
@@ -829,6 +832,7 @@ async def _analyze_communication_liana(
     li = require("liana", ctx, feature="LIANA+ cell communication analysis")
 
     connectivity_key = "spatial_connectivities"
+    graph_info: Optional[dict[str, Any]] = None
     try:
         if params.perform_spatial_analysis and params.liana_bandwidth is not None:
             # liana_bandwidth and liana_cutoff are the arguments of LIANA's own
@@ -849,13 +853,15 @@ async def _analyze_communication_liana(
                 inplace=False,
             )
             connectivity_key = _LIANA_CONNECTIVITY_KEY
-        elif params.perform_spatial_analysis and (
-            "liana_cutoff" in params.model_fields_set
-        ):
-            await ctx.warning(
-                "liana_cutoff applies only to the graph built from liana_bandwidth; "
-                "the existing adata.obsp['spatial_connectivities'] was used as is."
-            )
+        elif params.perform_spatial_analysis:
+            if "spatial_connectivities" not in adata.obsp:
+                graph_info = await _build_default_liana_graph(adata, ctx)
+            if "liana_cutoff" in params.model_fields_set:
+                await ctx.warning(
+                    "liana_cutoff applies only to the graph built from "
+                    "liana_bandwidth; adata.obsp['spatial_connectivities'] was "
+                    "used as is."
+                )
 
         if not params.species:
             raise ParameterError(
@@ -869,9 +875,12 @@ async def _analyze_communication_liana(
         if has_clusters and not params.perform_spatial_analysis:
             return _run_liana_cluster_analysis(adata, params, ctx, li)
         else:
-            return _run_liana_spatial_analysis(
+            storage = _run_liana_spatial_analysis(
                 adata, params, ctx, li, connectivity_key=connectivity_key
             )
+            if graph_info is not None:
+                storage.statistics["spatial_graph_built"] = graph_info
+            return storage
 
     except ChatSpatialError:
         raise
@@ -879,6 +888,52 @@ async def _analyze_communication_liana(
         raise ProcessingError(f"LIANA+ analysis failed: {e}") from e
     finally:
         adata.obsp.pop(_LIANA_CONNECTIVITY_KEY, None)
+
+
+async def _build_default_liana_graph(adata: Any, ctx: "ToolContext") -> dict:
+    """Build the squidpy spatial graph LIANA+ uses when none exists.
+
+    This is the graph ChatSpatial 1.6.0 built for LIANA+ spatial analysis
+    without a precomputed ``spatial_connectivities``: a Delaunay graph whose
+    edges are pruned at a radius of 200 coordinate units (300 above 3000
+    observations). It is written to ``adata.obsp['spatial_connectivities']``
+    like any squidpy graph. Setting ``liana_bandwidth`` uses LIANA's own
+    Gaussian-kernel graph instead.
+
+    Returns:
+        The settings of the graph that was built, for the result statistics.
+    """
+    spatial_key = get_spatial_key(adata)
+    if spatial_key is None:
+        raise DataNotFoundError(
+            "LIANA+ spatial analysis needs spatial coordinates in adata.obsm to "
+            "build a spatial graph."
+        )
+    sq = require("squidpy", ctx, feature="LIANA+ spatial neighbor graph")
+    graph_info = {
+        "builder": "squidpy.gr.spatial_neighbors",
+        "coord_type": "generic",
+        "delaunay": True,
+        "radius": 300 if adata.n_obs > 3000 else 200,
+        "n_neighs": min(30, max(6, adata.n_obs // 100)),
+        "spatial_key": spatial_key,
+    }
+    sq.gr.spatial_neighbors(
+        adata,
+        spatial_key=spatial_key,
+        coord_type="generic",
+        n_neighs=graph_info["n_neighs"],
+        radius=graph_info["radius"],
+        delaunay=True,
+        set_diag=False,
+    )
+    await ctx.warning(
+        "No adata.obsp['spatial_connectivities'] was found, so LIANA+ built one "
+        "with squidpy.gr.spatial_neighbors (Delaunay graph, edges pruned at "
+        f"radius {graph_info['radius']} in coordinate units). Set "
+        "liana_bandwidth to use a LIANA Gaussian-kernel graph instead."
+    )
+    return graph_info
 
 
 def _get_liana_resource_name(species: str, resource_preference: str) -> str:

@@ -306,18 +306,22 @@ def test_integrate_autocrine_detection_filters_liana_by_significance():
 
 
 @pytest.mark.asyncio
-async def test_validate_ccc_params_requires_spatial_connectivity_for_liana(
+async def test_validate_ccc_params_requires_graph_or_coordinates_for_liana(
     minimal_spatial_adata,
 ):
+    # A missing graph is built from the coordinates; with neither, LIANA+
+    # spatial analysis has nothing to run on.
     adata = minimal_spatial_adata.copy()
     adata.obs["cell_type"] = pd.Categorical(["T"] * adata.n_obs)
+    for key in list(adata.obsm):
+        del adata.obsm[key]
     params = CellCommunicationParameters(
         method="liana",
         species="human",
         cell_type_key="cell_type",
         perform_spatial_analysis=True,
     )
-    with pytest.raises(DataNotFoundError, match="Spatial connectivity required"):
+    with pytest.raises(DataNotFoundError, match="spatial_connectivities"):
         await ccc._validate_ccc_params(adata, params, DummyCtx())
 
 
