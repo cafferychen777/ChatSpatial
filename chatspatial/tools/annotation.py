@@ -213,6 +213,49 @@ def _store_confidence_if_available(
     return True
 
 
+def _require_nonnegative(matrix: Any, *, method: str, role: str) -> None:
+    """Reject expression with negative values before it reaches ``method``.
+
+    Negative values mean Pearson residuals, SCTransform residuals or scaled
+    data. These describe how far a gene departs from its own mean, not how
+    much of it a cell holds, so comparing them with log-expression of another
+    dataset gives meaningless correlations and mappings.
+    """
+    values = matrix.data if sparse.issparse(matrix) else np.asarray(matrix)
+    if values.size == 0 or float(np.min(values)) >= 0:
+        return
+    raise DataError(
+        f"{method} needs non-negative log-normalized expression for the {role} "
+        "data, but no raw counts were found and the expression contains negative "
+        "values (Pearson residuals, SCTransform residuals or scaled data). Load "
+        f"the unprocessed {role} data and run preprocess_data, which keeps the "
+        "counts in adata.raw, or store the raw counts in adata.layers['counts']."
+    )
+
+
+async def _log_normalized_expression(
+    adata: "ad.AnnData",
+    ctx: "ToolContext",
+    *,
+    method: str,
+    role: str,
+) -> tuple["ad.AnnData", str]:
+    """Return log-normalized expression of every measured gene.
+
+    Reference-based methods compare a query with a reference, so both must be
+    on one scale. preprocess_data leaves adata.X in the representation that
+    was requested (Pearson residuals by default, possibly scaled, possibly a
+    highly variable subset) and keeps the counts in adata.raw. Rebuilding each
+    dataset from its counts with the same normalize_total(1e4) + log1p puts
+    the two on one scale and keeps the complete gene set. Data without counts
+    is used as is, provided it is non-negative.
+    """
+    view, source = build_log_normalized_view(adata, complete_genes=True)
+    _require_nonnegative(view.X, method=method, role=role)
+    await ensure_unique_var_names_async(view, ctx, f"{role} data")
+    return view, source
+
+
 async def _annotate_with_singler(
     adata: "ad.AnnData",
     params: AnnotationParameters,
@@ -256,10 +299,7 @@ async def _annotate_with_singler(
             )
             test_mat = np.log1p(test_mat)
         elif raw_result.has_negatives:
-            await ctx.warning(
-                "Data contains negative values (likely scaled). "
-                "Skipping log1p to avoid NaN for SingleR."
-            )
+            _require_nonnegative(test_mat, method="SingleR", role="query")
         elif "log1p" not in adata.uns:
             await ctx.warning(
                 "Data may not be log-normalized. Applying log1p for SingleR..."
@@ -318,20 +358,26 @@ async def _annotate_with_singler(
             # Update test_features after fixing
             test_features = [str(x) for x in adata.var_names]
 
-        # Get reference expression matrix
+        # Reference expression. adata.X of a preprocessed reference holds
+        # Pearson residuals by default, which rank genes by their departure
+        # from their own mean, while the query ranks genes by abundance. Build
+        # the reference from its counts instead, over all measured genes.
+        # adata.uns["log1p"] describes adata.X only, so it is consulted only
+        # when the expression actually comes from adata.X.
         if "X_normalized" in reference_adata.layers:
             ref_mat = reference_adata.layers["X_normalized"]
+            ref_features = [str(x) for x in reference_adata.var_names]
+            _require_nonnegative(ref_mat, method="SingleR", role="reference")
+            needs_log1p = "log1p" not in reference_adata.uns
         else:
-            ref_mat = reference_adata.X
-
-        # Ensure log-normalization for reference (skip if negatives present)
-        ref_min = ref_mat.min() if hasattr(ref_mat, "min") else np.min(ref_mat)
-        if ref_min < 0:
-            await ctx.warning(
-                "Reference data contains negative values (likely scaled). "
-                "Skipping log1p to avoid NaN for SingleR."
+            ref_view, ref_source = await _log_normalized_expression(
+                reference_adata, ctx, method="SingleR", role="reference"
             )
-        elif "log1p" not in reference_adata.uns:
+            ref_mat = ref_view.X
+            ref_features = [str(x) for x in ref_view.var_names]
+            needs_log1p = ref_source == "current" and "log1p" not in reference_adata.uns
+
+        if needs_log1p:
             await ctx.warning(
                 "Reference data may not be log-normalized. Applying log1p..."
             )
@@ -339,7 +385,6 @@ async def _annotate_with_singler(
 
         # Transpose for SingleR (genes x cells)
         ref_mat = ref_mat.T
-        ref_features = [str(x) for x in reference_adata.var_names]
 
         # Check gene overlap
         common_genes = find_common_genes(test_features, ref_features)
@@ -479,18 +524,36 @@ async def _annotate_with_singler(
 async def _prepare_tangram_spatial_data(
     adata: "ad.AnnData", ctx: "ToolContext"
 ) -> "ad.AnnData":
-    """Use raw expression when available while retaining spatial coordinates."""
-    if adata.raw is None:
-        await ctx.warning(
-            "Raw data not available - may have gene name mismatches with reference"
-        )
-        return adata
+    """Log-normalized spatial expression of every gene, with the coordinates.
 
-    spatial_data = adata.raw.to_adata()
+    The complete gene set (adata.raw) keeps the overlap with the reference as
+    large as possible; the log-normalization puts it on the reference's scale.
+    """
+    spatial_data, _source = await _log_normalized_expression(
+        adata, ctx, method="Tangram", role="spatial"
+    )
     spatial_key = get_spatial_key(adata)
     if spatial_key:
         spatial_data.obsm[spatial_key] = adata.obsm[spatial_key].copy()
     return spatial_data
+
+
+def _rna_count_density(adata: "ad.AnnData") -> Optional[np.ndarray]:
+    """Share of all RNA molecules held by each observation, from the counts.
+
+    Tangram's rna_count_based prior assumes density is proportional to the
+    number of RNA molecules. pp_adatas sums whatever adata_sp.X holds, which
+    after log-normalization is nearly flat, so the prior is computed from the
+    counts here. Returns None when no counts are available.
+    """
+    source = get_raw_data_source(adata, prefer_complete_genes=True)
+    if not source.is_integer_counts:
+        return None
+    totals = np.asarray(source.X.sum(axis=1), dtype=np.float64).ravel()
+    grand_total = totals.sum()
+    if grand_total <= 0:
+        return None
+    return totals / grand_total
 
 
 def _resolve_tangram_training_genes(
@@ -659,6 +722,55 @@ async def _process_tangram_predictions(
     return cell_types, counts, confidence
 
 
+# Tangram's own default for map_cells_to_space and project_genes. The mapping
+# arguments never override it, so the cluster profiles used to project genes
+# are built the way the mapping built them.
+_TANGRAM_CLUSTER_SCALE = True
+
+
+def _project_overlap_genes(
+    tg: Any,
+    ad_map: "ad.AnnData",
+    adata_sc: "ad.AnnData",
+    *,
+    cluster_label: str | None,
+) -> "ad.AnnData":
+    """tangram.project_genes restricted to the genes validation compares.
+
+    compare_spatial_geneexp reads only ``uns["overlap_genes"]``, but
+    project_genes densifies the whole reference (cells x all genes) and
+    projects every gene. This repeats its steps on the overlap genes and
+    keeps the reference sparse, so validation alone costs a fraction of a
+    full projection and gives the same scores.
+    """
+    import anndata as ad_module
+
+    # The same in-place steps project_genes applies; pp_adatas already did
+    # them on this copy, so they change nothing but keep the two paths equal.
+    adata_sc.var.index = [g.lower() for g in adata_sc.var.index]
+    adata_sc.var_names_make_unique()
+    subset = adata_sc[:, list(adata_sc.uns["overlap_genes"])].copy()
+    sc.pp.filter_genes(subset, min_cells=1)
+    if cluster_label:
+        subset = tg.adata_to_cluster_expression(
+            subset, cluster_label, scale=_TANGRAM_CLUSTER_SCALE
+        )
+    if not ad_map.obs.index.equals(subset.obs.index):
+        raise ValueError("The two AnnDatas need to have same `obs` index.")
+
+    mapping = np.asarray(ad_map.X)  # reference rows x spots
+    if sparse.issparse(subset.X):
+        projected = np.asarray((subset.X.T @ mapping).T)
+    else:
+        projected = mapping.T @ np.asarray(subset.X)
+    adata_ge = ad_module.AnnData(
+        X=projected, obs=ad_map.var, var=subset.var, uns=subset.uns
+    )
+    training_genes = ad_map.uns["train_genes_df"].index.values
+    adata_ge.var["is_training"] = adata_ge.var.index.isin(training_genes)
+    return adata_ge
+
+
 def _transfer_tangram_outputs(
     source: "ad.AnnData",
     destination: "ad.AnnData",
@@ -667,12 +779,16 @@ def _transfer_tangram_outputs(
     confidence_key: str,
     prediction_key: str,
 ) -> None:
-    """Transfer parametrized Tangram outputs from a raw-data workspace."""
+    """Transfer parametrized Tangram outputs from the log-normalized workspace."""
     if source is destination:
         return
     for obs_key in (output_key, confidence_key):
         if obs_key in source.obs:
             destination.obs[obs_key] = source.obs[obs_key]
+    if "tangram_validation_scores" in source.uns:
+        destination.uns["tangram_validation_scores"] = source.uns[
+            "tangram_validation_scores"
+        ]
     if "tangram_ct_pred" in source.obsm:
         destination.obsm[prediction_key] = source.obsm["tangram_ct_pred"]
     if "tangram_gene_predictions" in source.obsm:
@@ -699,22 +815,24 @@ async def _annotate_with_tangram(
     if reference_adata is None:
         raise ParameterError("Tangram requires reference_data_id parameter.")
 
-    # Use reference single-cell data (passed from main function via ctx.get_adata())
-    adata_sc_original = reference_adata
+    # Training genes come from the reference's highly variable genes, which
+    # are recorded on the reference itself rather than on its counts.
+    training_genes = _resolve_tangram_training_genes(reference_adata, params)
+
+    # Tangram compares the two datasets gene by gene, so both must be on one
+    # scale. Each is rebuilt from its counts with the same log-normalization;
+    # these are copies, so pp_adatas cannot alter the stored datasets.
     adata_sp = await _prepare_tangram_spatial_data(adata, ctx)
-
-    # Handle duplicate gene names
-    await ensure_unique_var_names_async(adata_sc_original, ctx, "reference data")
-    await ensure_unique_var_names_async(adata_sp, ctx, "spatial data")
-
-    training_genes = _resolve_tangram_training_genes(adata_sc_original, params)
-
-    # Memory optimization: Use shallow copy (~99% memory savings)
-    # Tangram's pp_adatas only adds to uns (training_genes), doesn't modify X
-    adata_sc = shallow_copy_adata(adata_sc_original)
+    adata_sc, _reference_source = await _log_normalized_expression(
+        reference_adata, ctx, method="Tangram", role="reference"
+    )
 
     # Preprocess data for Tangram
     tg.pp_adatas(adata_sc, adata_sp, genes=training_genes)
+    if params.tangram_density_prior == "rna_count_based":
+        density = _rna_count_density(adata)
+        if density is not None:
+            adata_sp.obs["rna_count_based_density"] = density
 
     annotation_col, cluster_label = await _resolve_tangram_annotation_column(
         adata_sc, params, ctx
@@ -743,21 +861,43 @@ async def _annotate_with_tangram(
             f"Tangram mapping completed but score extraction failed: {score_error}"
         ) from score_error
 
-    # Compute validation metrics if requested
-    if params.tangram_compute_validation:
+    # Validation compares the genes Tangram projects onto space with the
+    # measured ones, so it needs project_genes' output, not the mapping.
+    # In clusters mode the mapping rows are clusters, and project_genes must
+    # average the reference by the same cluster label to match them.
+    # project_genes densifies the whole reference and projects every gene, so
+    # it runs only when the user asked for the projected genes; validation
+    # alone projects just the genes it compares.
+    if params.tangram_compute_validation or params.tangram_project_genes:
+        ad_ge = None
+        projection_label = cluster_label if params.tangram_mode == "clusters" else None
         try:
-            scores = tg.compare_spatial_geneexp(ad_map, adata_sp)
-            adata_sp.uns["tangram_validation_scores"] = scores
-        except Exception as val_error:
-            await ctx.warning(f"Could not compute validation metrics: {val_error}")
-
-    # Project genes if requested
-    if params.tangram_project_genes:
-        try:
-            ad_ge = tg.project_genes(ad_map, adata_sc)
-            adata_sp.obsm["tangram_gene_predictions"] = ad_ge.X
+            if params.tangram_project_genes:
+                ad_ge = tg.project_genes(
+                    ad_map,
+                    adata_sc,
+                    cluster_label=projection_label,
+                    scale=_TANGRAM_CLUSTER_SCALE,
+                )
+            else:
+                ad_ge = _project_overlap_genes(
+                    tg, ad_map, adata_sc, cluster_label=projection_label
+                )
         except Exception as gene_error:
             await ctx.warning(f"Could not project genes: {gene_error}")
+            if params.tangram_compute_validation:
+                await ctx.warning(
+                    "Could not compute validation metrics: they compare the "
+                    "projected genes, and gene projection failed."
+                )
+        if ad_ge is not None and params.tangram_project_genes:
+            adata_sp.obsm["tangram_gene_predictions"] = ad_ge.X
+        if ad_ge is not None and params.tangram_compute_validation:
+            try:
+                scores = tg.compare_spatial_geneexp(ad_ge, adata_sp, adata_sc)
+                adata_sp.uns["tangram_validation_scores"] = scores
+            except Exception as val_error:
+                await ctx.warning(f"Could not compute validation metrics: {val_error}")
 
     # Projecting annotations is the core output step, not an optional enhancement.
     try:

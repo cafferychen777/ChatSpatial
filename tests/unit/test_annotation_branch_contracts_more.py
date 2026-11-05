@@ -1495,7 +1495,16 @@ async def test_tangram_stores_validation_scores_on_success(
     fake_tg.map_cells_to_space = lambda *_a, **_k: SimpleNamespace(
         uns={"training_history": {"main_loss": [1.0]}}
     )
-    fake_tg.compare_spatial_geneexp = lambda *_a, **_k: {"pearson": 0.9}
+    # Validation alone projects only the compared genes, never all of them.
+    projected = SimpleNamespace(X=np.zeros((adata.n_obs, 1)))
+    fake_tg.project_genes = lambda *_a, **_k: pytest.fail("full projection ran")
+    monkeypatch.setattr(ann, "_project_overlap_genes", lambda *_a, **_k: projected)
+
+    def _compare(adata_ge, _adata_sp, *_a, **_k):
+        assert adata_ge is projected
+        return {"pearson": 0.9}
+
+    fake_tg.compare_spatial_geneexp = _compare
     fake_tg.project_cell_annotations = (
         lambda _ad_map, adata_sp, annotation: adata_sp.obsm.__setitem__(
             "tangram_ct_pred",
