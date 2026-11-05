@@ -18,6 +18,7 @@ from scipy import stats
 from ..models.analysis import EnrichmentResult
 from ..utils.adata_utils import (
     build_log_normalized_view,
+    build_nonnegative_log_view,
     get_raw_data_source,
     storage_safe_key,
     store_analysis_metadata,
@@ -815,16 +816,31 @@ def perform_gsea(
                 # Binary comparison: Use Signal-to-Noise Ratio (GSEA default)
                 # S2N = (μ1 - μ2) / (σ1 + σ2)
                 # This captures both differential expression AND expression stability
-                group1_mask = adata.obs[group_key] == groups[0]
-                group2_mask = adata.obs[group_key] == groups[1]
+                group1_mask = (adata.obs[group_key] == groups[0]).to_numpy()
+                group2_mask = (adata.obs[group_key] == groups[1]).to_numpy()
+
+                # S2N compares expression levels between groups (Subramanian
+                # et al. 2005 rank a normalized expression dataset). The counts
+                # in adata.raw are not normalized for sequencing depth, so a
+                # group sequenced more deeply would rank every gene up. Use
+                # log-normalized expression, as for the scanpy rank tests.
+                expression, _expression_source = build_nonnegative_log_view(
+                    adata, feature="GSEA signal-to-noise ranking"
+                )
+                X_expr = expression.X
+                var_names = expression.var_names
 
                 # Compute means
-                mean1 = np.array(X[group1_mask, :].mean(axis=0)).flatten()
-                mean2 = np.array(X[group2_mask, :].mean(axis=0)).flatten()
+                mean1 = np.array(X_expr[group1_mask, :].mean(axis=0)).flatten()
+                mean2 = np.array(X_expr[group2_mask, :].mean(axis=0)).flatten()
 
                 # Compute standard deviations (sparse-compatible)
-                std1 = _compute_std_sparse_compatible(X[group1_mask, :], axis=0, ddof=1)
-                std2 = _compute_std_sparse_compatible(X[group2_mask, :], axis=0, ddof=1)
+                std1 = _compute_std_sparse_compatible(
+                    X_expr[group1_mask, :], axis=0, ddof=1
+                )
+                std2 = _compute_std_sparse_compatible(
+                    X_expr[group2_mask, :], axis=0, ddof=1
+                )
 
                 # Apply minimum std threshold (GSEA standard: 0.2 * |mean|)
                 # This prevents division by zero and reduces noise from low-variance genes
@@ -1775,8 +1791,19 @@ async def _perform_spatial_enrichment_on_adata(
     else:
         gene_sets_dict = gene_sets
 
+    # EnrichMap reads adata.X as expression: each signature is a weighted mean
+    # whose weights are the genes' coefficients of variation (std / mean). On
+    # the default Pearson residuals every mean sits near zero, so the weights
+    # explode and change sign at random. Score a log-normalized view of the
+    # counts and copy the scores back.
+    expression, _expression_source = build_nonnegative_log_view(
+        adata, feature="EnrichMap spatial enrichment", complete_genes=True
+    )
+    for key in adata.obsm:
+        expression.obsm[key] = adata.obsm[key]
+
     # Validate gene sets with format conversion
-    available_genes = set(adata.var_names)
+    available_genes = set(expression.var_names)
     matcher = _GeneNameMatcher(available_genes, species)
     validated_gene_sets = {}
 
@@ -1807,7 +1834,7 @@ async def _perform_spatial_enrichment_on_adata(
     for sig_name, genes in validated_gene_sets.items():
         try:
             em.tl.score(
-                adata=adata,
+                adata=expression,
                 gene_set=genes,  # Fixed: use gene_set (correct API parameter name)
                 score_key=sig_name,  # Fixed: provide explicit score_key
                 spatial_key=spatial_key,
@@ -1839,6 +1866,13 @@ async def _perform_spatial_enrichment_on_adata(
     validated_gene_sets = {
         sig: validated_gene_sets[sig] for sig in successful_signatures
     }
+    for sig_name in successful_signatures:
+        score_col = f"{sig_name}_score"
+        adata.obs[score_col] = expression.obs[score_col].to_numpy()
+    if "gene_contributions" in expression.uns:
+        contributions = dict(adata.uns.get("gene_contributions", {}))
+        contributions.update(expression.uns["gene_contributions"])
+        adata.uns["gene_contributions"] = contributions
 
     if ctx and failed_signatures:
         await ctx.warning(

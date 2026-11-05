@@ -17,11 +17,12 @@ import scanpy as sc
 from ..models.analysis import CNVResult
 from ..models.data import CNVParameters
 from ..utils import validate_obs_column
-from ..utils.adata_utils import store_analysis_metadata
+from ..utils.adata_utils import build_nonnegative_log_view, store_analysis_metadata
 from ..utils.dependency_manager import require, validate_r_environment
 from ..utils.exceptions import (
     ChatSpatialError,
     DataCompatibilityError,
+    DataError,
     DataNotFoundError,
     ParameterError,
     ProcessingError,
@@ -83,13 +84,6 @@ def _build_cnv_key(params: "CNVParameters") -> str:
 
 # Numbat availability is checked lazily in _infer_cnv_numbat to avoid
 # import-time failures when rpy2/R is not installed
-
-
-def _copy_matrix_data(data):
-    """Return an independent copy of dense/sparse matrix-like data."""
-    if hasattr(data, "copy"):
-        return data.copy()
-    return np.array(data, copy=True)
 
 
 _POSITION_COLUMNS = ("chromosome", "start", "end")
@@ -425,11 +419,28 @@ def _validate_and_align_numbat_outputs(
 
 
 def _build_infercnvpy_workspace(adata: "ad.AnnData") -> "ad.AnnData":
-    """Build minimal AnnData workspace for infercnvpy without copying unrelated fields."""
+    """Build minimal AnnData workspace for infercnvpy without copying unrelated fields.
+
+    infercnvpy subtracts the reference mean from each cell and reads the
+    difference as a log fold change, so its input is log-normalized expression
+    (its "prepare input data" guide). The default adata.X holds Pearson
+    residuals, which are centred per gene and carry no expression level, so the
+    workspace is a log-normalized view of the counts on the current genes,
+    whose genomic positions live in adata.var.
+    """
     import anndata as ad
 
+    expression, _source = build_nonnegative_log_view(
+        adata, feature="infercnvpy CNV inference", complete_genes=False
+    )
+    if not expression.var_names.equals(adata.var_names):
+        raise DataError(
+            "infercnvpy expression does not align with adata.var_names; "
+            "the genomic positions cannot be matched to the genes."
+        )
+    # The view already owns a copy of the matrix.
     adata_cnv = ad.AnnData(
-        X=_copy_matrix_data(adata.X),
+        X=expression.X,
         obs=adata.obs.copy(),
         var=adata.var.copy(),
     )

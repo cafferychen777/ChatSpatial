@@ -1758,6 +1758,49 @@ def build_log_normalized_view(
     return view, f"log1p-normalized {source.source}"
 
 
+def build_nonnegative_log_view(
+    adata: "ad.AnnData",
+    *,
+    feature: str,
+    complete_genes: bool = True,
+) -> tuple["ad.AnnData", str]:
+    """Return log-normalized expression for a method that cannot take residuals.
+
+    Ligand-receptor scoring, signature weighting and expression-based CNV all
+    read their input as log expression: they average it, take fractions of
+    non-zero cells, divide by means or subtract a reference to form a log fold
+    change. ChatSpatial's default normalization writes Pearson residuals to
+    ``adata.X``, which are signed and centred on zero, so this builds the view
+    from the counts in ``adata.raw`` or ``layers['counts']``. When only signed
+    data is available there is no expression to recover, and the method would
+    run on numbers it has no meaning for, so this raises instead.
+
+    Args:
+        adata: Dataset to read expression from.
+        feature: Name of the method, used in the error message.
+        complete_genes: Read the pre-filtering gene set (see
+            :func:`build_log_normalized_view`).
+
+    Returns:
+        The view to analyze, and the name of the source it was built from.
+
+    Raises:
+        DataError: If the only expression available contains negative values.
+    """
+    view, source = build_log_normalized_view(adata, complete_genes=complete_genes)
+    _, has_negatives, _ = check_is_integer_counts(view.X)
+    if has_negatives:
+        raise DataError(
+            f"{feature} needs non-negative log-normalized expression, but the "
+            f"only expression available ({source}) contains negative values, "
+            "which variance-stabilizing normalization or scaling produces. No "
+            "raw counts were found in adata.raw or adata.layers['counts']. "
+            "Reload the unprocessed counts and run preprocess_data, which "
+            "keeps them, or load data that is already log-normalized."
+        )
+    return view, source
+
+
 def get_gene_expression(
     adata: "ad.AnnData",
     gene: str,

@@ -53,8 +53,7 @@ from ..models.analysis import CellCommunicationResult
 from ..models.data import CellCommunicationParameters
 from ..utils import validate_obs_column
 from ..utils.adata_utils import (
-    build_log_normalized_view,
-    check_is_integer_counts,
+    build_nonnegative_log_view,
     get_raw_data_source,
     get_spatial_key,
     to_dense,
@@ -817,24 +816,31 @@ def _run_liana_cluster_analysis(
     resource_name = _get_liana_resource_name(params.species, params.liana_resource)
     n_perms = params.liana_n_perms
 
-    # Check for raw data
-    raw_result = get_raw_data_source(adata, prefer_complete_genes=True)
-    use_raw = raw_result.source == "raw"
+    # LIANA scores log-normalized expression (it warns "Make sure that
+    # normalized counts are passed!" otherwise), and its use_raw follows the
+    # scanpy convention that adata.raw is log-normalized. Here adata.raw holds
+    # counts and the default adata.X holds Pearson residuals, whose expr_prop
+    # filter is meaningless because almost no residual is zero. Score a
+    # log-normalized view of the counts instead.
+    expression, expression_source = build_nonnegative_log_view(
+        adata, feature="LIANA+ cell communication", complete_genes=True
+    )
 
     # Run LIANA+ rank aggregate
     li.mt.rank_aggregate(
-        adata,
+        expression,
         groupby=groupby_col,
         resource_name=resource_name,
         expr_prop=params.liana_nz_prop,
         min_cells=params.min_cells,
         n_perms=n_perms,
         verbose=False,
-        use_raw=use_raw,
+        use_raw=False,
     )
 
     # Get results from LIANA's storage location
-    liana_res = adata.uns["liana_res"]
+    liana_res = expression.uns["liana_res"]
+    adata.uns["liana_res"] = liana_res
     n_lr_pairs = len(liana_res)
 
     # Calculate significance
@@ -879,7 +885,7 @@ def _run_liana_cluster_analysis(
             "groupby": groupby_col,
             "n_permutations": n_perms,
             "significance_threshold": significance_alpha,
-            "use_raw": use_raw,
+            "expression_source": expression_source,
         },
         method_data={},  # All data in results field
     )
@@ -902,9 +908,20 @@ def _run_liana_spatial_analysis(
     global_metric = params.liana_global_metric
     alpha = params.liana_significance_alpha
 
+    # Bivariate metrics and the nz_prop filter read expression, not residuals:
+    # build the same log-normalized view as the cluster analysis and carry the
+    # spatial graph over to it.
+    expression, expression_source = build_nonnegative_log_view(
+        adata, feature="LIANA+ spatial bivariate analysis", complete_genes=True
+    )
+    for key in adata.obsp:
+        expression.obsp[key] = adata.obsp[key]
+    for key in adata.obsm:
+        expression.obsm[key] = adata.obsm[key]
+
     # Run LIANA+ bivariate analysis
     lrdata = li.mt.bivariate(
-        adata,
+        expression,
         resource_name=resource_name,
         local_name=params.liana_local_metric,
         global_name=global_metric,
@@ -971,6 +988,7 @@ def _run_liana_spatial_analysis(
             "nz_proportion": nz_prop,
             "fdr_method": "Benjamini-Hochberg",
             "alpha": alpha,
+            "expression_source": expression_source,
         },
         method_data={
             "spatial_scores": spatial_scores,  # Per-spot scores for adata.obsm
@@ -1182,8 +1200,14 @@ async def _analyze_communication_cellphonedb(
 
         validate_obs_column(adata, cell_type_col, "Cell type")
 
-        # Use original adata directly (no gene filtering needed)
-        adata_for_analysis = adata
+        # CellPhoneDB's counts file is normalized expression: it averages it
+        # per cell type and calls a gene expressed in a cell when it is above
+        # zero (``threshold`` is that fraction). The default adata.X holds
+        # Pearson residuals, which are negative for half of the matrix and
+        # almost never zero, so write a log-normalized view of the counts.
+        adata_for_analysis, _expression_source = build_nonnegative_log_view(
+            adata, feature="CellPhoneDB", complete_genes=True
+        )
 
         # Import pandas for DataFrame operations
         import csv
@@ -1205,11 +1229,9 @@ async def _analyze_communication_cellphonedb(
         # Create microenvironments file if spatial data is available and requested
         if (
             params.cellphonedb_use_microenvironments
-            and get_spatial_key(adata_for_analysis) is not None
+            and get_spatial_key(adata) is not None
         ):
-            microenvs_file = await _create_microenvironments_file(
-                adata_for_analysis, params, ctx
-            )
+            microenvs_file = await _create_microenvironments_file(adata, params, ctx)
 
         # CellPhoneDB documents debug_seed as a single-threaded testing option
         # and mutates NumPy's process-global legacy RNG when it is enabled.
@@ -1686,8 +1708,8 @@ def _analyze_communication_cellchat_r(
         # Kh — the saturation the mass-action model exists to express never
         # engages. CellChat's own normalizeData(scale.factor = 10000,
         # do.log = TRUE) is exactly the view built here.
-        expression, expression_source = build_log_normalized_view(
-            adata, complete_genes=True
+        expression, expression_source = build_nonnegative_log_view(
+            adata, feature="CellChat", complete_genes=True
         )
 
         r_env = validate_r_environment(
@@ -1739,11 +1761,6 @@ def _analyze_communication_cellchat_r(
             # Create expression matrix with only CellChatDB genes (memory efficient)
             gene_indices = [expression.var_names.get_loc(g) for g in common_genes]
             expr_data = to_dense(expression.X[:, gene_indices]).T
-            # A matrix that was already normalized is passed through untouched
-            # by the view, so it can still carry the negatives of a
-            # variance-stabilizing transform. CellChat has no meaning for them.
-            if expr_data.min() < 0:
-                expr_data = np.maximum(expr_data, 0)
             expr_matrix = pd.DataFrame(
                 expr_data,
                 index=common_genes,
@@ -2094,40 +2111,27 @@ async def _analyze_communication_fastccc(
         # Validate cell type column
         validate_obs_column(adata, params.cell_type_key, "Cell type")
 
-        # Use get_raw_data_source (single source of truth) - directly use raw_result
-        raw_result = get_raw_data_source(adata, prefer_complete_genes=True)
+        # FastCCC requires normalized log1p-transformed data (max < 14). The
+        # view log-normalizes counts, passes log data through, and refuses
+        # signed residuals, which FastCCC would otherwise accept silently.
+        expression, _expression_source = build_nonnegative_log_view(
+            adata, feature="FastCCC", complete_genes=True
+        )
 
         # Create temporary directory for FastCCC I/O
         with tempfile.TemporaryDirectory() as temp_dir:
             # Save expression data as h5ad for FastCCC
             counts_file = os.path.join(temp_dir, "counts.h5ad")
 
-            # Create a minimal AnnData for saving (FastCCC reads h5ad directly)
-            # IMPORTANT: FastCCC requires normalized log1p-transformed data
-            # with max value < 14 (default threshold)
+            # Create a minimal AnnData for saving (FastCCC reads h5ad directly).
+            # Sparse matrices stay sparse to avoid densifying Visium-scale data.
             import anndata as ad
-            import scanpy as sc
 
-            # Prepare expression matrix (cells × genes)
-            # Preserve sparse matrices to avoid densifying full Visium-scale data.
-            expr_matrix = raw_result.X.copy()
-            gene_names = list(raw_result.var_names)
-            cell_names = list(adata.obs_names)
-
-            # Create temporary AnnData
             temp_adata = ad.AnnData(
-                X=expr_matrix,
-                obs=pd.DataFrame(index=cell_names),
-                var=pd.DataFrame(index=gene_names),
+                X=expression.X,
+                obs=pd.DataFrame(index=list(adata.obs_names)),
+                var=pd.DataFrame(index=list(expression.var_names)),
             )
-
-            # FastCCC requires normalized log1p-transformed data (max < 14).
-            # Detect raw counts via integer check (robust to low-count data
-            # where max <= 14 but normalization is still needed).
-            is_int, _, _ = check_is_integer_counts(temp_adata.X)
-            if is_int:
-                sc.pp.normalize_total(temp_adata, target_sum=1e4)
-                sc.pp.log1p(temp_adata)
 
             # Make var names unique (FastCCC requirement)
             temp_adata.var_names_make_unique()
