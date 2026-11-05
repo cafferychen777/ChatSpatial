@@ -293,7 +293,7 @@ def _holds_integer_counts(matrix: Any) -> bool:
 
 async def _preserve_raw_counts(
     adata, params: PreprocessingParameters, ctx: ToolContext
-) -> None:
+) -> tuple[str, bool, bool]:
     """Freeze raw counts and record the preprocessing input contract.
 
     ``adata.raw`` and ``layers['counts']`` are where count-based methods
@@ -302,6 +302,11 @@ async def _preserve_raw_counts(
     often keeps its counts in ``layers['counts']`` without ``adata.raw``, so
     ``X`` is not copied over integer counts that already exist: when ``X`` is
     not counts, an integer ``layers['counts']`` is the source for both.
+
+    Returns:
+        ``(counts_source, counts_are_integer, x_is_counts)``: where
+        ``layers['counts']`` came from, whether it holds integer counts, and
+        whether ``X`` itself does.
     """
     import anndata as ad_module
 
@@ -324,9 +329,22 @@ async def _preserve_raw_counts(
     elif adata.raw.shape == adata.shape and (raw_is_counts or not x_is_counts):
         adata.layers["counts"] = adata.raw.X
         counts_source = "raw"
+    elif (
+        raw_is_counts
+        and not x_is_counts
+        and adata.var_names.isin(adata.raw.var_names).all()
+    ):
+        # adata.raw keeps more genes than X; take the current genes by name.
+        adata.layers["counts"] = adata.raw[:, adata.var_names].X.copy()
+        counts_source = "raw"
     else:
         adata.layers["counts"] = adata.X.copy()
         counts_source = "X"
+    counts_are_integer = {
+        "layers['counts']": layer_is_counts,
+        "raw": raw_is_counts,
+        "X": x_is_counts,
+    }[counts_source]
 
     if not (layer_is_counts or raw_is_counts or x_is_counts):
         await ctx.warning(
@@ -354,6 +372,86 @@ async def _preserve_raw_counts(
             ),
         },
     }
+    return counts_source, counts_are_integer, x_is_counts
+
+
+# Normalizations whose model starts from counts. scVI reads layers['counts']
+# itself; 'none' leaves X as it is.
+_COUNT_BASED_NORMALIZATIONS = frozenset({"log", "pearson_residuals", "sct"})
+
+# log1p of library-size-normalized expression stays far below this
+# (log1p(1e6) = 13.8 even for CPM), while counts or normalized but untransformed
+# values reach it in any real dataset.
+_LOG1P_MAX_VALUE = 20.0
+
+
+def _looks_log_transformed(adata) -> bool:
+    """Whether non-count ``X`` looks log1p-transformed already.
+
+    Scanpy's ``log1p`` records itself in ``uns['log1p']``; data transformed
+    elsewhere is recognized by its value range.
+    """
+    if "log1p" in adata.uns:
+        return True
+    X = adata.X
+    if scipy.sparse.issparse(X):
+        max_value = float(X.max()) if X.nnz else 0.0
+    else:
+        max_value = float(np.nanmax(X)) if np.size(X) else 0.0
+    return max_value <= _LOG1P_MAX_VALUE
+
+
+async def _select_normalization_input(
+    adata,
+    params: PreprocessingParameters,
+    ctx: ToolContext,
+    counts_source: str,
+    counts_are_integer: bool,
+    x_is_counts: bool,
+) -> str:
+    """Put counts in ``X`` before a count-based normalization reads it.
+
+    Data loaded already log-normalized keeps its counts beside ``X``. Log
+    normalization, Pearson residuals and SCTransform all model counts, so they
+    start from those counts. Without counts anywhere, log normalization of data
+    that is already log-transformed would transform it a second time, so it is
+    refused.
+
+    Returns:
+        The matrix the normalization starts from: ``"X"``, ``"raw"`` or
+        ``"layers['counts']"``.
+    """
+    if params.normalization not in _COUNT_BASED_NORMALIZATIONS or x_is_counts:
+        return "X"
+    if counts_are_integer:
+        counts = adata.layers["counts"]
+        # Normalization rewrites X in place; an integer dtype would truncate.
+        adata.X = (
+            counts.copy()
+            if np.issubdtype(counts.dtype, np.floating)
+            else counts.astype(np.float32)
+        )
+        # X no longer holds the log1p values scanpy may have recorded.
+        adata.uns.pop("log1p", None)
+        source_label = (
+            "adata.raw" if counts_source == "raw" else "adata.layers['counts']"
+        )
+        await ctx.warning(
+            f"adata.X is not integer counts, so normalization="
+            f"'{params.normalization}' started from the integer counts in "
+            f"{source_label}."
+        )
+        return counts_source
+    if params.normalization == "log" and _looks_log_transformed(adata):
+        raise DataError(
+            "normalization='log' would log-transform adata.X a second time: it is "
+            "not integer counts and looks log-normalized already (adata.uns"
+            f"['log1p'] is set or no value exceeds {_LOG1P_MAX_VALUE:g}), and no integer "
+            "counts were found in adata.raw or adata.layers['counts']. Use "
+            "normalization='none' to keep the existing normalization, or load "
+            "the raw counts (in adata.X, adata.raw or adata.layers['counts'])."
+        )
+    return "X"
 
 
 # Representations derived from the expression matrix: a PCA of one gene set
@@ -625,7 +723,14 @@ async def preprocess_data(
         mito_pct_col,
     )
     adata = await _run_scrublet(adata, params, ctx, qc_metrics)
-    await _preserve_raw_counts(adata, params, ctx)
+    counts_source, counts_are_integer, x_is_counts = await _preserve_raw_counts(
+        adata, params, ctx
+    )
+    adata.uns["preprocessing"]["normalization_input"] = (
+        await _select_normalization_input(
+            adata, params, ctx, counts_source, counts_are_integer, x_is_counts
+        )
+    )
 
     # Update QC metrics after filtering
     qc_metrics.update(
@@ -867,9 +972,11 @@ async def preprocess_data(
         if np.any((X_sample % 1) != 0):
             raise DataError(
                 "Pearson residuals requires raw count data (integers). "
-                "Data contains non-integer values. "
-                "Use params.normalization='none' if data is already normalized, "
-                "or params.normalization='log' for standard normalization."
+                "adata.X contains non-integer values and no integer counts were "
+                "found in adata.raw or adata.layers['counts']. Use "
+                "normalization='none' if the data is already normalized, or "
+                "load the raw counts (in adata.X, adata.raw or "
+                "adata.layers['counts'])."
             )
 
         # Execute normalization

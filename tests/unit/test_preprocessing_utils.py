@@ -1735,7 +1735,7 @@ def test_qc_metrics_ignore_zero_count_spots_in_mito_summary():
 # ---------------------------------------------------------------------------
 
 
-def _counts_matrix(n_obs: int = 40, n_vars: int = 80) -> np.ndarray:
+def _counts_matrix(n_obs: int = 40, n_vars: int = 150) -> np.ndarray:
     rng = np.random.default_rng(11)
     return rng.poisson(4, size=(n_obs, n_vars)).astype(np.float32)
 
@@ -1816,3 +1816,126 @@ async def test_log_x_without_any_counts_keeps_x_and_warns():
     np.testing.assert_allclose(_dense(out.raw.X), log_x)
     np.testing.assert_allclose(_dense(out.layers["counts"]), log_x)
     assert any("No integer counts" in w for w in ctx.warnings)
+
+
+# ---------------------------------------------------------------------------
+# Which matrix a count-based normalization starts from
+# ---------------------------------------------------------------------------
+
+
+async def _preprocess(adata: AnnData, normalization: str) -> tuple[AnnData, DummyCtx]:
+    ctx = DummyCtx(adata)
+    await preprocess_data("norm_input", ctx, _counts_params(normalization))
+    assert ctx.saved_adata is not None
+    return ctx.saved_adata, ctx
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("normalization", ["log", "pearson_residuals"])
+async def test_log_x_with_counts_layer_normalizes_the_counts(normalization):
+    """Log X + integer layers['counts'] gives the result of normalizing counts."""
+    counts = _counts_matrix()
+    from_counts, _ = await _preprocess(_counts_adata(counts), normalization)
+
+    log_input = _counts_adata(_log_of(counts))
+    # Integer dtype, as many count layers are stored.
+    log_input.layers["counts"] = sp.csr_matrix(counts.astype(np.int64))
+    log_input.uns["log1p"] = {"base": None}
+    out, ctx = await _preprocess(log_input, normalization)
+
+    np.testing.assert_array_equal(_dense(out.X), _dense(from_counts.X))
+    np.testing.assert_array_equal(_dense(out.layers["counts"]), counts)
+    # HVG selection runs on the normalized counts, as for count input.
+    assert out.var["highly_variable"].sum() == 20
+    np.testing.assert_array_equal(
+        out.var["highly_variable"].to_numpy(),
+        from_counts.var["highly_variable"].to_numpy(),
+    )
+    assert out.uns["preprocessing"]["normalization_input"] == "layers['counts']"
+    started = [w for w in ctx.warnings if "started from the integer counts" in w]
+    assert len(started) == 1 and "adata.layers['counts']" in started[0]
+
+
+@pytest.mark.asyncio
+async def test_log_x_with_counts_in_raw_normalizes_the_counts():
+    counts = _counts_matrix()
+    adata = _counts_adata(_log_of(counts))
+    adata.raw = _counts_adata(counts)
+    from_counts, _ = await _preprocess(_counts_adata(counts), "log")
+
+    out, ctx = await _preprocess(adata, "log")
+
+    np.testing.assert_array_equal(_dense(out.X), _dense(from_counts.X))
+    assert out.uns["preprocessing"]["normalization_input"] == "raw"
+    assert any("integer counts in adata.raw" in w for w in ctx.warnings)
+
+
+@pytest.mark.asyncio
+async def test_log_x_with_counts_layer_sends_counts_to_sctransform(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    counts = _counts_matrix(n_obs=20, n_vars=40)
+    adata = _counts_adata(_log_of(counts))
+    adata.layers["counts"] = counts.copy()
+    environment = _install_fake_rpy2_for_sct(
+        monkeypatch,
+        pearson_residuals=np.zeros((40, 20), dtype=np.float32),
+        residual_variance=np.linspace(0.0, 1.0, 40, dtype=np.float32),
+        kept_genes=list(adata.var_names),
+    )
+
+    out, _ = await _preprocess(adata, "sct")
+
+    sent = environment.robjects.last_localenv
+    received = sp.csc_matrix(
+        (sent["sp_data"], sent["sp_indices"], sent["sp_indptr"]),
+        shape=(sent["n_genes"], sent["n_cells"]),
+    )
+    np.testing.assert_array_equal(received.toarray(), counts.T)
+    assert out.uns["preprocessing"]["normalization_input"] == "layers['counts']"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("normalization", ["log", "pearson_residuals"])
+async def test_count_x_is_normalized_as_before(normalization):
+    counts = _counts_matrix()
+    out, ctx = await _preprocess(_counts_adata(counts), normalization)
+
+    reference = _counts_adata(counts)
+    if normalization == "log":
+        target_sum = float(np.median(counts.sum(axis=1)))
+        preprocessing_mod.sc.pp.normalize_total(reference, target_sum=target_sum)
+        preprocessing_mod.sc.pp.log1p(reference)
+    else:
+        preprocessing_mod.sc.experimental.pp.normalize_pearson_residuals(reference)
+    np.testing.assert_array_equal(_dense(out.X), _dense(reference[:, out.var_names].X))
+    assert out.uns["preprocessing"]["normalization_input"] == "X"
+    assert not any("started from the integer counts" in w for w in ctx.warnings)
+
+
+@pytest.mark.asyncio
+async def test_log_normalization_refuses_log_x_without_counts():
+    adata = _counts_adata(_log_of(_counts_matrix()))
+    with pytest.raises(DataError, match="second time") as excinfo:
+        await _preprocess(adata, "log")
+    assert "normalization='none'" in str(excinfo.value)
+
+
+@pytest.mark.asyncio
+async def test_pearson_residuals_refuses_log_x_without_counts():
+    adata = _counts_adata(_log_of(_counts_matrix()))
+    with pytest.raises(
+        DataError, match="Pearson residuals requires raw count data"
+    ) as excinfo:
+        await _preprocess(adata, "pearson_residuals")
+    assert "normalization='none'" in str(excinfo.value)
+
+
+@pytest.mark.asyncio
+async def test_log_normalization_still_accepts_normalized_untransformed_x():
+    """Library-size-normalized values that were never logged still get log1p."""
+    counts = _counts_matrix()
+    adata = _counts_adata(counts / counts.sum(axis=1, keepdims=True) * 1e4)
+    out, _ = await _preprocess(adata, "log")
+    assert out.uns["preprocessing"]["normalization_input"] == "X"
+    assert float(_dense(out.X).max()) < 20
