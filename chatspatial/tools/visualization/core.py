@@ -55,6 +55,60 @@ FIGURE_DEFAULTS = {
 }
 
 
+# Plot types that colour, aggregate or compare gene expression read from X.
+EXPRESSION_PLOT_TYPES = frozenset({"feature", "expression", "interaction"})
+
+
+def expression_view_for_plotting(
+    adata: ad.AnnData,
+) -> tuple[ad.AnnData, Optional[str]]:
+    """Return a dataset whose ``X`` holds expression levels a plot can show.
+
+    After the default ``pearson_residuals`` normalization (or scaling) ``X``
+    holds signed deviations from an expected count. Plotted as expression they
+    mislead: a dot plot counts a cell as expressing a gene when its residual
+    is positive, a log or sqrt colour scale clamps every below-expectation spot
+    to zero, and a violin of residuals is labelled as expression. The plots
+    then read log1p-normalized counts instead, the matrix
+    ``normalization='log'`` would have left in ``X``. The view shares
+    everything else with ``adata``; ``adata`` itself is not modified.
+
+    Returns:
+        The dataset to plot, and a message for the user when the plotted
+        values are not ``adata.X`` or are not expression levels (None when
+        ``X`` has no negative values).
+    """
+    from scipy import sparse
+
+    from ...utils.adata_utils import log_normalized_counts, shallow_copy_adata
+
+    X = getattr(adata, "X", None)
+    if X is None:  # AnnData allows X=None; there is nothing to replace.
+        return adata, None
+    values = X.data if sparse.issparse(X) else np.asarray(X)
+    if not (values.size and np.nanmin(values) < 0):
+        return adata, None
+
+    lent = log_normalized_counts(adata)
+    if lent is None:
+        return adata, (
+            "adata.X holds negative values (Pearson residuals or scaled data) "
+            "and no counts are stored, so the plot shows those values, which "
+            "are deviations from an expected level rather than expression."
+        )
+
+    matrix, source = lent
+    view = shallow_copy_adata(adata)
+    view.X = matrix
+    for key in adata.obsp:
+        view.obsp[key] = adata.obsp[key]
+    return view, (
+        "Gene expression is shown as log1p-normalized counts from "
+        f"{source}; adata.X holds signed residuals, which are not expression "
+        "levels."
+    )
+
+
 @contextmanager
 def temporary_obs_column(
     adata: ad.AnnData,

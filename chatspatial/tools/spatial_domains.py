@@ -21,8 +21,11 @@ import scanpy as sc
 from ..models.analysis import SpatialDomainResult
 from ..models.data import SpatialDomainParameters
 from ..utils.adata_utils import (
+    check_is_integer_counts,
     ensure_categorical,
+    get_raw_data_source,
     get_spatial_key,
+    log_normalized_counts,
     require_spatial_coords,
     resolve_expression_source,
     store_analysis_metadata,
@@ -136,6 +139,142 @@ def _build_domain_suffix(params: SpatialDomainParameters) -> str:
     return f"{params.method}_res{res_str}"
 
 
+# The expression each backend documents as its input.
+#   counts          the backend normalizes and log-transforms internally
+#                   (SpaGCN's detect_spatial_domains_ez_mode runs
+#                   normalize_per_cell + log1p on whatever it receives, so
+#                   log-normalized input would be log-transformed twice).
+#   log_normalized  the backend's tutorials run normalize_total + log1p before
+#                   it (STAGATE, BANKSY); raw counts and residuals are not its
+#                   input.
+#   non_negative    the backend reads adata.X, but negative values break it
+#                   (GraphST runs its own counts preprocessing when the matrix
+#                   carries no highly_variable column, as the adata.raw copy
+#                   it receives does).
+#   current         the backend reads a dimension reduction of adata.X
+#                   (leiden/louvain via PCA) or a precomputed embedding
+#                   (AESTETIK). Pearson residuals are the input PCA is
+#                   designed for under the default normalization (Lause et al.
+#                   2021), so they are not replaced by counts.
+_DOMAIN_INPUT_REPRESENTATION = {
+    "spagcn": "counts",
+    "stagate": "log_normalized",
+    "banksy": "log_normalized",
+    "graphst": "non_negative",
+    "leiden": "current",
+    "louvain": "current",
+    "aestetik": "current",
+}
+
+
+def _workspace_with_context(adata: Any, matrix: Any, var: pd.DataFrame) -> Any:
+    """Build a backend workspace from ``matrix`` that keeps the spatial context."""
+    import anndata as ad
+
+    return ad.AnnData(
+        X=matrix,
+        obs=adata.obs.copy(),
+        var=var,
+        obsm={key: adata.obsm[key] for key in adata.obsm},
+        obsp={key: adata.obsp[key] for key in adata.obsp},
+        uns=adata.uns.copy(),
+    )
+
+
+def _has_negative_values(X: Any) -> bool:
+    """Whether any stored value of a dense or sparse matrix is negative."""
+    from scipy.sparse import issparse
+
+    values = X.data if issparse(X) else np.asarray(X)
+    return bool(values.size) and bool(np.nanmin(values) < 0)
+
+
+async def _prepare_domain_input(
+    adata: Any,
+    method: str,
+    hvg_mask: Any,
+    ctx: "ToolContext",
+) -> tuple[Any, str]:
+    """Create the backend working copy in the representation the method expects.
+
+    Returns:
+        The working copy and a label naming the matrix it holds.
+    """
+    representation = _DOMAIN_INPUT_REPRESENTATION.get(method, "current")
+    genes = adata.var_names[hvg_mask] if hvg_mask is not None else adata.var_names
+
+    if representation == "counts":
+        try:
+            source = get_raw_data_source(
+                adata, prefer_complete_genes=True, require_integer_counts=True
+            )
+        except DataError as exc:
+            raise DataError(
+                f"{method} normalizes and log-transforms its input itself, so it "
+                "needs raw counts, and none were found in adata.raw, "
+                "layers['counts'] or X. Load the unnormalized counts, or use "
+                "method='leiden' or 'stagate', which accept normalized data."
+            ) from exc
+        names = pd.Index(source.var_names.astype(str))
+        positions = names.get_indexer(pd.Index(genes).astype(str))
+        positions = positions[positions >= 0]
+        if positions.size == 0:
+            raise DataError(
+                f"None of the selected genes are present in the counts "
+                f"({source.source}) that {method} needs."
+            )
+        matrix = source.X[:, positions].copy()
+        workspace = _workspace_with_context(
+            adata, matrix, pd.DataFrame(index=names[positions])
+        )
+        return workspace, f"counts ({source.source})"
+
+    if representation == "log_normalized":
+        has_negatives = _has_negative_values(adata.X)
+        is_counts, _, _ = check_is_integer_counts(adata.X)
+        if has_negatives or is_counts:
+            lent = log_normalized_counts(adata)
+            if lent is not None:
+                matrix, source_name = lent
+                if hvg_mask is not None:
+                    matrix = matrix[:, np.asarray(hvg_mask, dtype=bool)]
+                workspace = _workspace_with_context(
+                    adata, matrix, adata.var.loc[genes].copy()
+                )
+                return workspace, f"log1p-normalized counts ({source_name})"
+            if has_negatives:
+                raise DataError(
+                    f"{method} expects log-normalized expression, but adata.X "
+                    "holds negative values (Pearson residuals or scaled data) "
+                    "and no integer counts covering the current genes were "
+                    "found in adata.raw, layers['counts'] or X. Re-run "
+                    "preprocess_data with normalization='log', or load the "
+                    "raw counts."
+                )
+
+    if representation == "non_negative" and await resolve_expression_source(
+        adata, ctx, feature=method
+    ):
+        if hvg_mask is not None:
+            raw_gene_mask = adata.raw.var_names.isin(genes)
+            workspace = adata.raw[:, raw_gene_mask].to_adata()
+        else:
+            workspace = adata.raw.to_adata()
+        # Keep every spatial representation the backend may need.
+        for key in adata.obsm:
+            if key not in workspace.obsm:
+                workspace.obsm[key] = adata.obsm[key]
+        return workspace, "adata.raw"
+
+    if representation != "non_negative" and not _has_negative_values(adata.X):
+        # Flags unnormalized counts reaching a backend that does not
+        # normalize them; never swaps the matrix for non-negative input.
+        await resolve_expression_source(adata, ctx, feature=method)
+
+    workspace = adata[:, hvg_mask].copy() if hvg_mask is not None else adata.copy()
+    return workspace, "adata.X"
+
+
 async def identify_spatial_domains(
     data_id: str,
     ctx: "ToolContext",
@@ -196,30 +335,11 @@ async def identify_spatial_domains(
             )
         hvg_mask = adata.var["highly_variable"] if use_hvg else None
 
-        # Step 2: Check data quality on original adata (read-only)
-        use_raw = await resolve_expression_source(adata, ctx, feature=params.method)
-
-        # Step 3: Create working copy EXACTLY ONCE with final gene selection
-        if use_raw:
-            # Use raw data (unscaled), subset to HVG if requested
-            if hvg_mask is not None:
-                # Get genes that are both HVG and in raw
-                hvg_genes = adata.var_names[hvg_mask]
-                raw_gene_mask = adata.raw.var_names.isin(hvg_genes)
-                adata_subset = adata.raw[:, raw_gene_mask].to_adata()
-            else:
-                adata_subset = adata.raw.to_adata()
-            # adata.raw.to_adata() does not carry obsm; restore spatial coords
-            # so downstream spatial graph construction works correctly.
-            for key in adata.obsm:
-                if key not in adata_subset.obsm:
-                    adata_subset.obsm[key] = adata.obsm[key]
-        elif hvg_mask is not None:
-            # Use current X with HVG subset
-            adata_subset = adata[:, hvg_mask].copy()
-        else:
-            # Use full data
-            adata_subset = adata.copy()
+        # Steps 2-3: Hand each backend the representation it documents, and
+        # create the working copy EXACTLY ONCE with the final gene selection.
+        adata_subset, input_representation = await _prepare_domain_input(
+            adata, params.method, hvg_mask, ctx
+        )
 
         # Step 4: In-place data cleaning (no additional copy)
         # Ensure float type for algorithm compatibility
@@ -300,6 +420,7 @@ async def identify_spatial_domains(
         # late metadata, refinement, or export failures from mutating the
         # managed dataset before the complete result is ready.
         adata = adata.copy()
+        statistics["input_representation"] = input_representation
 
         # Store domain labels in the result candidate
         # Suffix encodes method + distinguishing param for coexistence

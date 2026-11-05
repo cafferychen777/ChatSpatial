@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Optional
 
 import numpy as np
+import pandas as pd
 
 if TYPE_CHECKING:
     import anndata as ad
@@ -274,22 +275,38 @@ def _prepare_paste_slices(
 
     Normalization (``normalize_total`` + ``log1p``) is applied uniformly so
     that optimal-transport costs are computed on the same expression scale
-    regardless of how many slices are being aligned.
+    regardless of how many slices are being aligned. It is applied to counts:
+    ``layers['counts']`` or ``adata.raw`` when they cover the common genes,
+    else ``X``. A matrix with negative values (Pearson residuals, scaled data)
+    is refused rather than clipped, because clipping turns every
+    below-expectation value into a zero count and PASTE's KL cost then
+    compares the wrong distributions.
     """
     import scanpy as sc
     from scipy import sparse
 
     slices: list["ad.AnnData"] = []
-    for adata in adata_list:
+    for i, adata in enumerate(adata_list):
         s = adata[:, common_genes].copy()
         if "counts" in s.layers:
             s.X = s.layers["counts"].copy()
-        elif s.raw is not None and s.raw.shape == s.shape:
+            source = "layers['counts']"
+        elif s.raw is not None and pd.Index(common_genes).isin(s.raw.var_names).all():
             s.X = s.raw[:, common_genes].X.copy()
-        if sparse.issparse(s.X):
-            s.X.data = np.clip(s.X.data, 0, None)
+            source = "adata.raw"
         else:
-            s.X = np.clip(np.asarray(s.X), 0, None)
+            source = "adata.X"
+        values = s.X.data if sparse.issparse(s.X) else np.asarray(s.X)
+        if values.size and np.nanmin(values) < 0:
+            raise DataError(
+                f"PASTE needs non-negative expression, but {source} of slice "
+                f"{i} holds negative values (Pearson residuals or scaled data) "
+                "and no counts were stored in layers['counts'] or adata.raw. "
+                "Run preprocess_data on the raw counts of each slice, which "
+                "keeps them in layers['counts']."
+            )
+        if not sparse.issparse(s.X):
+            s.X = np.asarray(s.X)
         # Guarantee PASTE can read obsm["spatial"]
         if spatial_key != "spatial":
             s.obsm["spatial"] = s.obsm[spatial_key]
@@ -629,6 +646,49 @@ def register_slices(
 # =============================================================================
 
 
+async def _stalign_expression_source(
+    adata: "ad.AnnData", ctx: "ToolContext"
+) -> "ad.AnnData":
+    """Return the dataset whose per-spot expression sum STalign rasterizes.
+
+    The sum must be expression, so a matrix with negative values (Pearson
+    residuals, scaled data) is replaced by ``adata.raw`` or, failing that,
+    ``layers['counts']``. When neither exists the request is refused: the sum
+    of residuals is close to zero everywhere and would align noise.
+    """
+    import anndata as ad_module
+    from scipy import sparse
+
+    values = adata.X.data if sparse.issparse(adata.X) else np.asarray(adata.X)
+    if not (values.size and np.nanmin(values) < 0):
+        # Non-negative: X is used as is (the helper only flags raw counts).
+        await resolve_expression_source(adata, ctx, feature="STalign")
+        return adata
+
+    if adata.raw is not None:
+        await resolve_expression_source(adata, ctx, feature="STalign")
+        return adata.raw.to_adata()
+
+    if "counts" in adata.layers:
+        await ctx.warning(
+            "Expression matrix contains negative values, which "
+            "variance-stabilizing normalization produces. Using "
+            "layers['counts'] for STalign instead."
+        )
+        return ad_module.AnnData(
+            X=adata.layers["counts"],
+            obs=adata.obs.copy(),
+            var=adata.var.copy(),
+        )
+    raise DataError(
+        "STalign builds its image from summed expression, but adata.X holds "
+        "negative values (Pearson residuals or scaled data) and neither "
+        "adata.raw nor layers['counts'] stores counts. Run preprocess_data on "
+        "the raw counts, or set stalign_use_expression=False to align on "
+        "spot density alone."
+    )
+
+
 async def register_spatial_slices_mcp(
     source_id: str,
     target_id: str,
@@ -668,13 +728,7 @@ async def register_spatial_slices_mcp(
         expression_sources = None
         if params.method == "stalign" and params.stalign_use_expression:
             expression_sources = [
-                (
-                    candidate.raw.to_adata()
-                    if await resolve_expression_source(
-                        candidate, ctx, feature="STalign"
-                    )
-                    else candidate
-                )
+                await _stalign_expression_source(candidate, ctx)
                 for candidate in (source_candidate, target_candidate)
             ]
 

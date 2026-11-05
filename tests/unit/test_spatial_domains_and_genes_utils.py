@@ -545,13 +545,13 @@ async def test_identify_spatial_domains_uses_raw_when_current_has_negatives(
         assert np.min(np.asarray(adata_subset.X)) >= 0.0
         return ["0"] * adata_subset.n_obs, None, {"ok": 1}
 
-    monkeypatch.setattr(sd, "_identify_domains_clustering", _fake_clustering)
+    monkeypatch.setattr(sd, "_identify_domains_graphst", _fake_clustering)
     monkeypatch.setattr(sd, "store_analysis_metadata", lambda *_a, **_k: None)
     monkeypatch.setattr(sd, "export_analysis_result", lambda *_a, **_k: [])
 
     ctx = DummyCtx(adata)
     await sd.identify_spatial_domains(
-        "d1", ctx, SpatialDomainParameters(method="leiden", refine_domains=False)
+        "d1", ctx, SpatialDomainParameters(method="graphst", refine_domains=False)
     )
 
     assert any("negative values" in w for w in ctx.warnings)
@@ -1316,7 +1316,7 @@ async def test_identify_spatial_domains_uses_raw_hvg_subset_with_negative_curren
         assert float(np.min(np.asarray(adata_subset.X))) >= 0.0
         return ["0"] * adata_subset.n_obs, None, {"ok": 1}
 
-    monkeypatch.setattr(sd, "_identify_domains_clustering", _fake_clustering)
+    monkeypatch.setattr(sd, "_identify_domains_graphst", _fake_clustering)
     monkeypatch.setattr(sd, "store_analysis_metadata", lambda *_a, **_k: None)
     monkeypatch.setattr(sd, "export_analysis_result", lambda *_a, **_k: [])
 
@@ -1325,7 +1325,7 @@ async def test_identify_spatial_domains_uses_raw_hvg_subset_with_negative_curren
         "d1",
         ctx,
         SpatialDomainParameters(
-            method="leiden",
+            method="graphst",
             refine_domains=False,
             use_highly_variable=True,
         ),

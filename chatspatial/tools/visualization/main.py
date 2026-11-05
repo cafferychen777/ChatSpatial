@@ -21,6 +21,7 @@ Refactored architecture (11 unified plot_types):
 from typing import TYPE_CHECKING
 
 from ...models.data import VisualizationParameters
+from ...utils.compute import ensure_umap
 from ...utils.exceptions import (
     ChatSpatialError,
     DataNotFoundError,
@@ -37,6 +38,7 @@ from .cell_comm import (
     create_cell_communication_visualization as create_communication_visualization,
 )
 from .cnv import create_cnv_visualization
+from .core import EXPRESSION_PLOT_TYPES, expression_view_for_plotting
 from .deconvolution import create_deconvolution_visualization
 from .enrichment import (
     create_pathway_enrichment_visualization as create_enrichment_visualization,
@@ -160,6 +162,24 @@ async def _create_and_export_visualization(
     gene_dependent_types = {"feature", "expression"}
     if params.plot_type in gene_dependent_types and adata.n_vars < 5:
         raise DataNotFoundError("Dataset has too few genes (minimum 5 required)")
+
+    if params.plot_type in EXPRESSION_PLOT_TYPES:
+        # A lazily computed UMAP belongs to the dataset, so compute it on the
+        # dataset before the expression view (which is discarded) is built.
+        if (
+            params.plot_type == "feature"
+            and getattr(params, "basis", None) == "umap"
+            and "X_umap" not in adata.obsm
+            and ensure_umap(adata)
+        ):
+            await ctx.info("Computed UMAP embedding")
+        plotted, expression_note = expression_view_for_plotting(adata)
+        if expression_note is not None:
+            if plotted is adata:
+                await ctx.warning(expression_note)
+            else:
+                await ctx.info(expression_note)
+        adata = plotted
 
     handler = PLOT_HANDLERS[params.plot_type]
     fig = await handler(adata, params, ctx)

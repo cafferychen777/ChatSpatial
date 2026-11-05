@@ -45,6 +45,7 @@ from ..models.data import SpatialStatisticsParameters
 from ..utils.adata_utils import (
     ensure_categorical,
     get_spatial_key,
+    log_normalized_counts,
     require_spatial_coords,
     resolve_expression_source,
     select_genes_for_analysis,
@@ -86,13 +87,23 @@ class _AnalysisConfig:
     needs_nonnegative_expression: bool = False
 
 
+def _has_negative_values(X: Any) -> bool:
+    """Whether any stored value of a dense or sparse matrix is negative."""
+    from scipy.sparse import issparse
+
+    if issparse(X):
+        return bool(X.data.size) and bool(X.data.min() < 0)
+    values = np.asarray(X)
+    return bool(values.size) and bool(np.nanmin(values) < 0)
+
+
 @asynccontextmanager
 async def _nonnegative_expression(
     adata: "ad.AnnData",
     ctx: "ToolContext",
     analysis_type: str,
 ) -> "AsyncIterator[None]":
-    """Lend a total-based statistic expression instead of residuals.
+    """Lend a total-based statistic log-normalized expression, not residuals.
 
     Getis-Ord Gi* divides a neighbourhood sum by the global sum of the
     variable, so it needs a variable with a true zero (Getis & Ord 1992).
@@ -102,6 +113,12 @@ async def _nonnegative_expression(
     on a lymph node, CCL21 and IGKC lost all of their hot spots and correlated
     at rho = -0.86 with the same statistic computed on counts.
 
+    The matrix lent is the stored counts, normalized by library size and
+    log-transformed: the representation ``normalization='log'`` leaves in
+    ``X``, so Gi* answers the same question whichever normalization ran. Raw
+    counts would also be non-negative, but a spot sequenced twice as deeply
+    would then look like a hot spot for every gene.
+
     The substitution lasts only as long as the statistic runs. This object is
     published back as the dataset afterwards, so leaving counts in ``X`` would
     silently undo the user's normalization for every later step — PCA on the
@@ -110,23 +127,30 @@ async def _nonnegative_expression(
     Moran's I and Geary's C are unaffected: both work from deviations around
     the mean, which residuals carry perfectly well.
     """
-    if not await resolve_expression_source(
-        adata, ctx, feature=f"{analysis_type} analysis"
-    ):
+    if not _has_negative_values(adata.X):
+        # Non-negative X is used as is; the helper only flags raw counts.
+        await resolve_expression_source(adata, ctx, feature=f"{analysis_type} analysis")
         yield
         return
 
-    missing = adata.var_names.difference(adata.raw.var_names)
-    if len(missing) > 0:
+    lent = log_normalized_counts(adata)
+    if lent is None:
         raise DataError(
-            f"{analysis_type} needs non-negative expression, but "
-            f"{len(missing)} of the {adata.n_vars} current genes are absent "
-            "from adata.raw, so there is no expression to read for them. "
-            "Re-run preprocessing on this dataset."
+            f"{analysis_type} needs non-negative expression, but adata.X holds "
+            "negative values (Pearson residuals or scaled data) and no integer "
+            "counts covering the current genes were found in adata.raw, "
+            "layers['counts'] or X. Re-run preprocess_data on the raw counts, "
+            "or use a deviation-based statistic (moran, geary, local_moran)."
         )
+    matrix, source = lent
+    await ctx.warning(
+        f"adata.X holds negative values, which {analysis_type} cannot use as "
+        f"expression. Running {analysis_type} on log1p-normalized counts from "
+        f"{source} instead; adata.X is left unchanged."
+    )
 
     original = adata.X
-    adata.X = adata.raw[:, adata.var_names].X
+    adata.X = matrix
     try:
         yield
     finally:

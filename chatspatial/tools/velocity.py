@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 from ..models.analysis import RNAVelocityResult
 from ..models.data import RNAVelocityParameters
 from ..utils.adata_utils import (
+    get_raw_data_source,
     store_analysis_metadata,
     store_velovi_essential_data,
     validate_adata,
@@ -112,6 +113,40 @@ def _filter_and_normalize_for_velocity(
     scv.pp.normalize_per_cell(adata, enforce=True)
     sc.pp.log1p(adata)
     ensure_highly_variable_genes(adata, min(n_top_genes, adata.n_vars), subset=True)
+
+
+def _use_counts_as_velocity_x(adata: "ad.AnnData") -> str:
+    """Put counts in ``X`` before scVelo normalizes it.
+
+    ``_filter_and_normalize_for_velocity`` divides ``X`` by its per-cell total
+    and log-transforms it, and the result chooses the velocity genes and,
+    without a stored PCA, the neighbor graph the moments average over. That is
+    the scVelo workflow for counts. After the default preprocessing ``X`` holds
+    Pearson residuals, whose per-cell totals sit near zero or below it, so the
+    division flips signs and ``log1p`` returns NaN; after
+    ``normalization='log'`` it would log-transform a second time. The counts
+    preserved by preprocessing (``layers['counts']``, aligned with the current
+    genes) are what the workflow expects; the spliced counts, which scVelo
+    itself treats as ``X``, stand in when no other counts exist.
+
+    Returns:
+        The name of the matrix placed in ``X``.
+    """
+    try:
+        source = get_raw_data_source(
+            adata, prefer_complete_genes=False, require_integer_counts=True
+        )
+    except DataError:
+        source = None
+
+    if source is not None:
+        if source.source == "current":
+            return "X"
+        adata.X = _copy_matrix_data(source.X)
+        return source.source
+
+    adata.X = _copy_matrix_data(adata.layers["spliced"])
+    return "spliced"
 
 
 def _compute_velocity_moments(
@@ -304,6 +339,7 @@ def preprocess_for_velocity(
     if scv is None:
         scv = require("scvelo", feature="scVelo preprocessing")
 
+    _use_counts_as_velocity_x(adata)
     _filter_and_normalize_for_velocity(
         adata,
         min_shared_counts=min_shared_counts,
