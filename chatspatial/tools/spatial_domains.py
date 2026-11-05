@@ -66,6 +66,13 @@ _TRAINING_TIMEOUT_SECONDS = {"stagate": 3600, "graphst": 3600}
 _STAGATE_RING_NEIGHBORS = 6
 _STAGATE_RADIUS_FACTOR = 3**0.25
 
+# BANKSY uses two different neighbour counts: k_geom (``num_neighbours``, 15)
+# builds the spatial kernel that augments expression, and ``num_nn`` (50 in
+# pybanksy's run_Leiden_partition / run_banksy_multiparam) builds the k-NN graph
+# of the augmented PCA that Leiden partitions. They answer different questions,
+# so banksy_num_neighbours sets only the spatial kernel.
+_BANKSY_CLUSTER_N_NEIGHBORS = 50
+
 
 def _resolve_timeout(params: SpatialDomainParameters) -> int:
     """Return the wall-clock budget in seconds for the selected backend."""
@@ -516,7 +523,12 @@ async def _identify_domains_spagcn(
                         s=params.spagcn_s,
                         b=params.spagcn_b,
                         p=params.spagcn_p,
+                        # SpaGCN draws from Python, torch and NumPy generators,
+                        # each with its own seed argument; seeding only one of
+                        # them leaves the result fixed whatever seed is asked for.
                         r_seed=params.spagcn_random_seed,
+                        t_seed=params.spagcn_random_seed,
+                        n_seed=params.spagcn_random_seed,
                         compat=params.spagcn_compat,
                     )
 
@@ -552,6 +564,7 @@ async def _identify_domains_spagcn(
             "p_parameter": params.spagcn_p,
             "compat": params.spagcn_compat,
             "use_histology": use_histology,
+            "random_seed": params.spagcn_random_seed,
         }
 
         return domain_labels, None, statistics
@@ -1168,6 +1181,9 @@ async def _identify_domains_banksy(
         coord_keys = ("x", "y", "spatial")
 
         timeout_seconds = _resolve_timeout(params)
+        cluster_n_neighbors = max(
+            1, min(_BANKSY_CLUSTER_N_NEIGHBORS, adata_banksy.n_obs - 1)
+        )
 
         def _run_banksy():
             with suppress_output():
@@ -1191,7 +1207,7 @@ async def _identify_domains_banksy(
                 sc.pp.neighbors(
                     banksy_matrix,
                     use_rep="X_pca",
-                    n_neighbors=params.banksy_num_neighbours,
+                    n_neighbors=cluster_n_neighbors,
                 )
                 sc.tl.leiden(
                     banksy_matrix,
@@ -1226,6 +1242,7 @@ async def _identify_domains_banksy(
             "n_clusters": n_clusters,
             "lambda": params.banksy_lambda,
             "num_neighbours": params.banksy_num_neighbours,
+            "cluster_n_neighbors": cluster_n_neighbors,
             "max_m": params.banksy_max_m,
             "pca_dims": params.banksy_pca_dims,
             "resolution": params.banksy_cluster_resolution,

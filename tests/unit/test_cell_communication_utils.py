@@ -792,20 +792,14 @@ async def test_analyze_communication_liana_auto_builds_spatial_neighbors(
 
     def _spatial_neighbors(_adata, **kwargs):
         calls["neighbors_kwargs"] = kwargs
-        _adata.obsp["spatial_connectivities"] = np.eye(_adata.n_obs)
+        return np.eye(_adata.n_obs)
 
-    fake_sq = type(
-        "SQ",
+    fake_li = type(
+        "LI",
         (),
-        {"gr": type("GR", (), {"spatial_neighbors": staticmethod(_spatial_neighbors)})},
+        {"ut": type("UT", (), {"spatial_neighbors": staticmethod(_spatial_neighbors)})},
     )()
-    monkeypatch.setitem(__import__("sys").modules, "squidpy", fake_sq)
-    monkeypatch.setitem(__import__("sys").modules, "liana", type("L", (), {})())
-    monkeypatch.setattr(
-        ccc,
-        "require",
-        lambda name, *_args, **_kwargs: fake_sq if name == "squidpy" else object(),
-    )
+    monkeypatch.setattr(ccc, "require", lambda *_args, **_kwargs: fake_li)
 
     expected = CCCStorage(
         method="liana",
@@ -825,13 +819,14 @@ async def test_analyze_communication_liana_auto_builds_spatial_neighbors(
         species="human",
         cell_type_key="cell_type",
         perform_spatial_analysis=True,
+        liana_bandwidth=120,
     )
 
     out = await ccc._analyze_communication_liana(adata, params, DummyCtx())
 
     assert out is expected
-    assert "neighbors_kwargs" in calls
-    assert calls["neighbors_kwargs"]["coord_type"] == "generic"
+    assert calls["neighbors_kwargs"]["bandwidth"] == 120
+    assert calls["neighbors_kwargs"]["cutoff"] == params.liana_cutoff
 
 
 @pytest.mark.asyncio
@@ -2665,7 +2660,8 @@ def test_analyze_communication_cellchat_r_non_spatial_success(
 
     assert out.method == "cellchat_r"
     assert out.n_pairs == 2
-    assert out.n_significant == 3
+    # Every fake p-value is 0.05, which is not below CellChat's 0.05 cutoff.
+    assert out.n_significant == 0
     assert out.lr_pairs == ["L1^R1", "L2^R2"]
     assert out.method_data["prob_matrix"].shape == (2, 2, 2)
     assert out.method_data["lr_names"] == ["L1^R1", "L2-R2"]

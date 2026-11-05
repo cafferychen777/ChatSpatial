@@ -239,6 +239,22 @@ async def differential_expression(
     elif group2 not in adata.obs[group_key].values:
         raise ParameterError(f"Group '{group2}' not found in adata.obs['{group_key}']")
 
+    # min_cells guards a pairwise test exactly as it guards one-vs-rest markers.
+    group_labels = adata.obs[group_key]
+    compared_sizes = {group1: int((group_labels == group1).sum())}
+    compared_sizes[group2] = (
+        adata.n_obs - compared_sizes[group1]
+        if use_rest_as_reference
+        else int((group_labels == group2).sum())
+    )
+    too_small = {g: n for g, n in compared_sizes.items() if n < min_cells}
+    if too_small:
+        sizes = ", ".join(f"'{g}': {n}" for g, n in too_small.items())
+        raise DataError(
+            f"Group(s) below min_cells={min_cells}: {sizes}. Lower min_cells "
+            "or compare larger groups."
+        )
+
     # Perform differential expression analysis
 
     # Prepare the AnnData object for analysis

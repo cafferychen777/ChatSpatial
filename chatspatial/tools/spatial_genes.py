@@ -185,6 +185,42 @@ def _select_testable_genes(
     return mask
 
 
+def _sparkx_quality_filter(
+    counts: Any,
+    gene_mask: np.ndarray,
+    n_expressed: np.ndarray,
+    percentage: float,
+    min_total_counts: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Apply SPARK's ``CreateSPARKObject`` quality filter.
+
+    SPARK (Sun et al. 2020; ``SPARK::CreateSPARKObject``) keeps genes expressed
+    in at least ``floor(percentage * n_spots)`` spots, then keeps spots whose
+    total count over those genes exceeds ``min_total_counts``: ``percentage``
+    is a gene filter and ``min_total_counts`` a spot filter. ``sparkx`` itself
+    then drops genes with no counts in the kept spots; dropping them here keeps
+    the returned p-values aligned with the gene names sent to R.
+
+    Args:
+        counts: Spots x genes count matrix, sparse or dense.
+        gene_mask: Genes already allowed by the shared gene filters.
+        n_expressed: Number of expressing spots per gene (all spots).
+        percentage: Minimum fraction of spots expressing a gene.
+        min_total_counts: Spots need more than this many counts over the
+            kept genes.
+
+    Returns:
+        ``(gene_mask, spot_mask)`` boolean masks over genes and spots.
+    """
+    n_spots = counts.shape[0]
+    gene_mask = gene_mask & (n_expressed >= np.floor(percentage * n_spots))
+    spot_totals = np.asarray(counts[:, gene_mask].sum(axis=1)).ravel()
+    spot_mask = spot_totals > min_total_counts
+    kept_gene_totals = np.asarray(counts[spot_mask].sum(axis=0)).ravel()
+    gene_mask = gene_mask & (kept_gene_totals > 0)
+    return gene_mask, spot_mask
+
+
 def _rank_significant_genes(
     genes: Any,
     qvalues: Any,
@@ -846,24 +882,26 @@ async def _identify_spatial_genes_sparkx(
         adata, gene_names, params, gene_totals=gene_totals
     )
 
-    # TIER 1: Apply SPARK-X standard filtering (expression-based) - ON SPARSE MATRIX
+    # TIER 1: SPARK's own quality filter (CreateSPARKObject), on the sparse matrix
     percentage = params.sparkx_percentage
     min_total_counts = params.sparkx_min_total_counts
+    gene_mask, spot_mask = _sparkx_quality_filter(
+        sparse_counts, gene_mask, n_expressed, percentage, min_total_counts
+    )
 
-    # Filter genes: must be expressed in at least percentage of cells AND have min total counts
-    min_cells = int(np.ceil(n_spots * percentage))
-    expr_mask = (n_expressed >= min_cells) & (gene_totals >= min_total_counts)
-
-    gene_mask &= expr_mask  # Combine with previous filters
-
-    # Apply combined filter mask to sparse matrix (still sparse!)
-    if gene_mask.sum() < len(gene_names):
-        filtered_sparse = sparse_counts[:, gene_mask]
-        gene_names = [
-            gene for gene, keep in zip(gene_names, gene_mask, strict=True) if keep
-        ]
-    else:
-        filtered_sparse = sparse_counts
+    filtered_sparse = sparse_counts[spot_mask][:, gene_mask]
+    gene_names = [
+        gene for gene, keep in zip(gene_names, gene_mask, strict=True) if keep
+    ]
+    coords_array = coords_array[spot_mask]
+    n_dropped_spots = int((~spot_mask).sum())
+    if n_dropped_spots:
+        await ctx.warning(
+            f"SPARK-X: {n_dropped_spots} of {n_spots} spots have at most "
+            f"{min_total_counts} counts over the tested genes and were excluded "
+            "(sparkx_min_total_counts)."
+        )
+    n_spots = int(spot_mask.sum())
 
     # NOW convert filtered sparse matrix to dense (much smaller!)
     # copy=True ensures we don't modify original for dense input
@@ -876,18 +914,19 @@ async def _identify_spatial_genes_sparkx(
     # Update gene count after filtering
     n_genes = len(gene_names)
 
-    if n_genes == 0:
+    if n_genes == 0 or n_spots < 3:
         raise DataError(
-            "No genes passed the expression filter for SPARK-X. "
-            f"Try lowering min_pct (current: {percentage * 100:.0f}%) "
-            f"or min_total_counts (current: {min_total_counts})."
+            f"SPARK-X has {n_genes} genes and {n_spots} spots left after its "
+            "quality filter. Try lowering sparkx_percentage (current: "
+            f"{percentage * 100:.0f}% of spots) or sparkx_min_total_counts "
+            f"(current: {min_total_counts} counts per spot)."
         )
 
     # Transpose for SPARK format (genes × spots)
     counts_transposed = counts_matrix.T
 
     # Create spot names
-    spot_names = [str(name) for name in adata.obs_names]
+    spot_names = [str(name) for name in adata.obs_names[spot_mask]]
 
     r_env = validate_r_environment(
         ctx,
@@ -1047,6 +1086,7 @@ async def _identify_spatial_genes_sparkx(
         statistics={
             "n_genes_analyzed": len(results_df),
             "n_significant_genes": len(significant_genes_all),
+            "n_spots_tested": n_spots,
         },
     )
 

@@ -84,6 +84,19 @@ logger = logging.getLogger(__name__)
 CCC_UNS_KEY = "ccc"  # Main storage in adata.uns
 CCC_SPATIAL_SCORES_KEY = "ccc_spatial_scores"  # Spatial scores in adata.obsm
 CCC_SPATIAL_PVALS_KEY = "ccc_spatial_pvals"  # Spatial p-values in adata.obsm
+# Run-scoped LIANA kernel graph built from liana_bandwidth/liana_cutoff
+_LIANA_CONNECTIVITY_KEY = "liana_kernel_connectivities"
+# Options the FastCCC Cauchy combination merges (its upstream defaults)
+_FASTCCC_CAUCHY_SUMMARIES = ("Mean", "Median", "Q3", "Quantile_0.9")
+_FASTCCC_CAUCHY_AGGREGATIONS = ("Minimum", "Average")
+_FASTCCC_CAUCHY_COMBINATIONS = ("Arithmetic", "Geometric")
+_FASTCCC_SINGLE_METHOD_FIELDS = frozenset(
+    {
+        "fastccc_single_unit_summary",
+        "fastccc_complex_aggregation",
+        "fastccc_lr_combination",
+    }
+)
 CELLPHONEDB_DATABASE_VERSION = "v5.0.0"
 CELLPHONEDB_REQUIRED_TABLES = (
     "protein_table.csv",
@@ -574,10 +587,12 @@ async def _validate_ccc_params(
     if params.method == "liana":
         if (
             params.perform_spatial_analysis
+            and params.liana_bandwidth is None
             and "spatial_connectivities" not in adata.obsp
         ):
             raise DataNotFoundError(
-                "Spatial connectivity required. Run sq.gr.spatial_neighbors() first."
+                "Spatial connectivity required. Run sq.gr.spatial_neighbors() first, "
+                "or set liana_bandwidth to build a LIANA Gaussian-kernel graph."
             )
         validate_obs_column(adata, params.cell_type_key, "Cell type")
         if params.species == "mouse" and params.liana_resource == "consensus":
@@ -742,22 +757,33 @@ async def _analyze_communication_liana(
     """
     li = require("liana", ctx, feature="LIANA+ cell communication analysis")
 
+    connectivity_key = "spatial_connectivities"
     try:
-        # Ensure spatial connectivity is computed for spatial analysis
-        if (
-            params.perform_spatial_analysis
-            and "spatial_connectivities" not in adata.obsp
-        ):
-            bandwidth = params.liana_bandwidth or (300 if adata.n_obs > 3000 else 200)
-            sq = require("squidpy", ctx, feature="LIANA+ spatial neighbor graph")
-
-            sq.gr.spatial_neighbors(
+        if params.perform_spatial_analysis and params.liana_bandwidth is not None:
+            # liana_bandwidth and liana_cutoff are the arguments of LIANA's own
+            # kernel graph, li.ut.spatial_neighbors. Build that graph for this
+            # run only, so it neither replaces nor is replaced by a shared
+            # spatial_connectivities graph from another tool.
+            spatial_key = get_spatial_key(adata)
+            if spatial_key is None:
+                raise DataNotFoundError(
+                    "liana_bandwidth needs spatial coordinates in adata.obsm."
+                )
+            adata.obsp[_LIANA_CONNECTIVITY_KEY] = li.ut.spatial_neighbors(
                 adata,
-                coord_type="generic",
-                n_neighs=min(30, max(6, adata.n_obs // 100)),
-                radius=bandwidth,
-                delaunay=True,
-                set_diag=False,
+                bandwidth=params.liana_bandwidth,
+                cutoff=params.liana_cutoff,
+                kernel="gaussian",
+                spatial_key=spatial_key,
+                inplace=False,
+            )
+            connectivity_key = _LIANA_CONNECTIVITY_KEY
+        elif params.perform_spatial_analysis and (
+            "liana_cutoff" in params.model_fields_set
+        ):
+            await ctx.warning(
+                "liana_cutoff applies only to the graph built from liana_bandwidth; "
+                "the existing adata.obsp['spatial_connectivities'] was used as is."
             )
 
         if not params.species:
@@ -772,12 +798,16 @@ async def _analyze_communication_liana(
         if has_clusters and not params.perform_spatial_analysis:
             return _run_liana_cluster_analysis(adata, params, ctx, li)
         else:
-            return _run_liana_spatial_analysis(adata, params, ctx, li)
+            return _run_liana_spatial_analysis(
+                adata, params, ctx, li, connectivity_key=connectivity_key
+            )
 
     except ChatSpatialError:
         raise
     except Exception as e:
         raise ProcessingError(f"LIANA+ analysis failed: {e}") from e
+    finally:
+        adata.obsp.pop(_LIANA_CONNECTIVITY_KEY, None)
 
 
 def _get_liana_resource_name(species: str, resource_preference: str) -> str:
@@ -890,6 +920,7 @@ def _run_liana_spatial_analysis(
     params: CellCommunicationParameters,
     ctx: "ToolContext",
     li: Any,
+    connectivity_key: str = "spatial_connectivities",
 ) -> CCCStorage:
     """Run LIANA+ spatial bivariate analysis.
 
@@ -908,6 +939,7 @@ def _run_liana_spatial_analysis(
         resource_name=resource_name,
         local_name=params.liana_local_metric,
         global_name=global_metric,
+        connectivity_key=connectivity_key,
         n_perms=n_perms,
         mask_negatives=False,
         add_categories=True,
@@ -971,6 +1003,12 @@ def _run_liana_spatial_analysis(
             "nz_proportion": nz_prop,
             "fdr_method": "Benjamini-Hochberg",
             "alpha": alpha,
+            "connectivity_key": connectivity_key,
+            **(
+                {"bandwidth": params.liana_bandwidth, "cutoff": params.liana_cutoff}
+                if connectivity_key == _LIANA_CONNECTIVITY_KEY
+                else {}
+            ),
         },
         method_data={
             "spatial_scores": spatial_scores,  # Per-spot scores for adata.obsm
@@ -1857,18 +1895,6 @@ def _analyze_communication_cellchat_r(
             """
             )
 
-            # Project data (optional but recommended)
-            ro.r(
-                """
-                # Project data onto PPI network (optional)
-                tryCatch({
-                    cellchat <- projectData(cellchat, PPI.human)
-                }, error = function(e) {
-                    message("Skipping data projection: ", e$message)
-                })
-            """
-            )
-
             # Compute communication probability
             if has_spatial and params.cellchat_distance_use:
                 # Spatial mode with distance constraints
@@ -1941,11 +1967,6 @@ def _analyze_communication_cellchat_r(
                 # Count interactions
                 n_lr_pairs <- dim(net$prob)[3]
 
-                # Count significant interactions using p-value matrix
-                # (prob > 0 is necessary but NOT sufficient for significance)
-                pval_matrix <- net$pval
-                n_significant <- sum(pval_matrix < 0.05, na.rm = TRUE)
-
                 # Get top pathways
                 pathway_names <- rownames(netP$prob)
                 if (length(pathway_names) > 0) {
@@ -1956,22 +1977,13 @@ def _analyze_communication_cellchat_r(
                 } else {
                     top_pathways <- character(0)
                 }
-
-                # Get top LR pairs
-                if (nrow(lr_pairs) > 0) {
-                    top_lr <- head(lr_pairs$interaction_name, 10)
-                } else {
-                    top_lr <- character(0)
-                }
             """
             )
 
             # Convert results back to Python (force native types for h5ad compatibility)
             n_lr_pairs = int(ro.r("n_lr_pairs")[0])
-            n_significant_pairs = int(ro.r("n_significant")[0])
             # Force str() to ensure Python native strings (not rpy2 objects)
             top_pathways = [str(x) for x in ro.r("top_pathways")]
-            top_lr_pairs = [str(x) for x in ro.r("top_lr")]
 
             # Get full results for storage
             lr_pairs_df = ro.r("as.data.frame(lr_pairs)")
@@ -2002,8 +2014,26 @@ def _analyze_communication_cellchat_r(
                 for p in lr_pairs_df_py["interaction_name"].tolist()
             ]
 
-        # Standardize top LR pairs
-        top_lr_standardized = [standardize_lr_pair(p) for p in top_lr_pairs]
+        # An interaction is significant when any sender-receiver pair has a
+        # nonzero probability at CellChat's p < 0.05 (subsetCommunication's
+        # default), counted once per ligand-receptor pair like the other methods.
+        significant_entries = (pval_matrix_np < 0.05) & (prob_matrix_np > 0)
+        n_significant_pairs = (
+            int(significant_entries.any(axis=(0, 1)).sum())
+            if prob_matrix_np.ndim == 3
+            else 0
+        )
+
+        # Rank interactions by total communication probability; CellChat's
+        # LRsig table is in database order, so its head is not "top".
+        top_lr_standardized: list[str] = []
+        if prob_matrix_np.ndim == 3 and len(lr_axis_names) == prob_matrix_np.shape[2]:
+            strength = np.nansum(prob_matrix_np, axis=(0, 1))
+            order = np.argsort(-strength, kind="stable")
+            top_lr_standardized = _top_unique_lr_pairs(
+                (standardize_lr_pair(lr_axis_names[i]) for i in order),
+                params.plot_top_pairs,
+            )
 
         # Build unified storage structure
         return CCCStorage(
@@ -2088,6 +2118,14 @@ async def _analyze_communication_fastccc(
         fastccc = require("fastccc", ctx, feature="FastCCC cell communication analysis")
         if params.fastccc_use_cauchy:
             cauchy_analysis = fastccc.Cauchy_combination_of_statistical_analysis_methods
+            # The Cauchy combination runs every summary/aggregation/combination
+            # choice and merges their p-values, so the single choices are unused.
+            overridden = sorted(_FASTCCC_SINGLE_METHOD_FIELDS & params.model_fields_set)
+            if overridden:
+                await ctx.warning(
+                    f"{', '.join(overridden)} apply only with fastccc_use_cauchy=False; "
+                    "the Cauchy combination merges all of their options."
+                )
         else:
             statistical_analysis = fastccc.statistical_analysis_method
 
@@ -2161,14 +2199,9 @@ async def _analyze_communication_fastccc(
                     celltype_file_path=None,  # Using meta_key instead
                     counts_file_path=counts_file,
                     convert_type="hgnc_symbol",
-                    single_unit_summary_list=[
-                        "Mean",
-                        "Median",
-                        "Q3",
-                        "Quantile_0.9",
-                    ],
-                    complex_aggregation_list=["Minimum", "Average"],
-                    LR_combination_list=["Arithmetic", "Geometric"],
+                    single_unit_summary_list=list(_FASTCCC_CAUCHY_SUMMARIES),
+                    complex_aggregation_list=list(_FASTCCC_CAUCHY_AGGREGATIONS),
+                    LR_combination_list=list(_FASTCCC_CAUCHY_COMBINATIONS),
                     min_percentile=params.fastccc_min_percentile,
                     save_path=output_dir,
                     meta_key=params.cell_type_key,
@@ -2303,9 +2336,22 @@ async def _analyze_communication_fastccc(
             pvalues=pvalues,
             statistics={
                 "use_cauchy": params.fastccc_use_cauchy,
-                "single_unit_summary": params.fastccc_single_unit_summary,
-                "complex_aggregation": params.fastccc_complex_aggregation,
-                "lr_combination": params.fastccc_lr_combination,
+                **(
+                    {
+                        "single_unit_summary": "Cauchy combination of "
+                        + ", ".join(_FASTCCC_CAUCHY_SUMMARIES),
+                        "complex_aggregation": "Cauchy combination of "
+                        + ", ".join(_FASTCCC_CAUCHY_AGGREGATIONS),
+                        "lr_combination": "Cauchy combination of "
+                        + ", ".join(_FASTCCC_CAUCHY_COMBINATIONS),
+                    }
+                    if params.fastccc_use_cauchy
+                    else {
+                        "single_unit_summary": params.fastccc_single_unit_summary,
+                        "complex_aggregation": params.fastccc_complex_aggregation,
+                        "lr_combination": params.fastccc_lr_combination,
+                    }
+                ),
                 "min_percentile": params.fastccc_min_percentile,
                 "pvalue_threshold": threshold,
                 "use_deg": params.fastccc_use_deg,

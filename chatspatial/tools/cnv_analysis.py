@@ -17,7 +17,7 @@ import scanpy as sc
 from ..models.analysis import CNVResult
 from ..models.data import CNVParameters
 from ..utils import validate_obs_column
-from ..utils.adata_utils import store_analysis_metadata
+from ..utils.adata_utils import store_analysis_metadata, to_dense
 from ..utils.dependency_manager import require, validate_r_environment
 from ..utils.exceptions import (
     ChatSpatialError,
@@ -550,6 +550,14 @@ async def _infer_cnv_infercnvpy(
     n_genes_excluded = int((excluded_genes & genes_to_keep.to_numpy()).sum())
     genes_to_keep &= ~excluded_genes
     if params.exclude_chromosomes is not None:
+        present = set(adata_cnv.var["chromosome"].dropna().astype(str))
+        absent = sorted(set(params.exclude_chromosomes) - present)
+        if absent:
+            await ctx.warning(
+                f"exclude_chromosomes {absent} match no chromosome in "
+                f"adata.var['chromosome'] (e.g. {sorted(present)[:3]}); "
+                "nothing was excluded for them."
+            )
         genes_to_keep &= ~adata_cnv.var["chromosome"].isin(params.exclude_chromosomes)
     if not genes_to_keep.any():
         raise DataCompatibilityError(
@@ -586,12 +594,19 @@ async def _infer_cnv_infercnvpy(
         except Exception as e:
             await ctx.warning(f"Failed to cluster cells by CNV: {e}")
 
-        # Optional: Compute dendrogram
+        # Optional: Compute dendrogram. Without use_rep scanpy would build it
+        # from a PCA of the expression matrix, not from the CNV profiles that
+        # define the clusters and that the CNV heatmap reuses it for. scanpy
+        # averages the representation through a DataFrame, so it must be dense.
         if params.dendrogram:
+            dense_key = "X_cnv_dense_for_dendrogram"
             try:
-                sc.tl.dendrogram(clustering, groupby="cnv_clusters")
+                clustering.obsm[dense_key] = to_dense(clustering.obsm["X_cnv"])
+                sc.tl.dendrogram(clustering, groupby="cnv_clusters", use_rep=dense_key)
             except Exception as e:
                 await ctx.warning(f"Failed to compute dendrogram: {e}")
+            finally:
+                clustering.obsm.pop(dense_key, None)
 
         if clustering is not adata_cnv and "cnv_clusters" in clustering.obs:
             labels = clustering.obs["cnv_clusters"]
@@ -603,6 +618,10 @@ async def _infer_cnv_infercnvpy(
                 adata_cnv.uns["dendrogram_cnv_clusters"] = clustering.uns[
                     "dendrogram_cnv_clusters"
                 ]
+    elif params.dendrogram:
+        await ctx.warning(
+            "dendrogram=True needs cluster_cells=True; no dendrogram was computed."
+        )
 
     # Extract CNV statistics
 
