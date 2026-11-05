@@ -129,6 +129,7 @@ def _install_fake_rpy2_runtime(monkeypatch: pytest.MonkeyPatch, spark_factory) -
                 "data.frame": lambda **kwargs: kwargs,
                 "is.data.frame": lambda _obj: [True],
                 "$": lambda obj, key: obj.get(key) if isinstance(obj, dict) else None,
+                "rownames": lambda obj: obj.get("rownames", []),
             }
             self.matrix = lambda vec, nrow, ncol, byrow=True: _FakeRMatrix(
                 vec, nrow, ncol, byrow
@@ -899,6 +900,7 @@ async def test_sparkx_success_covers_filtering_and_housekeeping_warning(
                     {
                         "combinedPval": np.linspace(0.001, 0.02, n),
                         "adjustedPval": np.linspace(0.002, 0.04, n),
+                        "rownames": list(count_in.rownames),
                     }
                     if key == "res_mtest"
                     else None
@@ -970,6 +972,7 @@ async def test_sparkx_success_with_hvg_only_branch_and_low_result_warning(
                     {
                         "combinedPval": [0.01],
                         "adjustedPval": [0.02],
+                        "rownames": list(count_in.rownames[:1]),
                     }
                     if key == "res_mtest"
                     else None
@@ -1012,7 +1015,7 @@ async def test_sparkx_success_with_hvg_only_branch_and_low_result_warning(
     )
 
     assert out.n_genes_analyzed == 1
-    assert any("returned results for only" in w for w in ctx.warnings)
+    assert any("SPARK-X returned results for 1/3" in w for w in ctx.warnings)
 
 
 @pytest.mark.asyncio

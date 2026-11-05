@@ -674,6 +674,18 @@ async def preprocess_data(
             # It will be properly subsetted if SCT filters genes
             # Convert to sparse CSC matrix (genes × cells) for R's dgCMatrix
             counts_sparse = scipy.sparse.csc_matrix(adata.X.T)
+            # sctransform models log(total UMI) per cell and stops with
+            # 'cell attribute "log_umi" contains NA, NaN, or infinite value'
+            # on a cell without counts.
+            n_empty_cells = int(
+                np.count_nonzero(np.asarray(counts_sparse.sum(axis=0)).ravel() <= 0)
+            )
+            if n_empty_cells:
+                raise DataError(
+                    f"SCTransform cannot model {n_empty_cells} observations with "
+                    "zero total counts. Remove them first, e.g. with "
+                    "filter_cells_min_genes."
+                )
 
             # Keep the complete R session under one lock and conversion context.
             with r_env.local_context(numpy=True) as r_context:
@@ -740,6 +752,11 @@ async def preprocess_data(
                 n_filtered = adata.n_vars - len(kept_genes)
                 # Subset adata to keep only genes returned by SCTransform
                 adata = adata[:, kept_genes].copy()
+                await ctx.warning(
+                    f"SCTransform removed {n_filtered} of {n_genes_before_sct} "
+                    "genes detected in fewer than 5 cells (sctransform's "
+                    "min_cells); they are absent from the normalized data."
+                )
             else:
                 n_filtered = 0
 

@@ -57,6 +57,39 @@ from ..utils.mcp_utils import suppress_output  # noqa: E402
 # (single source of truth for name deduplication across the codebase)
 
 
+def _align_sparkx_results(
+    tested_genes: list[str],
+    result_genes: list[str],
+    pvalues: list[float],
+    adjusted_pvalues: list[float],
+) -> pd.DataFrame:
+    """Match SPARK-X ``res_mtest`` rows to the tested genes by name.
+
+    SPARK-X removes genes without counts before testing, so its rows are a
+    subset of the input genes and cannot be matched by position.
+    """
+    if not (len(result_genes) == len(pvalues) == len(adjusted_pvalues)):
+        raise ProcessingError(
+            "SPARK-X res_mtest row names do not match its p-value columns: "
+            f"{len(result_genes)} names, {len(pvalues)} p-values, "
+            f"{len(adjusted_pvalues)} adjusted p-values."
+        )
+    unknown = pd.Index(result_genes).difference(pd.Index(tested_genes))
+    if len(unknown) or not pd.Index(result_genes).is_unique:
+        raise ProcessingError(
+            "SPARK-X returned gene names that do not match the tested genes: "
+            f"{unknown[:10].tolist()}."
+        )
+    results_df = pd.DataFrame(
+        {"pvalue": pvalues, "adjusted_pvalue": adjusted_pvalues},
+        index=pd.Index(result_genes),
+    )
+    # Keep the input gene order for the genes SPARK-X tested.
+    ordered = [gene for gene in tested_genes if gene in results_df.index]
+    results_df = results_df.loc[ordered]
+    return results_df.rename_axis("gene").reset_index()
+
+
 def _calculate_sparse_gene_stats(X) -> tuple[np.ndarray, np.ndarray]:
     """Calculate gene statistics on sparse or dense matrix.
 
@@ -1010,21 +1043,20 @@ async def _identify_spatial_genes_sparkx(
                     )
                 adjusted_pval_list = [float(p) for p in adjusted_pvals]
 
-                # Create results dataframe
-                results_df = pd.DataFrame(
-                    {
-                        "gene": gene_names[: len(pval_list)],
-                        "pvalue": pval_list,
-                        "adjusted_pvalue": adjusted_pval_list,  # BY-corrected by SPARK-X
-                    }
+                # SPARK-X drops all-zero genes (after dropping all-zero spots)
+                # before testing, so its rows are matched to genes by name.
+                result_genes = [str(g) for g in ro.r["rownames"](pvals)]
+                results_df = _align_sparkx_results(
+                    gene_names, result_genes, pval_list, adjusted_pval_list
                 )
 
-                # Warn if returned genes much fewer than input genes
-                if len(results_df) < n_genes * 0.5:
+                if len(results_df) < n_genes:
                     await ctx.warning(
-                        f"SPARK-X returned results for only {len(results_df)}/{n_genes} genes. "
-                        f"This may indicate a problem with the R environment, SPARK package, or input data. "
-                        f"Consider checking R logs or trying SpatialDE as an alternative method."
+                        f"SPARK-X returned results for {len(results_df)}/{n_genes} "
+                        "tested genes; SPARK-X drops genes with no counts in the "
+                        "spots it keeps. The other "
+                        f"{n_genes - len(results_df)} genes are stored with "
+                        "sparkx_pval = sparkx_qval = 1.0 (not tested)."
                     )
 
             except ChatSpatialError:

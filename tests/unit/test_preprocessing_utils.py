@@ -1039,6 +1039,40 @@ async def test_preprocess_data_sct_success_subsets_genes_and_stores_metadata(
     assert ctx.saved_adata.uns["sctransform"]["n_genes_before"] == 120
     assert ctx.saved_adata.uns["sctransform"]["n_genes_after"] == 110
     assert "sct_residual_variance" in ctx.saved_adata.var.columns
+    assert any("SCTransform removed 10 of 120 genes" in w for w in ctx.warnings)
+
+
+@pytest.mark.asyncio
+async def test_preprocess_data_sct_rejects_cells_without_counts_before_r(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    _install_lightweight_preprocess_mocks(monkeypatch)
+    monkeypatch.setattr(
+        preprocessing_mod,
+        "sample_expression_values",
+        lambda _adata: np.array([0.0, 1.0, 2.0, 3.0]),
+    )
+    adata = _make_adata(n_obs=16, n_vars=120)
+    adata.X[[2, 9], :] = 0
+    environment = _install_fake_rpy2_for_sct(
+        monkeypatch,
+        pearson_residuals=np.zeros((120, 16), dtype=np.float32),
+        residual_variance=np.zeros(120, dtype=np.float32),
+        kept_genes=list(adata.var_names),
+    )
+
+    with pytest.raises(DataError, match="2 observations with zero total counts"):
+        await preprocess_data(
+            "d_empty_cells",
+            DummyCtx(adata),
+            PreprocessingParameters(
+                normalization="sct",
+                filter_cells_min_genes=None,
+                filter_mito_pct=None,
+                remove_mito_genes=False,
+            ),
+        )
+    assert environment.robjects.local_context_calls == 0
 
 
 @pytest.mark.asyncio
