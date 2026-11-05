@@ -2329,8 +2329,12 @@ class TestNonNegativeExpressionForTotalBasedStatistics:
         async with ss._nonnegative_expression(adata, ctx, "getis_ord"):
             lent = np.asarray(adata.X).copy()
 
+        # The lent matrix is the counts in log1p(CP10k) form, the matrix
+        # normalization="log" would have produced, not the raw counts.
+        counts = np.asarray(adata.raw.X, dtype=float)
+        expected = np.log1p(counts / counts.sum(axis=1, keepdims=True) * 1e4)
         assert lent.min() >= 0.0
-        np.testing.assert_allclose(lent, np.asarray(adata.raw.X))
+        np.testing.assert_allclose(lent, expected, rtol=1e-5)
         np.testing.assert_allclose(np.asarray(adata.X), residuals)
         assert "getis_ord" in ctx.warnings[0]
 
@@ -2373,12 +2377,15 @@ class TestNonNegativeExpressionForTotalBasedStatistics:
         import anndata as ad
 
         coords = np.array([[x, y] for x in range(8) for y in range(8)], dtype=float)
-        counts = np.full((len(coords), 1), 2.0, dtype=np.float32)
+        # gene_b is flat, so the library size the lent matrix is normalized by
+        # does not erase gene_a's hot corner.
+        counts = np.full((len(coords), 2), 2.0, dtype=np.float32)
+        counts[:, 1] = 200.0
         hot = (coords[:, 0] < 3) & (coords[:, 1] < 3)
         counts[hot, 0] = 40.0
 
         adata = ad.AnnData(counts.copy())
-        adata.var_names = ["gene_a"]
+        adata.var_names = ["gene_a", "gene_b"]
         adata.obsm["spatial"] = coords
         adata.raw = adata.copy()
         # Pearson residuals are centred, and their column total lands on either

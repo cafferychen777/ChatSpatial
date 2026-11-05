@@ -1758,6 +1758,74 @@ def build_log_normalized_view(
     return view, f"log1p-normalized {source.source}"
 
 
+def log_normalized_counts(
+    adata: "ad.AnnData",
+    target_sum: float = 1e4,
+) -> Optional[tuple[Any, str]]:
+    """Log-normalize the stored counts, column-aligned with ``adata.var_names``.
+
+    Pearson residuals and scaled data are signed deviations, not expression
+    levels. A method that reads expression (a total-based statistic, a model
+    trained on log-normalized input, a plot of expression) needs the counts
+    behind them, normalized by library size and log-transformed. The library
+    size is taken over every gene the counts source holds, so restricting the
+    current matrix to highly variable genes does not shrink it.
+
+    The sources are tried in the order of :func:`get_raw_data_source`
+    (``adata.raw``, then ``layers['counts']``, then ``X``), and a source is
+    used only when it holds integer counts for every current gene.
+
+    Args:
+        adata: Dataset whose counts are normalized.
+        target_sum: Total each observation is scaled to before ``log1p``.
+
+    Returns:
+        ``(matrix, source)`` with one column per ``adata.var_names`` entry, in
+        that order, or None when no integer counts cover the current genes.
+    """
+    candidates = []
+    if adata.raw is not None:
+        candidates.append(True)
+    candidates.append(False)
+
+    for prefer_complete_genes in candidates:
+        try:
+            source = get_raw_data_source(
+                adata,
+                prefer_complete_genes=prefer_complete_genes,
+                require_integer_counts=True,
+            )
+        except DataError:
+            continue
+        names = pd.Index(source.var_names.astype(str))
+        positions = names.get_indexer(adata.var_names.astype(str))
+        if np.any(positions < 0):
+            continue
+
+        counts = source.X
+        if sparse.issparse(counts):
+            counts = sparse.csr_matrix(counts, dtype=np.float32)
+        else:
+            counts = np.asarray(counts, dtype=np.float32)
+        library_size = np.asarray(counts.sum(axis=1), dtype=np.float64).ravel()
+        scale = np.divide(
+            target_sum,
+            library_size,
+            out=np.zeros_like(library_size),
+            where=library_size > 0,
+        ).astype(np.float32)
+
+        selected = counts[:, positions]
+        if sparse.issparse(selected):
+            normalized = sparse.csr_matrix(sparse.diags(scale) @ selected)
+            normalized.data = np.log1p(normalized.data)
+        else:
+            normalized = np.log1p(selected * scale[:, None])
+        return normalized, source.source
+
+    return None
+
+
 def get_gene_expression(
     adata: "ad.AnnData",
     gene: str,

@@ -11,6 +11,11 @@ there instead, so the default would colour these plots by raw count magnitude:
 one highly expressed gene flattens every other gene to the bottom of the scale.
 ``adata.X`` is also the matrix that drove clustering and differential
 expression, so reading it keeps the figures consistent with the analysis.
+When ``adata.X`` holds signed values (Pearson residuals, scaled data),
+``visualize_data`` passes these plots a view whose ``X`` is log1p-normalized
+counts instead (see ``core.expression_view_for_plotting``): residuals are not
+expression levels, and a dot plot would count a positive residual as
+expression.
 
 Replaces: heatmap, violin, dotplot, gene_correlation (from basic.py and multi_gene.py)
 """

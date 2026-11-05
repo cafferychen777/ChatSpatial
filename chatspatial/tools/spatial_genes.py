@@ -464,17 +464,20 @@ async def _identify_spatial_genes_spatialde(
             f"   • Or use method='flashs'/'sparkx' for faster analysis (typically 1-5 min)"
         )
 
-    # Calculate total counts per spot for regress_out
-    total_counts = pd.DataFrame(
-        {"total_counts": counts.sum(axis=1)}, index=counts.index
-    )
+    # Library size for regress_out. SpatialDE's workflow sums every observed
+    # gene (total_counts >= 3), not only the genes tested: with the default
+    # test_only_hvg=True the tested set is the highly variable genes, whose
+    # sum is a different covariate from sequencing depth.
+    observed = np.flatnonzero(gene_totals >= 3)
+    library_size = np.asarray(raw_data[:, observed].sum(axis=1)).ravel()
+    total_counts = pd.DataFrame({"total_counts": library_size}, index=counts.index)
 
     # Filter out spots with zero total counts to avoid log(0) in regression
     zero_count_mask = total_counts["total_counts"] == 0
     if zero_count_mask.any():
         n_zero = int(zero_count_mask.sum())
         await ctx.warning(
-            f"{n_zero} spots have zero total counts for selected genes "
+            f"{n_zero} spots have zero total counts "
             "and will be excluded from SpatialDE analysis."
         )
         counts = counts.loc[~zero_count_mask]
