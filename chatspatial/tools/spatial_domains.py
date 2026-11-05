@@ -150,7 +150,11 @@ def _build_domain_suffix(params: SpatialDomainParameters) -> str:
 #   counts          the backend normalizes and log-transforms internally
 #                   (SpaGCN's detect_spatial_domains_ez_mode runs
 #                   normalize_per_cell + log1p on whatever it receives, so
-#                   log-normalized input would be log-transformed twice).
+#                   log-normalized input would be log-transformed twice). It
+#                   also filters genes itself (prefilter_genes,
+#                   prefilter_specialgenes) and the published recipe gives it
+#                   every gene, so it receives all genes of the counts, not the
+#                   highly variable subset.
 #   log_normalized  the backend's tutorials run normalize_total + log1p before
 #                   it (STAGATE, BANKSY); raw counts and residuals are not its
 #                   input.
@@ -223,18 +227,10 @@ async def _prepare_domain_input(
                 "method='leiden' or 'stagate', which accept normalized data."
             ) from exc
         names = pd.Index(source.var_names.astype(str))
-        positions = names.get_indexer(pd.Index(genes).astype(str))
-        positions = positions[positions >= 0]
-        if positions.size == 0:
-            raise DataError(
-                f"None of the selected genes are present in the counts "
-                f"({source.source}) that {method} needs."
-            )
-        matrix = source.X[:, positions].copy()
         workspace = _workspace_with_context(
-            adata, matrix, pd.DataFrame(index=names[positions])
+            adata, source.X.copy(), pd.DataFrame(index=names)
         )
-        return workspace, f"counts ({source.source})"
+        return workspace, f"counts ({source.source}, all {len(names)} genes)"
 
     if representation == "log_normalized":
         has_negatives = _has_negative_values(adata.X)
@@ -341,6 +337,15 @@ async def identify_spatial_domains(
                 "Using all genes instead."
             )
         hvg_mask = adata.var["highly_variable"] if use_hvg else None
+        if (
+            params.method == "spagcn"
+            and params.use_highly_variable
+            and "use_highly_variable" in params.model_fields_set
+        ):
+            await ctx.warning(
+                "SpaGCN filters genes itself and receives all genes of the "
+                "counts, so use_highly_variable=True was not applied."
+            )
 
         # Steps 2-3: Hand each backend the representation it documents, and
         # create the working copy EXACTLY ONCE with the final gene selection.
@@ -554,12 +559,14 @@ async def _identify_domains_spagcn(
                 "This may result in unstable or noisy domain assignments."
             )
 
-        # For SpaGCN, we need pixel coordinates for histology
-        # If not available, use array coordinates
-        x_array = coords[:, 0].tolist()
-        y_array = coords[:, 1].tolist()
+        # SpaGCN's x is the image row and y the image column: extract_color
+        # reads image[x_pixel, y_pixel] (the tutorial passes pxl_row_in_fullres
+        # as x_pixel). obsm['spatial'] stores (x, y) = (column, row).
+        x_array = coords[:, 1].tolist()
+        y_array = coords[:, 0].tolist()
         x_pixel = x_array.copy()
         y_pixel = y_array.copy()
+        patch_size = params.spagcn_b
 
         # Create a dummy histology image if not available
         img = None
@@ -619,8 +626,13 @@ async def _identify_domains_spagcn(
             use_histology = False
             img = np.ones((100, 100, 3), dtype=np.uint8) * 255
         else:
+            # Pixel coordinates and the patch size b are in the units of the
+            # image that is read: SpaGCN's b=49 is a full-resolution patch, so
+            # a hires or lowres image takes it scaled like the coordinates.
+            # Both are truncated to int, as the SpaGCN tutorial does.
             x_pixel = [int(x * scale_factor) for x in x_array]
             y_pixel = [int(y * scale_factor) for y in y_array]
+            patch_size = max(1, int(params.spagcn_b * scale_factor))
 
         # Call SpaGCN with error handling and timeout protection
         try:
@@ -642,7 +654,7 @@ async def _identify_domains_spagcn(
                         n_clusters=params.n_domains,
                         histology=use_histology,
                         s=params.spagcn_s,
-                        b=params.spagcn_b,
+                        b=patch_size,
                         p=params.spagcn_p,
                         # SpaGCN draws from Python, torch and NumPy generators,
                         # each with its own seed argument; seeding only one of
@@ -687,6 +699,9 @@ async def _identify_domains_spagcn(
             "use_histology": use_histology,
             "random_seed": params.spagcn_random_seed,
         }
+        if use_histology:
+            statistics["histology_patch_size_px"] = patch_size
+            statistics["histology_scale_factor"] = float(scale_factor)
 
         return domain_labels, None, statistics
 

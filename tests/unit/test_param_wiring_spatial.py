@@ -718,3 +718,132 @@ def test_stalign_forwards_every_field(monkeypatch: pytest.MonkeyPatch):
     assert recorded["image_size"] == [(40, 50), (40, 50)]
     # stalign_use_expression=False rasterizes a uniform intensity.
     assert all(np.all(values == 1.0) for values in recorded["intensity"])
+
+
+# =============================================================================
+# SpaGCN input: gene set and histology geometry
+# =============================================================================
+
+
+@pytest.mark.asyncio
+async def test_spagcn_receives_every_count_gene_not_the_hvg_subset(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """SpaGCN filters genes itself; the published recipe gives it all genes."""
+    full = _adata(n_obs=80, n_vars=30)
+    adata = full[:, :12].copy()  # the current gene set after preprocessing
+    adata.raw = full.copy()
+    adata.var["highly_variable"] = [True] * 4 + [False] * 8
+    adata.X = np.log1p(adata.X)
+    seen: dict = {}
+
+    async def _backend(adata_subset, _params, _ctx):
+        seen["adata"] = adata_subset.copy()
+        return ["0"] * adata_subset.n_obs, None, {}
+
+    monkeypatch.setattr(sd, "_identify_domains_spagcn", _backend)
+    monkeypatch.setattr(sd, "store_analysis_metadata", lambda *_a, **_k: None)
+    monkeypatch.setattr(sd, "export_analysis_result", lambda *_a, **_k: [])
+    ctx = _Ctx(adata)
+    await sd.identify_spatial_domains(
+        "d",
+        ctx,
+        SpatialDomainParameters(
+            method="spagcn", refine_domains=False, use_highly_variable=True
+        ),
+    )
+
+    received = seen["adata"]
+    assert list(received.var_names) == list(full.var_names)
+    np.testing.assert_array_equal(np.asarray(received.X), np.asarray(full.X))
+    np.testing.assert_array_equal(received.obsm["spatial"], full.obsm["spatial"])
+    assert any("use_highly_variable=True was not applied" in w for w in ctx.warnings)
+
+
+def _histology_adata(scale_factor: float) -> tuple[ad.AnnData, np.ndarray]:
+    """Spots on a non-square tissue; each image pixel stores its (row, col)."""
+    full_res_rows, full_res_cols = 2000, 3000
+    rows = np.array([10.0, 1006.0, 1990.0, 500.0, 1500.0, 1234.0] * 10)
+    cols = np.array([2990.0, 20.0, 1500.0, 2222.0, 777.0, 1006.0] * 10)
+    adata = _adata(n_obs=rows.size, n_vars=12)
+    adata.obsm["spatial"] = np.column_stack([cols, rows])  # (x, y) = (col, row)
+    shape = (int(full_res_rows * scale_factor), int(full_res_cols * scale_factor))
+    row_index, col_index = np.indices(shape)
+    image = np.stack([row_index, col_index, np.zeros(shape)], axis=-1)
+    adata.uns["spatial"] = {
+        "lib": {
+            "images": {"hires": image.astype(np.float32)},
+            "scalefactors": {"tissue_hires_scalef": scale_factor},
+        }
+    }
+    return adata, image
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scale_factor", [0.15, 0.1])
+async def test_spagcn_histology_reads_each_spot_at_its_row_and_column(
+    scale_factor, monkeypatch: pytest.MonkeyPatch
+):
+    calls: list[dict] = []
+
+    def _ez_mode(adata, img, x_array, y_array, x_pixel, y_pixel, **kwargs):
+        calls.append(
+            {
+                "img": img,
+                "x_pixel": list(x_pixel),
+                "y_pixel": list(y_pixel),
+                **kwargs,
+            }
+        )
+        return ["0"] * adata.n_obs
+
+    spg = SimpleNamespace(
+        prefilter_genes=lambda *_a, **_k: None,
+        prefilter_specialgenes=lambda *_a, **_k: None,
+    )
+    monkeypatch.setattr(sd, "require", lambda *_a, **_k: spg)
+    monkeypatch.setattr(
+        sd,
+        "require_module",
+        lambda *_a, **_k: SimpleNamespace(detect_spatial_domains_ez_mode=_ez_mode),
+    )
+    monkeypatch.setattr(sd, "run_sync_with_timeout", _inline)
+    adata, image = _histology_adata(scale_factor)
+    full_res = adata.obsm["spatial"].copy()
+
+    params = SpatialDomainParameters(method="spagcn", spagcn_use_histology=True)
+    _, _, stats = await sd._identify_domains_spagcn(adata, params, _Ctx(adata))
+
+    call = calls[0]
+    # Truncated to int like the SpaGCN tutorial: 1006 * 0.15 = 150.9 -> 150.
+    expected_rows = [int(r * scale_factor) for r in full_res[:, 1]]
+    expected_cols = [int(c * scale_factor) for c in full_res[:, 0]]
+    assert call["x_pixel"] == expected_rows
+    assert call["y_pixel"] == expected_cols
+    # b=49 is a full-resolution patch; in this image it is int(49 * scale).
+    assert call["b"] == int(49 * scale_factor)
+    assert stats["histology_patch_size_px"] == int(49 * scale_factor)
+
+    # SpaGCN's extract_color reads image[x_pixel, y_pixel]: every spot must
+    # land on the pixel that encodes its own row and column.
+    img = call["img"]
+    assert img.shape[:2] == image.shape[:2]
+    for x, y, row, col in zip(
+        call["x_pixel"], call["y_pixel"], expected_rows, expected_cols, strict=True
+    ):
+        assert tuple(img[x, y, :2]) == (row, col)
+
+    if scale_factor == 0.15:
+        # The geometry of the forensics reference arm (hires, b 49 -> 7).
+        assert call["b"] == 7
+
+
+@pytest.mark.asyncio
+async def test_spagcn_without_histology_keeps_full_resolution_coordinates_and_b(
+    spagcn_calls,
+):
+    adata, _ = _histology_adata(0.15)
+    params = SpatialDomainParameters(method="spagcn", spagcn_use_histology=False)
+    _, _, stats = await sd._identify_domains_spagcn(adata, params, _Ctx(adata))
+    assert spagcn_calls[0]["b"] == 49
+    assert "histology_patch_size_px" not in stats

@@ -260,15 +260,17 @@ async def test_spagcn_receives_counts_because_it_normalizes_them_itself(
     """detect_spatial_domains_ez_mode runs normalize_per_cell + log1p itself.
 
     Under normalization='log' it used to receive log-normalized X and
-    log-transformed it a second time.
+    log-transformed it a second time. It also filters genes itself, and the
+    published recipe gives it every gene, so it receives all genes of the
+    counts rather than the highly variable subset.
     """
     adata = await _prepared(state)
-    hvg = _hvg(adata)
+    counts = adata.raw if adata.raw is not None else adata
 
     received = await _domain_input("spagcn", adata, monkeypatch)
 
-    assert list(received.var_names) == list(adata.var_names[hvg])
-    np.testing.assert_allclose(_dense(received.X), _counts_of(adata)[:, hvg])
+    assert list(received.var_names) == list(counts.var_names)
+    np.testing.assert_allclose(_dense(received.X), _dense(counts.X))
     assert "spatial" in received.obsm
 
 
