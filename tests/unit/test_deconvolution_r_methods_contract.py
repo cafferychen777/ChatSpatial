@@ -512,11 +512,13 @@ def test_rctd_deconvolve_raises_for_negative_proportions(
         rctd_module.deconvolve(data, mode="full")
 
 
-def test_rctd_preserves_distinct_cell_type_labels_supported_by_r(
+def test_rctd_renames_slash_labels_for_spacexr_and_reports_original_labels(
     minimal_spatial_adata, monkeypatch: pytest.MonkeyPatch
 ):
+    # spacexr::check_cell_types rejects "/", which atlas labels such as
+    # "L2/3 IT" contain; "A_B" already exists, so the R name must not reuse it.
     data = _prepared_data(minimal_spatial_adata)
-    data.reference.obs["cell_type"] = ["A/B"] * 30 + ["A B"] * 30
+    data.reference.obs["cell_type"] = ["A/B"] * 30 + ["A_B"] * 30
     _install_fake_r_modules(monkeypatch, ro_r=lambda _code: None)
     monkeypatch.setattr(
         rctd_module,
@@ -524,17 +526,75 @@ def test_rctd_preserves_distinct_cell_type_labels_supported_by_r(
         lambda _mode, _robjects: pd.DataFrame(
             np.tile([0.6, 0.4], (data.spatial.n_obs, 1)),
             index=data.spatial.obs_names,
-            columns=["A/B", "A B"],
+            columns=["A_B_2", "A_B"],
         ),
     )
 
-    proportions, _stats = rctd_module.deconvolve(data, mode="full")
+    proportions, stats = rctd_module.deconvolve(data, mode="full")
 
     import rpy2.robjects as ro
 
     assert ro.globalenv == {}
-    assert set(ro.last_localenv["cell_types_vec"]) == {"A/B", "A B"}
-    assert proportions.columns.tolist() == ["A/B", "A B"]
+    assert set(ro.last_localenv["cell_types_vec"]) == {"A_B_2", "A_B"}
+    assert proportions.columns.tolist() == ["A/B", "A_B"]
+    np.testing.assert_allclose(proportions["A/B"], 0.6)
+    assert stats["cell_types"] == ["A/B", "A_B"]
+    assert stats["cell_types_renamed_for_spacexr"] == {"A/B": "A_B_2"}
+
+
+def test_sanitize_rctd_cell_types_is_reversible_and_leaves_safe_names():
+    labels = pd.Series(["L2/3 IT", "L5 ET", "L2/3 IT", "L2_3 IT", "a/b/c"])
+
+    r_labels, from_r = rctd_module.sanitize_rctd_cell_types(labels)
+
+    assert not any("/" in name for name in r_labels)
+    assert r_labels.nunique() == labels.nunique()
+    assert r_labels.map(from_r).tolist() == labels.tolist()
+    assert from_r["L5 ET"] == "L5 ET"
+    assert from_r["L2_3 IT"] == "L2_3 IT"
+    assert from_r["a_b_c"] == "a/b/c"
+
+
+def test_rctd_restores_spots_spacexr_dropped_as_filtered_zero_rows(
+    minimal_spatial_adata, monkeypatch: pytest.MonkeyPatch
+):
+    # create.RCTD drops spots below UMI_min, so spacexr returns fewer rows.
+    data = _prepared_data(minimal_spatial_adata)
+    _install_fake_r_modules(monkeypatch, ro_r=lambda _code: None)
+    kept = data.spatial.obs_names[2:]
+    monkeypatch.setattr(
+        rctd_module,
+        "_extract_rctd_results",
+        lambda _mode, _robjects: pd.DataFrame(
+            np.tile([0.3, 0.1], (len(kept), 1)), index=kept, columns=["A", "B"]
+        ),
+    )
+
+    proportions, stats = rctd_module.deconvolve(data, mode="full")
+
+    assert proportions.index.tolist() == data.spatial.obs_names.tolist()
+    assert proportions.iloc[:2].to_numpy().sum() == 0.0
+    np.testing.assert_allclose(proportions.iloc[2:].sum(axis=1), 1.0)
+    assert stats["n_filtered_spots"] == 2
+    status = stats["_backend_outputs"]["obs"]["rctd_status"]
+    assert status.tolist() == ["filtered"] * 2 + ["analyzed"] * len(kept)
+
+
+def test_rctd_rejects_spot_ids_outside_the_spatial_dataset(
+    minimal_spatial_adata, monkeypatch: pytest.MonkeyPatch
+):
+    data = _prepared_data(minimal_spatial_adata)
+    _install_fake_r_modules(monkeypatch, ro_r=lambda _code: None)
+    monkeypatch.setattr(
+        rctd_module,
+        "_extract_rctd_results",
+        lambda _mode, _robjects: pd.DataFrame(
+            [[0.5, 0.5]], index=["not-a-spot"], columns=["A", "B"]
+        ),
+    )
+
+    with pytest.raises(ProcessingError, match="not in the spatial dataset"):
+        rctd_module.deconvolve(data, mode="full")
 
 
 def test_rctd_deconvolve_warns_on_nan_and_returns_stats(
@@ -545,7 +605,7 @@ def test_rctd_deconvolve_warns_on_nan_and_returns_stats(
 
     out_df = pd.DataFrame(
         {"A": [0.7, np.nan], "B": [0.3, 0.6]},
-        index=["s1", "s2"],
+        index=data.spatial.obs_names[:2],
     )
     monkeypatch.setattr(
         rctd_module, "_extract_rctd_results", lambda _mode, _robjects: out_df
@@ -554,7 +614,7 @@ def test_rctd_deconvolve_warns_on_nan_and_returns_stats(
     with pytest.warns(UserWarning, match="NaN values"):
         proportions, stats = rctd_module.deconvolve(data, mode="full")
 
-    assert proportions.shape == (2, 2)
+    assert proportions.shape == (data.spatial.n_obs, 2)
     assert stats["method"] == "RCTD-full"
 
 
@@ -766,5 +826,6 @@ def test_rctd_doublet_extraction_fills_reject_spots_from_full_fit():
 
     ro = SimpleNamespace(r=_ro_r, conversion=SimpleNamespace(rpy2py=lambda x: x))
     rctd_module._extract_rctd_results("doublet", ro)
-    assert 'spot_class == "reject"' in calls[0]
-    assert "myRCTD@results$weights" in calls[0]
+    assert calls[0] == rctd_module._RCTD_DOUBLET_EXTRACTION_CODE
+    assert "full_weights <- as.matrix(results$weights)" in calls[0]
+    assert "weights_matrix[full_rows, ] <- full_weights[" in calls[0]

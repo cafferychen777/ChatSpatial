@@ -405,3 +405,109 @@ async def test_store_results_no_unassigned_when_all_rows_have_signal(
 
     assert "unassigned" not in result.cell_types
     assert result.n_cell_types == 2
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_store_results_restores_spots_a_backend_dropped(
+    minimal_spatial_adata, monkeypatch: pytest.MonkeyPatch
+):
+    """CARD and spacexr drop low-count spots; one such spot must not fail the run."""
+    adata = minimal_spatial_adata.copy()
+    ctx = DummyCtx({"d1": adata})
+    captured: dict[str, object] = {}
+    monkeypatch.setattr(
+        deconv_module,
+        "store_analysis_metadata",
+        lambda _adata, **kwargs: captured.update(kwargs),
+    )
+    monkeypatch.setattr(deconv_module, "export_analysis_result", lambda *a, **k: None)
+
+    kept = adata.obs_names[3:]
+    proportions = pd.DataFrame(
+        {"T": np.full(len(kept), 0.6), "B": np.full(len(kept), 0.4)},
+        index=kept[::-1],
+    )
+
+    result = await _store_results(
+        spatial_adata=adata,
+        proportions=proportions,
+        stats={"n_spots": len(kept), "genes_used": adata.n_vars},
+        method="card",
+        data_id="d1",
+        ctx=ctx,
+    )
+
+    stored = adata.obsm["deconvolution_card"]
+    assert stored.shape == (adata.n_obs, 2)
+    assert stored[:3].sum() == 0.0
+    np.testing.assert_allclose(stored[3:], np.tile([0.6, 0.4], (len(kept), 1)))
+    assert adata.obs["dominant_celltype_card"].iloc[:3].tolist() == ["unassigned"] * 3
+    assert result.n_spots == adata.n_obs
+    assert result.statistics["n_dropped_spots"] == 3
+    assert captured["statistics"]["n_dropped_spots"] == 3
+    # One warning naming the count and the CARD filter, not a second
+    # "assigned no cell type" warning for the same spots.
+    assert len(ctx.warnings) == 1
+    assert "card dropped 3 of 60 spots" in ctx.warnings[0]
+    assert "card_minCountGene" in ctx.warnings[0]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_store_results_still_rejects_spot_ids_outside_the_dataset(
+    minimal_spatial_adata, monkeypatch: pytest.MonkeyPatch
+):
+    adata = minimal_spatial_adata.copy()
+    ctx = DummyCtx({"d1": adata})
+    monkeypatch.setattr(deconv_module, "store_analysis_metadata", lambda *a, **k: None)
+    monkeypatch.setattr(deconv_module, "export_analysis_result", lambda *a, **k: None)
+    proportions = pd.DataFrame(
+        {"T": [0.5, 0.5], "B": [0.5, 0.5]}, index=[adata.obs_names[0], "ghost"]
+    )
+
+    with pytest.raises(ProcessingError, match="1 unexpected"):
+        await _store_results(
+            spatial_adata=adata,
+            proportions=proportions,
+            stats={},
+            method="card",
+            data_id="d1",
+            ctx=ctx,
+        )
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_store_results_reports_rctd_filtered_spots_and_backend_warnings(
+    minimal_spatial_adata, monkeypatch: pytest.MonkeyPatch
+):
+    adata = minimal_spatial_adata.copy()
+    ctx = DummyCtx({"d1": adata})
+    monkeypatch.setattr(deconv_module, "store_analysis_metadata", lambda *a, **k: None)
+    monkeypatch.setattr(deconv_module, "export_analysis_result", lambda *a, **k: None)
+
+    values = np.tile([0.6, 0.4], (adata.n_obs, 1))
+    values[:2] = 0.0
+    status = np.array(["filtered"] * 2 + ["analyzed"] * (adata.n_obs - 2))
+    result = await _store_results(
+        spatial_adata=adata,
+        proportions=pd.DataFrame(values, index=adata.obs_names, columns=["T", "B"]),
+        stats={
+            "n_filtered_spots": 2,
+            "_backend_outputs": {"obs": {"rctd_status": status}, "obsm": {}},
+            "_ctx_warnings": ["backend note"],
+        },
+        method="rctd",
+        data_id="d1",
+        ctx=ctx,
+    )
+
+    assert ctx.warnings[0] == "backend note"
+    assert len(ctx.warnings) == 2
+    assert "rctd dropped 2 of 60 spots" in ctx.warnings[1]
+    assert "UMI_min" in ctx.warnings[1]
+    assert result.statistics["n_dropped_spots"] == 2
+    assert "_ctx_warnings" not in result.statistics
+    assert adata.obs["rctd_status"].iloc[:2].tolist() == ["filtered", "filtered"]
+    assert adata.uns["rctd_backend"]["n_filtered_spots"] == 2

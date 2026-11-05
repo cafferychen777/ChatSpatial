@@ -1337,7 +1337,7 @@ class DeconvolutionParameters(StrictParameters):
         description="Reference model learning rate. Cell2location only.",
     )
     cell2location_lr: Annotated[float, Field(gt=0)] = Field(
-        0.005,
+        0.002,
         description="Model learning rate. Cell2location only.",
     )
     cell2location_ref_model_train_size: Annotated[float, Field(gt=0, le=1)] = Field(
@@ -1467,15 +1467,15 @@ class DeconvolutionParameters(StrictParameters):
     # CARD specific parameters
     card_minCountGene: Annotated[int, Field(gt=0)] = Field(
         100,
-        description="Minimum total counts per gene. CARD only.",
+        description="Minimum total counts per spot; CARD drops spots below it. CARD only.",
     )
     card_minCountSpot: Annotated[int, Field(gt=0)] = Field(
         5,
-        description="Minimum spots expressing a gene. CARD only.",
+        description="Keep genes expressed in more than this many spots. CARD only.",
     )
     card_sample_key: Optional[str] = Field(
         None,
-        description="Sample/batch column for multi-sample analysis. CARD only.",
+        description="Reference column of sample IDs; CARD averages cell-type profiles across samples. CARD only.",
     )
     card_imputation: bool = Field(
         False,

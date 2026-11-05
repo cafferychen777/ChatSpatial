@@ -137,6 +137,9 @@ spatial-stats = [
 deconvolution = [
     "flashdeconv>=0.2.0",
     "cell2location>=0.1.4; sys_platform != 'darwin' or platform_machine != 'x86_64'",
+    # cell2location <=0.1.5 imports pyro.infer.autoguide.utils.deep_getattr,
+    # which pyro-ppl 1.9.2 removed.
+    "pyro-ppl>=1.8.0,<1.9.2; sys_platform != 'darwin' or platform_machine != 'x86_64'",
 ]
 
 # Cell type annotation and spatial mapping methods.
@@ -223,6 +226,7 @@ full = [
     # Deconvolution and annotation
     "flashdeconv>=0.2.0",
     "cell2location>=0.1.4; sys_platform != 'darwin' or platform_machine != 'x86_64'",
+    "pyro-ppl>=1.8.0,<1.9.2; sys_platform != 'darwin' or platform_machine != 'x86_64'",
     "tangram-sc>=1.0.0; sys_platform != 'darwin' or platform_machine != 'x86_64'",
     "singler>=0.4.0; sys_platform != 'win32'",
     "singlecellexperiment>=0.4.0; sys_platform != 'win32'",

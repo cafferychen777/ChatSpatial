@@ -415,6 +415,50 @@ def _dispatch_method(
     return deconvolve_func(data, **kwargs)
 
 
+# Why a backend may return fewer spots than it was given, for the warning.
+_DROPPED_SPOT_REASONS = {
+    "rctd": (
+        "RCTD excludes spots with fewer total counts than its UMI_min "
+        "(100 by default)"
+    ),
+    "card": (
+        "CARD removes spots whose total counts are below card_minCountGene "
+        "or that have no counts on its informative genes"
+    ),
+}
+
+
+def _restore_dropped_spots(
+    proportions: pd.DataFrame,
+    obs_names: pd.Index,
+) -> tuple[pd.DataFrame, np.ndarray]:
+    """Add all-zero rows for spots a backend dropped during its own QC.
+
+    R backends (CARD, spacexr) filter low-count spots internally and return
+    proportions only for the spots they kept. Those spots are restored with
+    all-zero proportions, the convention for spots without a result (they are
+    labelled 'unassigned'), so one low-count spot does not fail the run.
+    Output that cannot be a subset of the input (unknown or duplicate IDs, or
+    no rows at all) is returned unchanged for validation to reject.
+
+    Returns:
+        Tuple of (proportions, boolean mask over ``obs_names`` of restored spots).
+    """
+    expected = pd.Index(obs_names.map(str))
+    no_drops = np.zeros(len(expected), dtype=bool)
+    if not isinstance(proportions, pd.DataFrame) or proportions.empty:
+        return proportions, no_drops
+    index = proportions.index.map(str)
+    if not index.is_unique or len(index.difference(expected)):
+        return proportions, no_drops
+    dropped = ~np.asarray(expected.isin(index), dtype=bool)
+    if not dropped.any():
+        return proportions, no_drops
+    restored = proportions.copy()
+    restored.index = index
+    return restored.reindex(expected, fill_value=0.0), dropped
+
+
 def _validate_and_align_proportions(
     proportions: pd.DataFrame,
     obs_names: pd.Index,
@@ -577,6 +621,7 @@ async def _store_results(
 ) -> DeconvolutionResult:
     """Store deconvolution results in AnnData and return result object."""
     proportions_key = f"deconvolution_{method}"
+    proportions, restored = _restore_dropped_spots(proportions, spatial_adata.obs_names)
     aligned = _validate_and_align_proportions(
         proportions, spatial_adata.obs_names, method
     )
@@ -584,8 +629,31 @@ async def _store_results(
     full_proportions = aligned.to_numpy(copy=True)
     result_stats = dict(stats)
     backend_outputs = result_stats.pop("_backend_outputs", None)
+    backend_warnings = result_stats.pop("_ctx_warnings", None) or []
     result_stats["n_spots"] = len(full_proportions)
     result_stats["n_cell_types"] = len(cell_types)
+
+    for message in backend_warnings:
+        await ctx.warning(message)
+
+    # Spots the backend did not analyze: rows it left out, plus rows it kept
+    # but marked as filtered (both RCTD backends report rctd_status).
+    dropped = restored.copy()
+    status = ((backend_outputs or {}).get("obs") or {}).get("rctd_status")
+    if status is not None and len(status) == len(dropped):
+        dropped |= np.asarray(status) == "filtered"
+    n_dropped = int(dropped.sum())
+    result_stats["n_dropped_spots"] = n_dropped
+    if n_dropped:
+        reason = _DROPPED_SPOT_REASONS.get(method)
+        await ctx.warning(
+            f"{method} dropped {n_dropped} of {len(full_proportions)} spots "
+            f"({n_dropped / len(full_proportions):.1%}) before fitting"
+            + (f" ({reason})" if reason else "")
+            + ". They are kept with all-zero proportions and labelled "
+            f"'unassigned' in obs['dominant_celltype_{method}'];"
+            " statistics['n_dropped_spots'] records the count."
+        )
 
     auxiliary_keys: dict[str, list[str]] = {"obs": [], "obsm": [], "uns": []}
     if method == "rctd":
@@ -614,9 +682,10 @@ async def _store_results(
     # NOT a column in the proportions matrix.  Metadata cell_types must
     # match the proportions matrix columns exactly to avoid downstream
     # DataFrame construction errors.
-    n_unassigned = int(zero_mask.sum())
-    has_unassigned = n_unassigned > 0
-    if has_unassigned:
+    has_unassigned = bool(zero_mask.any())
+    # Dropped spots were reported above; this counts analyzed spots only.
+    n_unassigned = int((zero_mask & ~dropped).sum())
+    if n_unassigned:
         # A spot with no proportions carries no result. Reporting the run as a
         # success without saying so leaves an empty map looking like a finding.
         fraction = n_unassigned / len(full_proportions)
@@ -660,6 +729,7 @@ async def _store_results(
             "proportions_key": proportions_key,
             "dominant_type_key": dominant_key,
             "has_unassigned_spots": has_unassigned,
+            "n_dropped_spots": n_dropped,
         },
     )
 

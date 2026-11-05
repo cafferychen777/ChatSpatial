@@ -31,10 +31,74 @@ _RCTD_WEIGHT_SOURCES = {
     "full": "results$weights (unconstrained full fit)",
     "doublet": (
         "results$weights_doublet for singlet/doublet spots; "
-        "results$weights (full fit) for spots classified 'reject'"
+        "results$weights (full fit) for spots classified 'reject' or whose "
+        "first/second type is unresolved"
     ),
     "multi": "results[[i]]$sub_weights",
 }
+# spacexr::check_cell_types rejects cell-type names containing these characters.
+_SPACEXR_PROHIBITED_CHARACTERS = ("/",)
+# Doublet-mode proportions, built with index lookups that tolerate unresolved
+# labels: a spot whose first or second type does not name a reference cell type
+# (NA in results_df) takes the full fit instead of failing the whole run.
+_RCTD_DOUBLET_EXTRACTION_CODE = r"""
+results <- myRCTD@results
+if (!all(c("weights_doublet", "results_df", "weights") %in% names(results))) {
+    stop("Official doublet mode structures not found")
+}
+results_df <- results$results_df
+weights_doublet <- as.matrix(results$weights_doublet)
+full_weights <- as.matrix(results$weights)
+cell_type_names <- myRCTD@cell_type_info$renorm[[2]]
+spot_names <- rownames(results_df)
+# spacexr builds whose gather_results uses sapply() name the second-type
+# column "scond_type" (sic); older builds name it "second_type".
+second_column <- intersect(c("second_type", "scond_type"), names(results_df))
+required <- c("spot_class", "first_type")
+if (!all(required %in% names(results_df)) || length(second_column) == 0L) {
+    stop(
+        "RCTD doublet results_df lacks spot_class/first_type/second_type ",
+        "columns; found: ", paste(names(results_df), collapse = ", ")
+    )
+}
+if (!all(c("first_type", "second_type") %in% colnames(weights_doublet))) {
+    stop("RCTD weights_doublet lacks first_type/second_type columns")
+}
+weights_matrix <- matrix(
+    0,
+    nrow = length(spot_names),
+    ncol = length(cell_type_names),
+    dimnames = list(spot_names, cell_type_names)
+)
+spot_class <- as.character(results_df[["spot_class"]])
+first_idx <- match(as.character(results_df[["first_type"]]), cell_type_names)
+second_idx <- match(
+    as.character(results_df[[second_column[[1L]]]]), cell_type_names
+)
+n_spots <- length(spot_names)
+if (length(spot_class) != n_spots || length(first_idx) != n_spots ||
+        length(second_idx) != n_spots || nrow(weights_doublet) != n_spots) {
+    stop("RCTD doublet results have inconsistent lengths across spots")
+}
+is_doublet <- !is.na(spot_class) &
+    spot_class %in% c("doublet_certain", "doublet_uncertain") &
+    !is.na(first_idx) & !is.na(second_idx)
+is_singlet <- !is.na(spot_class) & spot_class == "singlet" & !is.na(first_idx)
+doublet_rows <- which(is_doublet)
+weights_matrix[cbind(doublet_rows, first_idx[doublet_rows])] <-
+    weights_doublet[doublet_rows, "first_type"]
+second_rows <- doublet_rows[second_idx[doublet_rows] != first_idx[doublet_rows]]
+weights_matrix[cbind(second_rows, second_idx[second_rows])] <-
+    weights_doublet[second_rows, "second_type"]
+singlet_rows <- which(is_singlet)
+weights_matrix[cbind(singlet_rows, first_idx[singlet_rows])] <- 1.0
+full_rows <- which(!is_doublet & !is_singlet)
+if (length(full_rows) > 0L) {
+    weights_matrix[full_rows, ] <- full_weights[
+        spot_names[full_rows], cell_type_names, drop = FALSE
+    ]
+}
+"""
 _RCTD_SUBPROCESS_CODE = r"""
 args <- commandArgs(trailingOnly = TRUE)
 if (length(args) < 3L) {
@@ -97,6 +161,78 @@ def normalize_rctd_weights(
         )
     normalized = pd.DataFrame(values, index=weights.index, columns=weights.columns)
     return normalized, record
+
+
+def sanitize_rctd_cell_types(
+    labels: pd.Series,
+) -> tuple[pd.Series, dict[str, str]]:
+    """Rename cell types that spacexr's ``check_cell_types`` would reject.
+
+    spacexr refuses cell-type names containing ``/`` (common in atlas labels
+    such as ``"L2/3 IT"``). Each such name is replaced by a unique name with
+    ``_`` in place of ``/``; all other names pass through unchanged.
+
+    Args:
+        labels: Per-cell cell-type labels (strings).
+
+    Returns:
+        Tuple of (labels to hand to spacexr, mapping from the spacexr name back
+        to the original name for every cell type).
+    """
+    originals = list(dict.fromkeys(str(label) for label in labels))
+    taken = set(originals)
+    to_r: dict[str, str] = {}
+    for name in originals:
+        if not any(char in name for char in _SPACEXR_PROHIBITED_CHARACTERS):
+            to_r[name] = name
+            continue
+        base = name
+        for char in _SPACEXR_PROHIBITED_CHARACTERS:
+            base = base.replace(char, "_")
+        candidate, suffix = base, 2
+        while candidate in taken:
+            candidate = f"{base}_{suffix}"
+            suffix += 1
+        taken.add(candidate)
+        to_r[name] = candidate
+    r_labels = pd.Series(
+        [to_r[str(label)] for label in labels], index=labels.index, name=labels.name
+    )
+    return r_labels, {r_name: name for name, r_name in to_r.items()}
+
+
+def align_rctd_weights_to_spots(
+    weights: pd.DataFrame,
+    obs_names: pd.Index,
+) -> tuple[pd.DataFrame, np.ndarray]:
+    """Expand RCTD weights to every input spot.
+
+    ``create.RCTD`` drops spots below ``UMI_min`` (100 counts by default) before
+    fitting, so spacexr returns weights only for the spots it kept. Dropped spots
+    are restored as all-zero rows, matching the rctd-py backend, so one low-count
+    spot no longer fails the run.
+
+    Args:
+        weights: Spots x cell types weights for the spots spacexr analyzed.
+        obs_names: All spatial observation IDs passed to RCTD.
+
+    Returns:
+        Tuple of (weights for every spot in ``obs_names`` order, boolean mask of
+        the spots spacexr analyzed).
+    """
+    expected = pd.Index(obs_names.map(str))
+    aligned = weights.copy()
+    aligned.index = aligned.index.map(str)
+    if not aligned.index.is_unique:
+        raise ProcessingError("RCTD returned duplicate spatial observation IDs.")
+    unexpected = aligned.index.difference(expected)
+    if len(unexpected):
+        raise ProcessingError(
+            f"RCTD returned {len(unexpected)} spot IDs that are not in the "
+            "spatial dataset."
+        )
+    analyzed = np.asarray(expected.isin(aligned.index), dtype=bool)
+    return aligned.reindex(expected, fill_value=0.0), analyzed
 
 
 def _run_rctd_subprocess(
@@ -236,8 +372,16 @@ def _deconvolve_r(
                     f"cell type(s) remain. RCTD requires at least 2 cell types."
                 )
 
+        # spacexr rejects names containing "/"; fit under safe names and
+        # report the user's labels.
+        r_cell_types, labels_from_r = sanitize_rctd_cell_types(cell_types)
+        renamed_cell_types = {
+            original: r_name
+            for r_name, original in labels_from_r.items()
+            if r_name != original
+        }
         cell_types_series = pd.Series(
-            cell_types.values, index=reference_data.obs_names, name="cell_type"
+            r_cell_types.values, index=reference_data.obs_names, name="cell_type"
         )
 
         # Calculate nUMI
@@ -369,6 +513,12 @@ def _deconvolve_r(
             neg_count = (proportions < 0).sum().sum()
             raise ProcessingError(f"RCTD error: {neg_count} negative values")
 
+        proportions.columns = [
+            labels_from_r.get(str(name), str(name)) for name in proportions.columns
+        ]
+        proportions, analyzed = align_rctd_weights_to_spots(
+            proportions, spatial_data.obs_names
+        )
         proportions, normalization = normalize_rctd_weights(
             proportions, source=_RCTD_WEIGHT_SOURCES[mode]
         )
@@ -386,7 +536,14 @@ def _deconvolve_r(
             confidence_threshold=confidence_threshold,
             doublet_threshold=doublet_threshold,
             weights_normalization=normalization,
+            n_filtered_spots=int((~analyzed).sum()),
+            _backend_outputs={
+                "obs": {"rctd_status": np.where(analyzed, "analyzed", "filtered")},
+                "obsm": {},
+            },
         )
+        if renamed_cell_types:
+            stats["cell_types_renamed_for_spacexr"] = renamed_cell_types
 
         return proportions, stats
 
@@ -409,49 +566,7 @@ def _extract_rctd_results(mode: str, robjects: Any) -> pd.DataFrame:
         """
         )
     elif mode == "doublet":
-        ro.r(
-            """
-            if("weights_doublet" %in% names(myRCTD@results) && "results_df" %in% names(myRCTD@results)) {
-                weights_doublet <- myRCTD@results$weights_doublet
-                results_df <- myRCTD@results$results_df
-                cell_type_names <- myRCTD@cell_type_info$renorm[[2]]
-                spot_names <- rownames(results_df)
-                n_spots <- length(spot_names)
-                n_cell_types <- length(cell_type_names)
-                weights_matrix <- matrix(0, nrow = n_spots, ncol = n_cell_types)
-                rownames(weights_matrix) <- spot_names
-                colnames(weights_matrix) <- cell_type_names
-                for(i in 1:n_spots) {
-                    spot_class <- results_df$spot_class[i]
-                    if(spot_class %in% c("doublet_certain", "doublet_uncertain")) {
-                        first_type <- as.character(results_df$first_type[i])
-                        second_type <- as.character(results_df$second_type[i])
-                        if(first_type %in% cell_type_names) {
-                            first_idx <- which(cell_type_names == first_type)
-                            weights_matrix[i, first_idx] <- weights_doublet[i, "first_type"]
-                        }
-                        if(second_type %in% cell_type_names && second_type != first_type) {
-                            second_idx <- which(cell_type_names == second_type)
-                            weights_matrix[i, second_idx] <- weights_doublet[i, "second_type"]
-                        }
-                    } else if(spot_class == "singlet") {
-                        first_type <- as.character(results_df$first_type[i])
-                        if(first_type %in% cell_type_names) {
-                            first_idx <- which(cell_type_names == first_type)
-                            weights_matrix[i, first_idx] <- 1.0
-                        }
-                    } else if(spot_class == "reject") {
-                        full_weights <- myRCTD@results$weights
-                        weights_matrix[i, ] <- as.numeric(
-                            full_weights[spot_names[i], cell_type_names]
-                        )
-                    }
-                }
-            } else {
-                stop("Official doublet mode structures not found")
-            }
-        """
-        )
+        ro.r(_RCTD_DOUBLET_EXTRACTION_CODE)
     else:  # multi mode
         ro.r(
             """
