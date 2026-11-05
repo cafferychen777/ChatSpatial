@@ -188,6 +188,74 @@ def test_flashdeconv_records_resolved_backend_parameters(
     assert stats["common_genes"] == len(data.common_genes)
     for key in backend_params.keys() - {"n_genes_used"}:
         assert stats[key] == backend_params[key]
+    assert stats["n_genes_available"] == data.n_genes
+    # n_hvg=2000 exceeds the 24-gene fixture, so the selection keeps every gene.
+    assert "had no effect" in stats["_ctx_warnings"][0]
+
+
+@pytest.mark.parametrize(
+    ("n_genes", "n_genes_used", "n_hvg", "expected"),
+    [
+        (500, 500, 2000, "had no effect"),
+        (500, 500, 500, "had no effect"),
+        (500, 500, 300, "together cover all 500"),
+        (500, 420, 300, None),
+    ],
+)
+def test_flashdeconv_gene_selection_noop_warning(
+    n_genes, n_genes_used, n_hvg, expected
+):
+    message = flash_module._gene_selection_noop_warning(
+        n_genes, n_genes_used, n_hvg, 50
+    )
+    if expected is None:
+        assert message is None
+    else:
+        assert expected in message
+
+
+def test_flashdeconv_passes_gene_selection_parameters_and_stays_quiet_when_used(
+    minimal_spatial_adata, monkeypatch: pytest.MonkeyPatch
+):
+    data = _prepared_data(minimal_spatial_adata)
+    received: dict[str, object] = {}
+
+    def _fake_run(adata_st, _reference, **kwargs):
+        received.update(kwargs)
+        adata_st.obsm["flashdeconv"] = pd.DataFrame(
+            np.tile([0.5, 0.5], (adata_st.n_obs, 1)),
+            index=adata_st.obs_names,
+            columns=["A", "B"],
+        )
+        adata_st.uns["flashdeconv_params"] = {
+            key: None
+            for key in (
+                "sketch_dim",
+                "lambda_spatial",
+                "n_hvg",
+                "n_markers_per_type",
+                "gene_weighting",
+                "max_iter",
+                "tol",
+                "preprocess",
+                "rho_sparsity",
+                "spatial_method",
+                "k_neighbors",
+                "converged",
+                "n_iterations",
+            )
+        } | {"n_genes_used": 10}
+
+    fake_mod = ModuleType("flashdeconv")
+    fake_mod.__version__ = "0.2.0"
+    fake_mod.tl = SimpleNamespace(deconvolve=_fake_run)
+    _patch_required_dependency(monkeypatch, flash_module, "flashdeconv", fake_mod)
+
+    _proportions, stats = flash_module.deconvolve(data, n_hvg=8, n_markers_per_type=3)
+
+    assert received["n_hvg"] == 8
+    assert received["n_markers_per_type"] == 3
+    assert "_ctx_warnings" not in stats
 
 
 def test_flashdeconv_regularization_schema():
@@ -779,11 +847,14 @@ def test_cell2location_build_train_kwargs_variants():
         early_stopping_threshold=0.01,
         validation_size=0.2,
         use_aggressive=True,
+        batch_size=None,
     )
     assert aggressive["accelerator"] == "gpu"
     assert aggressive["check_val_every_n_epoch"] == 1
     assert aggressive["train_size"] == pytest.approx(0.8)
+    assert aggressive["validation_size"] == pytest.approx(0.2)
     assert aggressive["early_stopping_min_delta"] == 0.01
+    assert aggressive["batch_size"] is None
 
     standard = c2l_module._build_train_kwargs(
         epochs=10,
@@ -795,8 +866,10 @@ def test_cell2location_build_train_kwargs_variants():
         early_stopping_threshold=0.0,
         validation_size=0.1,
         use_aggressive=False,
+        batch_size=2500,
     )
     assert standard["max_epochs"] == 10
+    assert standard["batch_size"] == 2500
     assert standard["train_size"] == pytest.approx(0.7)
     assert "accelerator" not in standard
 
@@ -812,6 +885,7 @@ def test_cell2location_build_train_kwargs_standard_gpu_and_aggressive_no_es():
         early_stopping_threshold=0.0,
         validation_size=0.1,
         use_aggressive=False,
+        batch_size=2500,
     )
     assert standard_gpu["accelerator"] == "gpu"
     assert standard_gpu["train_size"] == pytest.approx(0.6)
@@ -826,9 +900,129 @@ def test_cell2location_build_train_kwargs_standard_gpu_and_aggressive_no_es():
         early_stopping_threshold=0.0,
         validation_size=0.2,
         use_aggressive=True,
+        batch_size=None,
     )
     assert aggressive_no_es["train_size"] == pytest.approx(0.75)
     assert "check_val_every_n_epoch" not in aggressive_no_es
+    # train_aggressive defaults to accelerator="auto"; CPU must be explicit.
+    assert aggressive_no_es["accelerator"] == "cpu"
+
+
+def test_cell2location_build_train_kwargs_standard_honours_early_stopping():
+    standard_es = c2l_module._build_train_kwargs(
+        epochs=10,
+        lr=0.002,
+        train_size=1.0,
+        accelerator="cpu",
+        early_stopping=True,
+        early_stopping_patience=7,
+        early_stopping_threshold=0.0,
+        validation_size=0.1,
+        use_aggressive=False,
+        batch_size=None,
+    )
+    assert standard_es["early_stopping"] is True
+    assert standard_es["early_stopping_patience"] == 7
+    assert standard_es["train_size"] == pytest.approx(0.9)
+    assert standard_es["validation_size"] == pytest.approx(0.1)
+
+
+@pytest.mark.parametrize("aggressive", [False, True])
+def test_cell2location_aggressive_flag_calls_train_aggressive_on_spatial_model(
+    minimal_spatial_adata, monkeypatch: pytest.MonkeyPatch, aggressive: bool
+):
+    data = _prepared_data(minimal_spatial_adata)
+    monkeypatch.setattr(c2l_module, "get_device", lambda **_kwargs: "cpu")
+    monkeypatch.setattr(c2l_module, "get_accelerator", lambda **_kwargs: "cpu")
+    monkeypatch.setattr(c2l_module, "suppress_output", nullcontext)
+    monkeypatch.setattr(
+        c2l_module, "check_model_convergence", lambda *_a, **_k: (True, None)
+    )
+    calls: list[tuple[str, str, dict]] = []
+
+    class _FakeRegressionModel:
+        setup_anndata = staticmethod(lambda *_a, **_k: None)
+
+        def __init__(self, _ref):
+            self.history = None
+
+        def train(self, **kwargs):
+            calls.append(("reference", "train", kwargs))
+
+        def export_posterior(self, ref, **_kwargs):
+            ref.uns["mod"] = {"factor_names": ["A", "B"]}
+            ref.var["means_per_cluster_mu_fg_A"] = np.ones(ref.n_vars)
+            ref.var["means_per_cluster_mu_fg_B"] = np.full(ref.n_vars, 2.0)
+            return ref
+
+    class _FakeCell2location:
+        setup_anndata = staticmethod(lambda *_a, **_k: None)
+
+        def __init__(self, _sp, **_kwargs):
+            self.history = None
+
+        def train(self, **kwargs):
+            calls.append(("spatial", "train", kwargs))
+
+        def train_aggressive(self, **kwargs):
+            calls.append(("spatial", "train_aggressive", kwargs))
+
+        def export_posterior(self, sp, **kwargs):
+            posterior_kwargs.update(kwargs["sample_kwargs"], n_obs=sp.n_obs)
+            sp.obsm["means_cell_abundance_w_sf"] = np.tile([1.0, 9.0], (sp.n_obs, 1))
+            return sp
+
+    posterior_kwargs: dict[str, object] = {}
+
+    models_mod = ModuleType("cell2location.models")
+    models_mod.Cell2location = _FakeCell2location
+    models_mod.RegressionModel = _FakeRegressionModel
+    _patch_required_module(monkeypatch, c2l_module, "cell2location.models", models_mod)
+
+    c2l_module.deconvolve(
+        data,
+        n_epochs=40,
+        ref_model_epochs=3,
+        use_aggressive_training=aggressive,
+        early_stopping=True,
+        early_stopping_patience=4,
+        validation_size=0.2,
+    )
+
+    (ref_call, spatial_call) = calls
+    # RegressionModel has no train_aggressive, so the reference always trains.
+    assert ref_call[:2] == ("reference", "train")
+    assert ref_call[2]["max_epochs"] == 3
+    assert ref_call[2]["early_stopping"] is True
+    expected = "train_aggressive" if aggressive else "train"
+    assert spatial_call[:2] == ("spatial", expected)
+    kwargs = spatial_call[2]
+    assert kwargs["max_epochs"] == 40
+    assert kwargs["early_stopping"] is True
+    assert kwargs["early_stopping_patience"] == 4
+    assert kwargs["train_size"] == pytest.approx(0.8)
+    assert kwargs["validation_size"] == pytest.approx(0.2)
+    # Tutorial recipe: the reference trains in 2500-cell minibatches, the
+    # spatial model on all locations at once. A minibatched spatial model gave
+    # every ABC pseudo-spot the same near-uniform composition.
+    assert ref_call[2]["batch_size"] == 2500
+    assert kwargs["batch_size"] is None
+    assert posterior_kwargs["batch_size"] == posterior_kwargs["n_obs"]
+    if aggressive:
+        # Every key is a named train_aggressive argument or a Trainer kwarg.
+        assert set(kwargs) <= {
+            "max_epochs",
+            "accelerator",
+            "train_size",
+            "validation_size",
+            "batch_size",
+            "early_stopping",
+            "lr",
+            "early_stopping_patience",
+            "early_stopping_min_delta",
+            "check_val_every_n_epoch",
+        }
+        assert kwargs["accelerator"] == "cpu"
 
 
 def test_cell2location_extract_reference_signatures_and_abundance(
@@ -1031,6 +1225,73 @@ def test_cell2location_deconvolve_success_with_fake_models(
     assert stats["method"] == "Cell2location"
     assert stats["device"] == "cpu"
     assert "final_elbo" in stats
+    # Convergence warnings reach the MCP client, not only the server's stderr.
+    assert stats["_ctx_warnings"] == ["model not converged", "model not converged"]
+    assert stats["median_distance_from_uniform"] == pytest.approx(0.1)
+
+
+def test_cell2location_median_distance_from_uniform():
+    uniform = pd.DataFrame(np.full((4, 26), 1 / 26))
+    single = pd.DataFrame(np.eye(4))
+    assert c2l_module.median_distance_from_uniform(uniform) == pytest.approx(0.0)
+    assert c2l_module.median_distance_from_uniform(single) == pytest.approx(0.75)
+
+
+def test_cell2location_warns_when_posterior_stays_at_uniform_prior(
+    minimal_spatial_adata, monkeypatch: pytest.MonkeyPatch
+):
+    data = _prepared_data(minimal_spatial_adata)
+    monkeypatch.setattr(c2l_module, "get_device", lambda **_kwargs: "cpu")
+    monkeypatch.setattr(c2l_module, "get_accelerator", lambda **_kwargs: "cpu")
+    monkeypatch.setattr(c2l_module, "suppress_output", nullcontext)
+    monkeypatch.setattr(
+        c2l_module, "check_model_convergence", lambda *_a, **_k: (True, None)
+    )
+
+    class _FakeRegressionModel:
+        setup_anndata = staticmethod(lambda *_a, **_k: None)
+
+        def __init__(self, _ref):
+            self.history = None
+
+        def train(self, **_kwargs):
+            return None
+
+        def export_posterior(self, ref, **_kwargs):
+            ref.uns["mod"] = {"factor_names": ["A", "B"]}
+            ref.var["means_per_cluster_mu_fg_A"] = np.ones(ref.n_vars)
+            ref.var["means_per_cluster_mu_fg_B"] = np.ones(ref.n_vars)
+            return ref
+
+    class _FakeCell2location:
+        setup_anndata = staticmethod(lambda *_a, **_k: None)
+
+        def __init__(self, _sp, **_kwargs):
+            self.history = None
+
+        def train(self, **_kwargs):
+            return None
+
+        def export_posterior(self, sp, **_kwargs):
+            # An untrained model returns its symmetric prior: equal abundances.
+            sp.obsm["means_cell_abundance_w_sf"] = pd.DataFrame(
+                np.tile([15.0, 15.2], (sp.n_obs, 1)),
+                index=sp.obs_names,
+                columns=["meanscell_abundance_w_sf_A", "meanscell_abundance_w_sf_B"],
+            )
+            return sp
+
+    models_mod = ModuleType("cell2location.models")
+    models_mod.Cell2location = _FakeCell2location
+    models_mod.RegressionModel = _FakeRegressionModel
+    _patch_required_module(monkeypatch, c2l_module, "cell2location.models", models_mod)
+
+    _proportions, stats = c2l_module.deconvolve(data, n_epochs=200)
+
+    assert stats["median_distance_from_uniform"] < 0.05
+    (message,) = stats["_ctx_warnings"]
+    assert "almost uniform" in message
+    assert "cell2location_n_epochs=200" in message
 
 
 def test_cell2location_deconvolve_casts_ref_and_spatial_to_float32(

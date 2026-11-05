@@ -29,6 +29,32 @@ from .base import (
     create_deconvolution_stats,
 )
 
+# The cell2location tutorial trains the reference model in minibatches of 2500
+# cells (RegressionModel.train default) and the spatial model on all locations
+# at once (batch_size=None). Minibatching the spatial model returns the same
+# composition for every spot: on 714 ABC MERFISH pseudo-spots, batch_size=2500
+# gave spot-to-spot SD 0.0007 (truth 0.086) against 0.051 with None.
+_REFERENCE_BATCH_SIZE = 2500
+_SPATIAL_BATCH_SIZE = None
+
+# Median per-spot total-variation distance from the uniform composition below
+# which the posterior is reported as not having left the symmetric prior.
+_NEAR_UNIFORM_DISTANCE = 0.05
+
+
+def median_distance_from_uniform(proportions: pd.DataFrame) -> float:
+    """Median over spots of the total-variation distance from 1/K per type.
+
+    Cell2location's prior on cell abundance is symmetric across cell types, so
+    an under-trained model returns proportions near 1/K everywhere. The distance
+    is 0 for a uniform composition and approaches 1 for a single-type spot.
+    """
+    values = proportions.to_numpy(dtype=float)
+    if values.size == 0:
+        return 0.0
+    uniform = 1.0 / values.shape[1]
+    return float(np.median(0.5 * np.abs(values - uniform).sum(axis=1)))
+
 
 async def apply_gene_filtering(
     adata: "ad.AnnData",
@@ -82,7 +108,7 @@ def deconvolve(
     batch_key: Optional[str] = None,
     categorical_covariate_keys: Optional[list[str]] = None,
     ref_model_lr: float = 0.002,
-    cell2location_lr: float = 0.005,
+    cell2location_lr: float = 0.002,
     ref_model_train_size: float = 1.0,
     cell2location_train_size: float = 1.0,
     early_stopping: bool = False,
@@ -106,7 +132,8 @@ def deconvolve(
         batch_key: Column for batch correction
         categorical_covariate_keys: Technical covariates
         ref_model_lr: Reference model learning rate (default: 0.002)
-        cell2location_lr: Cell2location learning rate (default: 0.005)
+        cell2location_lr: Cell2location learning rate (default: 0.002, the
+            Cell2location.train default the cell2location tutorial uses)
         *_train_size: Training data fractions
         early_stopping*: Early stopping parameters
         use_aggressive_training: Use train_aggressive() method
@@ -167,14 +194,19 @@ def deconvolve(
                 early_stopping_patience=early_stopping_patience,
                 early_stopping_threshold=early_stopping_threshold,
                 validation_size=validation_size,
-                use_aggressive=use_aggressive_training,
+                # RegressionModel has no train_aggressive(); the flag applies to
+                # the spatial mapping model only.
+                use_aggressive=False,
+                batch_size=_REFERENCE_BATCH_SIZE,
             )
             ref_model.train(**train_kwargs)
 
         # Check convergence
+        ctx_warnings: list[str] = []
         converged, warning_msg = check_model_convergence(ref_model, "ReferenceModel")
         if not converged and warning_msg:
             warnings.warn(warning_msg, UserWarning, stacklevel=2)
+            ctx_warnings.append(warning_msg)
 
         # Export reference signatures
         ref = ref_model.export_posterior(
@@ -207,8 +239,12 @@ def deconvolve(
                 early_stopping_threshold=early_stopping_threshold,
                 validation_size=validation_size,
                 use_aggressive=use_aggressive_training,
+                batch_size=_SPATIAL_BATCH_SIZE,
             )
-            cell2loc_model.train(**train_kwargs)
+            if use_aggressive_training:
+                cell2loc_model.train_aggressive(**train_kwargs)
+            else:
+                cell2loc_model.train(**train_kwargs)
 
         # Check convergence
         converged, warning_msg = check_model_convergence(
@@ -216,10 +252,11 @@ def deconvolve(
         )
         if not converged and warning_msg:
             warnings.warn(warning_msg, UserWarning, stacklevel=2)
+            ctx_warnings.append(warning_msg)
 
-        # Export results
+        # Export results; the tutorial samples all locations in one batch.
         sp = cell2loc_model.export_posterior(
-            sp, sample_kwargs={"num_samples": 1000, "batch_size": 2500}
+            sp, sample_kwargs={"num_samples": 1000, "batch_size": sp.n_obs}
         )
 
         # Extract cell abundance and normalize to proportions
@@ -249,6 +286,20 @@ def deconvolve(
             if "elbo_train" in history and not history["elbo_train"].empty:
                 stats["final_elbo"] = float(history["elbo_train"].iloc[-1])
 
+        distance = median_distance_from_uniform(proportions)
+        stats["median_distance_from_uniform"] = distance
+        if distance < _NEAR_UNIFORM_DISTANCE:
+            ctx_warnings.append(
+                "Cell2location proportions are almost uniform across cell types "
+                f"(median total-variation distance from 1/{proportions.shape[1]} "
+                f"per type = {distance:.3f}), so the spatial model barely moved "
+                "from its symmetric prior. Train longer (cell2location_n_epochs="
+                f"{n_epochs}; the cell2location default is 30000) and check that "
+                "the reference and spatial data share informative genes."
+            )
+        if ctx_warnings:
+            stats["_ctx_warnings"] = ctx_warnings
+
         # Memory cleanup
         del cell2loc_model, ref_model
         del ref, sp, ref_signatures
@@ -272,35 +323,45 @@ def _build_train_kwargs(
     early_stopping_threshold: float,
     validation_size: float,
     use_aggressive: bool,
+    batch_size: int | None,
 ) -> dict[str, Any]:
-    """Build training kwargs for scvi-tools models.
+    """Build training kwargs for cell2location models.
 
     Args:
         accelerator: Lightning accelerator from get_accelerator()
             ("gpu" or "cpu")
+        use_aggressive: Build kwargs for ``Cell2location.train_aggressive``
+            (max_epochs, accelerator, train_size, validation_size, batch_size,
+            early_stopping, lr, plus Trainer kwargs) instead of ``train``.
+        batch_size: Minibatch size; ``None`` trains on all observations at once.
+            The spatial model must use ``None`` (see ``_SPATIAL_BATCH_SIZE``).
     """
     kwargs: dict[str, Any]  # Heterogeneous value types
     if use_aggressive:
-        kwargs = {"max_epochs": epochs, "lr": lr}
-        if accelerator == "gpu":
-            kwargs["accelerator"] = accelerator
-        if early_stopping:
-            kwargs["early_stopping"] = True
-            kwargs["early_stopping_patience"] = early_stopping_patience
-            kwargs["early_stopping_min_delta"] = early_stopping_threshold
-            kwargs["check_val_every_n_epoch"] = 1
-            kwargs["train_size"] = 1.0 - validation_size
-        else:
-            kwargs["train_size"] = train_size
-    else:
+        # train_aggressive defaults to accelerator="auto", which would take a
+        # GPU the caller did not ask for, so the resolved accelerator is always
+        # passed.
         kwargs = {
             "max_epochs": epochs,
-            "batch_size": 2500,
             "lr": lr,
-            "train_size": train_size,
+            "accelerator": accelerator,
+            "batch_size": batch_size,
         }
+    else:
+        kwargs = {"max_epochs": epochs, "batch_size": batch_size, "lr": lr}
         if accelerator == "gpu":
             kwargs["accelerator"] = accelerator
+    # Both train() (via scvi's PyroSviTrainMixin) and train_aggressive() accept
+    # early_stopping and forward the remaining keys to the Lightning Trainer.
+    if early_stopping:
+        kwargs["early_stopping"] = True
+        kwargs["early_stopping_patience"] = early_stopping_patience
+        kwargs["early_stopping_min_delta"] = early_stopping_threshold
+        kwargs["check_val_every_n_epoch"] = 1
+        kwargs["train_size"] = 1.0 - validation_size
+        kwargs["validation_size"] = validation_size
+    else:
+        kwargs["train_size"] = train_size
     return kwargs
 
 
