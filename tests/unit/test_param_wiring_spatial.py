@@ -307,6 +307,7 @@ def _install_fake_spark(monkeypatch: pytest.MonkeyPatch, recorded: dict) -> None
                 "data.frame": lambda **kwargs: kwargs,
                 "is.data.frame": lambda _obj: [True],
                 "$": lambda obj, key: obj[key],
+                "rownames": lambda obj: obj.get("rownames", []),
             }[key]
 
     class _Spark:
@@ -321,7 +322,11 @@ def _install_fake_spark(monkeypatch: pytest.MonkeyPatch, recorded: dict) -> None
                 verbose=verbose,
             )
             n = count_in.nrow
-            table = {"combinedPval": [0.01] * n, "adjustedPval": [0.02] * n}
+            table = {
+                "combinedPval": [0.01] * n,
+                "adjustedPval": [0.02] * n,
+                "rownames": list(count_in.rownames),
+            }
             return SimpleNamespace(
                 rx2=lambda key: table if key == "res_mtest" else None
             )

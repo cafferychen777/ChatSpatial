@@ -273,7 +273,7 @@ async def test_every_cellphonedb_field_reaches_the_backend(
         species="human",
         cell_type_key="cell_type",
         cellphonedb_threshold=0.27,
-        cellphonedb_iterations=17,
+        cellphonedb_iterations=57,  # debug_seed needs at least 50
         cellphonedb_result_precision=4,
         cellphonedb_pvalue=0.04,
         cellphonedb_debug_seed=5,
@@ -282,7 +282,7 @@ async def test_every_cellphonedb_field_reaches_the_backend(
     await ccc._analyze_communication_cellphonedb(adata, params, _Ctx())
 
     assert captured["threshold"] == 0.27
-    assert captured["iterations"] == 17
+    assert captured["iterations"] == 57
     assert captured["result_precision"] == 4
     assert captured["pvalue"] == 0.04
     assert captured["debug_seed"] == 5

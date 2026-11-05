@@ -242,7 +242,9 @@ def test_cellphonedb_counts_file_is_log_normalized(monkeypatch, state):
         )
 
     table = captured["counts"]
-    _assert_log_normalized(table.to_numpy(), table.columns, adata, cells=table.index)
+    # Cells cross the file boundary as neutral codes "cell<i>", in obs order.
+    cells = [adata.obs_names[int(code.removeprefix("cell"))] for code in table.index]
+    _assert_log_normalized(table.to_numpy(), table.columns, adata, cells=cells)
 
 
 def test_cellphonedb_refuses_residuals_without_counts(monkeypatch):
