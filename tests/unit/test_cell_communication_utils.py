@@ -698,11 +698,6 @@ def test_run_liana_cluster_analysis_builds_expected_storage(
         {"mt": type("MT", (), {"rank_aggregate": staticmethod(_rank_aggregate)})},
     )()
     monkeypatch.setitem(__import__("sys").modules, "liana", fake_liana)
-    monkeypatch.setattr(
-        ccc,
-        "get_raw_data_source",
-        lambda _adata, prefer_complete_genes=True: type("Raw", (), {"source": "raw"})(),
-    )
 
     params = CellCommunicationParameters(
         method="liana",
@@ -723,7 +718,8 @@ def test_run_liana_cluster_analysis_builds_expected_storage(
     # what lets plot_top_pairs=3 actually return three distinct pairs.
     assert out.top_lr_pairs == ["L1^R1", "L2^R2", "L3^R3"]
     assert len(out.results) == 4
-    assert out.statistics["use_raw"] is True
+    assert out.statistics["expression_source"] == "log1p-normalized current"
+    assert "liana_res" in adata.uns
 
 
 def test_run_liana_spatial_analysis_builds_expected_storage(
@@ -1371,18 +1367,8 @@ async def test_analyze_communication_fastccc_success_single_method(
     fastccc_mod.statistical_analysis_method = _fake_statistical_analysis_method
     _patch_required_dependency(monkeypatch, "fastccc", fastccc_mod)
 
-    monkeypatch.setattr(
-        ccc,
-        "get_raw_data_source",
-        lambda _adata, prefer_complete_genes=True: type(
-            "Raw",
-            (),
-            {
-                "X": sp.csr_matrix(np.asarray(_adata.X)),
-                "var_names": _adata.var_names,
-            },
-        )(),
-    )
+    # Sparse counts must stay sparse through the log-normalized view.
+    adata.X = sp.csr_matrix(np.asarray(adata.X))
 
     params = CellCommunicationParameters(
         method="fastccc",
@@ -2887,7 +2873,7 @@ def test_cellchat_reads_the_matrix_its_own_contract_asks_for():
 
     source = inspect.getsource(cc._analyze_communication_cellchat_r)
 
-    assert "build_log_normalized_view(" in source
+    assert "build_nonnegative_log_view(" in source
     # The old path prepared counts and warned in the inverted direction: it
     # flagged the input as suspect exactly when it was already normalized.
     assert "get_raw_data_source" not in source

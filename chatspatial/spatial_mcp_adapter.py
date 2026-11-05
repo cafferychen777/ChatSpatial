@@ -637,7 +637,7 @@ CORE WORKFLOW PATTERN:
 
 CRITICAL OPERATIONAL CONSTRAINTS:
 - Preprocessing creates filtered gene sets for efficiency but preserves raw data in adata.raw
-- Cell communication analysis automatically uses adata.raw when available for comprehensive gene coverage
+- Cell communication analysis automatically log-normalizes the counts in adata.raw when available, for comprehensive gene coverage
 - Species-specific parameters are critical: set species="mouse" or "human" and use appropriate resources (e.g., liana_resource="mouseconsensus" for mouse)
 - Reference data for annotation methods (tangram, scanvi) must be PREPROCESSED before use
 
