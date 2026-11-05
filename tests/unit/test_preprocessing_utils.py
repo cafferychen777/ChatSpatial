@@ -1939,3 +1939,123 @@ async def test_log_normalization_still_accepts_normalized_untransformed_x():
     out, _ = await _preprocess(adata, "log")
     assert out.uns["preprocessing"]["normalization_input"] == "X"
     assert float(_dense(out.X).max()) < 20
+
+
+# ---------------------------------------------------------------------------
+# QC metrics, mitochondrial filtering and Scrublet read counts
+# ---------------------------------------------------------------------------
+
+_QC_OBS_COLUMNS = (
+    "n_genes_by_counts",
+    "total_counts",
+    "total_counts_mt",
+    "pct_counts_mt",
+    "total_counts_ribo",
+    "pct_counts_ribo",
+)
+
+
+def _qc_counts() -> np.ndarray:
+    """120 cells; the first 15 carry about a third of their counts in MT genes."""
+    rng = np.random.default_rng(5)
+    counts = rng.poisson(4, size=(120, 150)).astype(np.float32)
+    counts[:15, :5] += 60
+    return counts
+
+
+def _qc_adata(X: np.ndarray) -> AnnData:
+    adata = _counts_adata(X)
+    names = list(adata.var_names)
+    names[:5] = [f"MT-{i}" for i in range(5)]
+    names[5:8] = ["RPS3", "RPL7", "RPS6"]
+    adata.var_names = names
+    return adata
+
+
+def _qc_params(**kwargs) -> PreprocessingParameters:
+    return PreprocessingParameters(
+        normalization="log",
+        n_hvgs=20,
+        filter_genes_min_cells=1,
+        filter_cells_min_genes=1,
+        remove_mito_genes=False,
+        remove_ribo_genes=False,
+        filter_mito_pct=20.0,
+        scale=False,
+        **kwargs,
+    )
+
+
+async def _qc_run(adata: AnnData, **kwargs) -> tuple[AnnData, DummyCtx, dict]:
+    ctx = DummyCtx(adata)
+    result = await preprocess_data("qc", ctx, _qc_params(**kwargs))
+    assert ctx.saved_adata is not None
+    return ctx.saved_adata, ctx, result.qc_metrics
+
+
+@pytest.mark.asyncio
+async def test_log_x_with_counts_layer_gives_count_qc_and_mito_filtering():
+    counts = _qc_counts()
+    from_counts, _, counts_metrics = await _qc_run(_qc_adata(counts))
+
+    log_input = _qc_adata(_log_of(counts))
+    log_input.layers["counts"] = counts.copy()
+    out, _, metrics = await _qc_run(log_input)
+
+    # The 15 high-mitochondrial cells exceed 20% of their counts and are removed.
+    assert from_counts.n_obs == 105
+    assert list(out.obs_names) == list(from_counts.obs_names)
+    for column in _QC_OBS_COLUMNS:
+        np.testing.assert_array_equal(
+            out.obs[column].to_numpy(), from_counts.obs[column].to_numpy()
+        )
+    assert metrics["n_spots_filtered_mito"] == 15
+    assert metrics["median_umi_per_cell"] == counts_metrics["median_umi_per_cell"]
+    assert metrics["max_mito_pct"] == counts_metrics["max_mito_pct"]
+    assert metrics["qc_counts_source"] == "layers['counts']"
+    assert counts_metrics["qc_counts_source"] == "X"
+    assert "_qc_counts" not in out.layers
+
+
+@pytest.mark.asyncio
+async def test_log_x_with_counts_in_raw_gives_count_qc():
+    counts = _qc_counts()
+    from_counts, _, _ = await _qc_run(_qc_adata(counts))
+
+    log_input = _qc_adata(_log_of(counts))
+    log_input.raw = _qc_adata(counts)
+    out, _, metrics = await _qc_run(log_input)
+
+    assert list(out.obs_names) == list(from_counts.obs_names)
+    np.testing.assert_array_equal(
+        out.obs["pct_counts_mt"].to_numpy(),
+        from_counts.obs["pct_counts_mt"].to_numpy(),
+    )
+    assert metrics["qc_counts_source"] == "raw"
+
+
+@pytest.mark.asyncio
+async def test_scrublet_reads_counts_when_x_is_log(monkeypatch: pytest.MonkeyPatch):
+    seen: list[np.ndarray] = []
+
+    def _scrublet(adata, **_kwargs):
+        seen.append(_dense(adata.X).copy())
+        adata.obs["doublet_score"] = 0.1
+        adata.obs["predicted_doublet"] = False
+
+    monkeypatch.setattr(preprocessing_mod.sc.pp, "scrublet", _scrublet)
+    counts = _qc_counts()
+    from_counts, _, _ = await _qc_run(_qc_adata(counts), use_scrublet=True)
+
+    log_x = _log_of(counts)
+    log_input = _qc_adata(log_x)
+    log_input.layers["counts"] = counts.copy()
+    out, _, metrics = await _qc_run(log_input, use_scrublet=True)
+
+    assert len(seen) == 2
+    np.testing.assert_array_equal(seen[1], seen[0])
+    # Scrublet runs after the mitochondrial filter removed the first 15 cells.
+    np.testing.assert_array_equal(seen[1], counts[15:])
+    assert metrics["use_scrublet"] is True
+    # Scrublet's input swap does not leak into the matrix normalization reads.
+    np.testing.assert_array_equal(_dense(out.X), _dense(from_counts.X))

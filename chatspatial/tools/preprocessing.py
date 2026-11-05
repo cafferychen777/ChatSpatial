@@ -59,6 +59,35 @@ def _compute_safe_percent_top(n_genes: int) -> list[int] | None:
     return sorted(set(result)) or None
 
 
+def _counts_beside_x(adata) -> tuple[Any, str] | None:
+    """Integer counts for the current genes when ``X`` does not hold them.
+
+    Data loaded already log-normalized keeps its counts in
+    ``layers['counts']`` or ``adata.raw``. Library sizes, mitochondrial
+    fractions and doublet simulation are statistics of counts, so they read
+    those counts. The sources are tried in the order ``_preserve_raw_counts``
+    uses: ``layers['counts']``, then ``adata.raw`` by gene name.
+
+    Returns:
+        ``(counts, source)``, or None when ``X`` is integer counts itself or no
+        integer counts cover the current genes.
+    """
+    if _holds_integer_counts(adata.X):
+        return None
+    if "counts" in adata.layers and _holds_integer_counts(adata.layers["counts"]):
+        return adata.layers["counts"], "layers['counts']"
+    if (
+        adata.raw is not None
+        and adata.var_names.isin(adata.raw.var_names).all()
+        and _holds_integer_counts(adata.raw.X)
+    ):
+        return adata.raw[:, adata.var_names].X, "raw"
+    return None
+
+
+_QC_COUNTS_LAYER = "_qc_counts"
+
+
 def _calculate_qc_metrics(
     adata,
 ) -> tuple[str | None, dict[str, int | float | bool | str]]:
@@ -66,18 +95,29 @@ def _calculate_qc_metrics(
     adata.var["mt"], mito_source = mitochondrial_mask(adata)
     n_mt_genes = int(adata.var["mt"].sum())
     adata.var["ribo"] = adata.var_names.str.startswith(("RPS", "RPL", "Rps", "Rpl"))
+    counts = _counts_beside_x(adata)
+    qc_kwargs: dict[str, Any] = {}
+    if counts is not None:
+        # Totals and mitochondrial percentages of log values are not library
+        # sizes or fractions of RNA; compute them on the counts.
+        adata.layers[_QC_COUNTS_LAYER] = counts[0]
+        qc_kwargs["layer"] = _QC_COUNTS_LAYER
     try:
         sc.pp.calculate_qc_metrics(
             adata,
             qc_vars=["mt", "ribo"],
             percent_top=_compute_safe_percent_top(adata.n_vars),
             inplace=True,
+            **qc_kwargs,
         )
     except Exception as exc:
         raise ProcessingError(
             f"QC metrics failed: {exc}. "
             f"Data: {adata.n_obs}×{adata.n_vars}, type: {type(adata.X).__name__}"
         ) from exc
+    finally:
+        if _QC_COUNTS_LAYER in adata.layers:
+            del adata.layers[_QC_COUNTS_LAYER]
 
     mito_pct_col = (
         "pct_counts_mt" if n_mt_genes and "pct_counts_mt" in adata.obs else None
@@ -95,6 +135,7 @@ def _calculate_qc_metrics(
         "n_genes_before_filtering": int(adata.n_vars),
         "median_genes_per_cell": float(np.median(adata.obs.n_genes_by_counts)),
         "median_umi_per_cell": float(np.median(adata.obs.total_counts)),
+        "qc_counts_source": counts[1] if counts is not None else "X",
     }
     # Spots with zero counts have an undefined mitochondrial percentage (0/0).
     # They are removed by the later filters, so they must not decide the summary.
@@ -203,16 +244,27 @@ async def _run_scrublet(
             return adata
 
         candidate = adata.copy()
-        sc.pp.scrublet(
-            candidate,
-            expected_doublet_rate=params.scrublet_expected_doublet_rate,
-            threshold=params.scrublet_threshold,
-            sim_doublet_ratio=params.scrublet_sim_doublet_ratio,
-            n_prin_comps=min(params.scrublet_n_prin_comps, adata.n_vars - 1),
-            batch_key=(
-                params.batch_key if params.batch_key in candidate.obs.columns else None
-            ),
-        )
+        # Scrublet simulates doublets by summing two cells' counts and
+        # normalizes them itself, so it reads counts, not log values.
+        counts = _counts_beside_x(candidate)
+        expression = candidate.X
+        if counts is not None:
+            candidate.X = counts[0].copy()
+        try:
+            sc.pp.scrublet(
+                candidate,
+                expected_doublet_rate=params.scrublet_expected_doublet_rate,
+                threshold=params.scrublet_threshold,
+                sim_doublet_ratio=params.scrublet_sim_doublet_ratio,
+                n_prin_comps=min(params.scrublet_n_prin_comps, adata.n_vars - 1),
+                batch_key=(
+                    params.batch_key
+                    if params.batch_key in candidate.obs.columns
+                    else None
+                ),
+            )
+        finally:
+            candidate.X = expression
         n_doublets = int(candidate.obs["predicted_doublet"].sum())
         doublet_rate = n_doublets / candidate.n_obs
         qc_metrics.update(
