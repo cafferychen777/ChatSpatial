@@ -2365,9 +2365,14 @@ async def analyze_enrichment(
         )
 
     # Normalize gene_sets to dict format (convert list to single gene set dict)
+    # score_keys names a single gene list, except for pathway_gsea where it is
+    # the adata.var ranking column (resolved into ranking_key above).
     gene_sets_dict: dict[str, list[str]]
     if isinstance(gene_sets, list):
-        gene_sets_dict = {"user_genes": gene_sets}
+        signature_name = "user_genes"
+        if params.method != "pathway_gsea" and ranking_key:
+            signature_name = ranking_key
+        gene_sets_dict = {signature_name: gene_sets}
     else:
         gene_sets_dict = gene_sets
 
@@ -2470,6 +2475,14 @@ async def analyze_enrichment(
         )
 
     elif params.method == "pathway_enrichr":
+        if params.gene_sets is not None:
+            # Enrichr tests against a library hosted by the Enrichr server, so
+            # local gene sets cannot be submitted to it.
+            await ctx.warning(
+                "pathway_enrichr queries the Enrichr library "
+                f"'{params.gene_set_database or 'default'}' and does not use the provided "
+                "gene_sets; use pathway_ora to test custom gene sets."
+            )
         gene_list = get_highly_variable_genes(adata, max_genes=500)
         result = perform_enrichr(
             gene_list=gene_list,

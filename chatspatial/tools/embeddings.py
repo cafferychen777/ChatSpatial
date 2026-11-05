@@ -97,7 +97,10 @@ class EmbeddingParameters(StrictParameters):
     )
     clustering_key: str = Field(
         default="leiden",
-        description="Key to store clustering results in adata.obs",
+        description=(
+            "Key to store clustering results in adata.obs. "
+            "Unset: same as clustering_method ('leiden' or 'louvain')."
+        ),
     )
 
     # Diffusion map parameters
@@ -303,6 +306,11 @@ async def compute_embeddings(
     """
     if params is None:
         params = EmbeddingParameters()
+    # The default key names the default algorithm. Louvain labels written to
+    # obs['leiden'] mislabel the column, and an existing Leiden column made a
+    # Louvain request report the old Leiden clusters as "already exists".
+    if "clustering_key" not in params.model_fields_set:
+        params = params.model_copy(update={"clustering_key": params.clustering_method})
 
     source_adata = await ctx.get_adata(data_id)
     adata = source_adata.copy()

@@ -160,7 +160,7 @@ class PreprocessingParameters(StrictParameters):
         default=2000,
         gt=0,
         le=5000,
-        description="Number of highly variable genes to select.",
+        description="Number of highly variable genes to select. Not used by 'sct' (see sct_var_features_n); panels under 100 genes keep all genes unless subsample_genes is set.",
     )
 
     # ========== Normalization Control Parameters ==========
@@ -168,7 +168,7 @@ class PreprocessingParameters(StrictParameters):
         default=None,
         ge=1.0,
         le=1e8,
-        description="Target counts per cell. None=median, 1e4=Visium, 1e6=MERFISH/Xenium.",
+        description="Target counts per cell for normalization='log' only. None=median, 1e4=Visium, 1e6=MERFISH/Xenium.",
     )
 
     scale_max_value: Optional[float] = Field(
@@ -192,7 +192,7 @@ class PreprocessingParameters(StrictParameters):
     )
     sct_exclude_poisson: bool = Field(
         default=True,
-        description="Exclude Poisson genes from SCTransform regularization.",
+        description="Exclude Poisson genes from SCTransform regularization. Always on for sct_method='fix-slope' (v2).",
     )
     sct_n_cells: Optional[int] = Field(
         default=5000,
@@ -245,7 +245,7 @@ class DifferentialExpressionParameters(StrictParameters):
 
     group1: Optional[str] = Field(
         None,
-        description="First group for comparison. None=find markers for all groups (one-vs-rest).",
+        description="First group for comparison. None=find markers for all groups (one-vs-rest); with 'pydeseq2', None compares the first two groups alphabetically.",
     )
 
     group2: Optional[str] = Field(
@@ -272,12 +272,12 @@ class DifferentialExpressionParameters(StrictParameters):
 
     pseudocount: Annotated[float, Field(gt=0, le=100)] = Field(
         1.0,
-        description="Pseudocount for log2FC. Lower (0.1-0.5) for low-expression sensitivity, higher (1-10) for sparse data.",
+        description="Pseudocount for the log2FC of a group1 comparison (Scanpy methods). Lower (0.1-0.5) for low-expression sensitivity, higher (1-10) for sparse data.",
     )
 
     min_cells: Annotated[int, Field(gt=0, le=1000)] = Field(
         3,
-        description="Minimum cells per group. Increase to 10-30 for more robust results.",
+        description="Minimum cells per compared group (Scanpy methods). Increase to 10-30 for more robust results.",
     )
 
     exclude_gene_classes: list[GeneClass] = Field(
@@ -385,7 +385,9 @@ class VisualizationParameters(StrictParameters):
             "- trajectory: 'pseudotime'|'circular'|'fate_map'|'gene_trends'|'fate_heatmap'|'palantir'\n"
             "- velocity: 'stream'|'phase'|'proportions'|'heatmap'|'paga'\n"
             "- statistics: 'neighborhood'|'co_occurrence'|'ripley'|'moran'|'centrality'|'getis_ord' (required)\n"
-            "- enrichment: 'barplot'|'dotplot'\n"
+            "- enrichment: 'barplot'|'dotplot'|'enrichment_plot' (result tables); "
+            "'spatial'|'violin'|'spatial_score'|'spatial_correlogram'|"
+            "'spatial_variogram'|'spatial_cross_correlation' (score columns)\n"
             "- cnv: 'heatmap'|'spatial'\n"
             "- integration: 'batch'|'cluster'|'highlight'"
         ),
@@ -430,7 +432,14 @@ class VisualizationParameters(StrictParameters):
 
     # Ligand-receptor pair parameters
     lr_pairs: Optional[list[StringPair]] = None  # List of [ligand, receptor] pairs
-    lr_database: str = "cellchat"  # Database for LR pairs
+    lr_database: str = Field(
+        "cellchat",
+        description=(
+            "Reserved. Not read by any plot: ligand-receptor pairs come from "
+            "lr_pairs, 'LIGAND^RECEPTOR' feature entries, or stored "
+            "communication results."
+        ),
+    )
     plot_top_pairs: int = Field(
         6,
         gt=0,
@@ -455,11 +464,18 @@ class VisualizationParameters(StrictParameters):
         0.3,
         ge=0.0,
         le=1.0,
-        description="Background image transparency. Lower=dimmer, higher to show tissue structure.",
+        description=(
+            "Background image opacity (0=hidden, 1=opaque). Applies when "
+            "show_tissue_image draws an image."
+        ),
     )
     show_tissue_image: bool = Field(
         True,
-        description="Show tissue histology image as background. False for clean coordinate system.",
+        description=(
+            "Show the tissue histology image behind spatial plots. Drawn only for "
+            "raw 'spatial' coordinates of a single library with a hires or lowres "
+            "image and its scale factor. False for a clean coordinate system."
+        ),
     )
 
     # Color parameters
@@ -514,7 +530,11 @@ class VisualizationParameters(StrictParameters):
     )
     dotplot_standard_scale: Optional[Literal["var", "group"]] = Field(
         None,
-        description="Standardize expression. 'var'=per gene, 'group'=per cluster.",
+        description=(
+            "Standardize expression in dotplot and heatmap. 'var'=per gene, "
+            "'group'=per cluster. When unset, dotplot uses raw means and heatmap "
+            "uses 'var'."
+        ),
     )
     dotplot_dot_max: Optional[float] = Field(
         None,
@@ -972,7 +992,14 @@ class SpatialStatisticsParameters(StrictParameters):
     )
     n_neighbors: Annotated[int, Field(gt=0)] = Field(
         8,
-        description="Nearest neighbors for spatial graph.",
+        description=(
+            "k of the spatial k-NN graph. moran, geary, local_moran, "
+            "neighborhood, centrality, network_properties and "
+            "spatial_centrality reuse a stored spatial graph unless n_neighbors "
+            "is set; getis_ord, bivariate_moran, join_count and "
+            "local_join_count always build a k-NN graph with this k; "
+            "co_occurrence and ripley use distances and ignore it."
+        ),
     )
 
     # Unified gene selection parameter (NEW)
@@ -982,7 +1009,10 @@ class SpatialStatisticsParameters(StrictParameters):
     )
     n_top_genes: Annotated[int, Field(gt=0, le=500)] = Field(
         20,
-        description="Number of top HVGs to analyze (default 20, up to 500 for comprehensive analysis)",
+        description=(
+            "Number of top HVGs to analyze when genes is None (default 20, up "
+            "to 500). local_moran tests 5 unless n_top_genes is set."
+        ),
     )
     gene_selection: Literal["hvg", "all"] = Field(
         "hvg",
@@ -1013,7 +1043,10 @@ class SpatialStatisticsParameters(StrictParameters):
     # Moran's I specific parameters
     moran_n_perms: Annotated[int, Field(gt=0, le=10000)] = Field(
         10,
-        description="Permutations. Use 100+ for publication.",
+        description=(
+            "Permutations for global Moran's I and Geary's C (local_moran uses "
+            "local_moran_permutations). Use 100+ for publication."
+        ),
     )
     moran_two_tailed: bool = Field(False, description="Use two-tailed test.")
 
@@ -1034,7 +1067,12 @@ class SpatialStatisticsParameters(StrictParameters):
     # Getis-Ord Gi* specific parameters
     getis_ord_correction: Literal["bonferroni", "fdr_bh", "none"] = Field(
         "fdr_bh",
-        description="Multiple testing correction. 'fdr_bh' (recommended), 'bonferroni', 'none'.",
+        description=(
+            "Multiple testing correction across spots. 'fdr_bh' (recommended), "
+            "'bonferroni', 'none'. Permutation p-values (999 permutations) cannot "
+            "pass Bonferroni once a section has more than about "
+            "1000 x getis_ord_alpha spots."
+        ),
     )
     getis_ord_alpha: Annotated[float, Field(gt=0.0, le=1.0)] = Field(
         0.05,
@@ -1089,7 +1127,13 @@ class RNAVelocityParameters(StrictParameters):
         le=100,
         description="Principal components for velocity computation.",
     )
-    basis: str = "spatial"
+    basis: str = Field(
+        "spatial",
+        description=(
+            "Reserved. Not read by velocity analysis; choose the plotting basis "
+            "with visualize_data(basis=...)."
+        ),
+    )
 
     # Preprocessing parameters for velocity computation
     min_shared_counts: int = Field(
@@ -1127,7 +1171,7 @@ class TrajectoryParameters(StrictParameters):
     )
     root_cells: Optional[list[str]] = Field(
         default=None,
-        description="Starting cells for trajectory inference (palantir/dpt).",
+        description="Starting cell for trajectory inference (palantir/dpt); only the first entry is used. Palantir starts from the diffusion-boundary cell nearest to it.",
     )
 
     # CellRank specific parameters
@@ -1714,7 +1758,13 @@ class SpatialDomainParameters(StrictParameters):
         description="Spatial weight in BANKSY (0=expression only, 1=neighbors only).",
     )
     banksy_num_neighbours: int = Field(
-        default=15, gt=0, le=100, description="Number of neighbors for BANKSY."
+        default=15,
+        gt=0,
+        le=100,
+        description=(
+            "Spatial neighbours (k_geom) in BANKSY's neighbourhood kernel. The "
+            "Leiden graph on the BANKSY PCA uses 50 neighbours, as in pybanksy."
+        ),
     )
     banksy_max_m: int = Field(
         default=1,
@@ -1815,10 +1865,22 @@ class SpatialVariableGenesParameters(StrictParameters):
 
     # SPARK-X specific parameters
     sparkx_percentage: float = Field(
-        default=0.1, gt=0.0, le=1.0, description="Expression filtering percentage."
+        default=0.1,
+        gt=0.0,
+        le=1.0,
+        description=(
+            "Keep genes expressed in at least this fraction of spots "
+            "(SPARK CreateSPARKObject 'percentage'; sparkx only)."
+        ),
     )
     sparkx_min_total_counts: int = Field(
-        default=10, gt=0, description="Minimum total counts per gene."
+        default=10,
+        gt=0,
+        description=(
+            "Keep spots with more than this many total counts over the kept "
+            "genes (SPARK CreateSPARKObject 'min_total_counts', a per-spot "
+            "filter; sparkx only)."
+        ),
     )
     sparkx_n_cores: int = Field(
         default=1, gt=0, le=16, description="CPU cores for parallel processing."
@@ -1969,9 +2031,22 @@ class CellCommunicationParameters(StrictParameters):
     liana_nz_prop: float = Field(
         default=0.2, gt=0.0, le=1.0, description="Minimum expression proportion."
     )
-    liana_bandwidth: Optional[int] = None
+    liana_bandwidth: Optional[int] = Field(
+        default=None,
+        description=(
+            "Gaussian kernel bandwidth, in spatial coordinate units, of a LIANA "
+            "spatial graph (li.ut.spatial_neighbors) built for spatial analysis. "
+            "None uses the existing adata.obsp['spatial_connectivities']."
+        ),
+    )
     liana_cutoff: float = Field(
-        default=0.1, gt=0.0, le=1.0, description="Spatial connectivity cutoff."
+        default=0.1,
+        gt=0.0,
+        le=1.0,
+        description=(
+            "Kernel weights below this value are set to 0 in the graph built from "
+            "liana_bandwidth. Unused when liana_bandwidth is None."
+        ),
     )
     liana_significance_alpha: float = Field(
         default=0.05,
@@ -1988,7 +2063,12 @@ class CellCommunicationParameters(StrictParameters):
 
     # ========== Expression Filtering Parameters ==========
     min_cells: int = Field(
-        default=3, ge=0, description="Minimum cells expressing ligand or receptor."
+        default=3,
+        ge=0,
+        description=(
+            "Minimum cells per cell type for the type to be tested. LIANA cluster "
+            "analysis only (cellchat_r uses cellchat_min_cells)."
+        ),
     )
 
     # ========== Result Control ==========
@@ -2112,18 +2192,27 @@ class CellCommunicationParameters(StrictParameters):
     fastccc_single_unit_summary: Literal["Mean", "Median", "Q3", "Quantile_0.9"] = (
         Field(
             default="Mean",
-            description="Gene expression aggregation. 'Median' for outlier robustness. FastCCC only.",
+            description=(
+                "Gene expression aggregation. 'Median' for outlier robustness. "
+                "FastCCC with fastccc_use_cauchy=False only."
+            ),
         )
     )
 
     fastccc_complex_aggregation: Literal["Minimum", "Average"] = Field(
         default="Minimum",
-        description="Complex subunit aggregation. 'Minimum' ensures all subunits present. FastCCC only.",
+        description=(
+            "Complex subunit aggregation. 'Minimum' ensures all subunits present. "
+            "FastCCC with fastccc_use_cauchy=False only."
+        ),
     )
 
     fastccc_lr_combination: Literal["Arithmetic", "Geometric"] = Field(
         default="Arithmetic",
-        description="Ligand-receptor score combination. 'Geometric' is more conservative. FastCCC only.",
+        description=(
+            "Ligand-receptor score combination. 'Geometric' is more conservative. "
+            "FastCCC with fastccc_use_cauchy=False only."
+        ),
     )
 
     fastccc_min_percentile: Annotated[float, Field(ge=0.0, le=1.0)] = Field(
@@ -2133,7 +2222,11 @@ class CellCommunicationParameters(StrictParameters):
 
     fastccc_use_cauchy: bool = Field(
         default=True,
-        description="Use Cauchy combination for robust p-values (slower). FastCCC only.",
+        description=(
+            "Combine p-values over all summary, aggregation and combination options "
+            "by the Cauchy method (slower, more robust); the three single-option "
+            "fields are then unused. FastCCC only."
+        ),
     )
 
     fastccc_pvalue_threshold: Annotated[float, Field(gt=0.0, le=1.0)] = Field(
@@ -2181,7 +2274,14 @@ class EnrichmentParameters(StrictParameters):
     gene_sets: Optional[Union[list[str], dict[str, list[str]]]] = (
         None  # Gene sets to analyze
     )
-    score_keys: Optional[Union[str, list[str]]] = None  # Names for gene signatures
+    score_keys: Optional[Union[str, list[str]]] = Field(
+        default=None,
+        description=(
+            "Name of the signature when gene_sets is a single gene list (default "
+            "'user_genes'). For pathway_gsea: the adata.var column used as the gene "
+            "ranking. A list uses its first element."
+        ),
+    )
 
     # Gene set database - choose species-appropriate option
     gene_set_database: Optional[
@@ -2205,15 +2305,29 @@ class EnrichmentParameters(StrictParameters):
     correct_spatial_covariates: bool = True
 
     # Analysis parameters
-    batch_key: Optional[str] = None
+    batch_key: Optional[str] = Field(
+        default=None,
+        description="obs column of batches for per-batch scoring. spatial_enrichmap only.",
+    )
     min_genes: int = Field(default=10, gt=0, description="Minimum genes in gene set.")
     max_genes: int = Field(default=500, gt=0, description="Maximum genes in gene set.")
 
     # Statistical parameters
     pvalue_cutoff: float = Field(
-        default=0.05, gt=0.0, lt=1.0, description="P-value significance cutoff."
+        default=0.05,
+        gt=0.0,
+        lt=1.0,
+        description=(
+            "pathway_gsea: FDR q-value cutoff for significant sets (the GSEA "
+            "authors suggest 0.25). pathway_enrichr: adjusted p-value cutoff. "
+            "pathway_ora: adjusted p-value cutoff for selecting marker genes from "
+            "the last find_markers run; pathway significance uses adjusted p < 0.05."
+        ),
     )
-    adjust_method: Literal["bonferroni", "fdr", "none"] = "fdr"
+    adjust_method: Literal["bonferroni", "fdr", "none"] = Field(
+        default="fdr",
+        description="Multiple-testing correction across gene sets. pathway_ora only.",
+    )
     n_permutations: int = Field(
         default=1000, gt=0, description="Permutations for GSEA."
     )
@@ -2249,7 +2363,11 @@ class CNVParameters(StrictParameters):
     # Analysis options
     exclude_chromosomes: Optional[list[str]] = Field(
         None,
-        description="Chromosomes to exclude (e.g., ['chrX', 'chrY']).",
+        description=(
+            "Chromosomes to exclude, named as in adata.var['chromosome'] (e.g., "
+            "['chrX', 'chrY']). None excludes nothing, unlike infercnvpy, whose "
+            "default drops chrX and chrY."
+        ),
     )
     gene_positions: Literal["auto", "provided", "annotate"] = Field(
         "auto",
@@ -2291,26 +2409,43 @@ class CNVParameters(StrictParameters):
     dynamic_threshold: Optional[float] = Field(
         1.5,
         gt=0.0,
-        description="Threshold for CNV calling.",
+        description=(
+            "Noise filter: smoothed values below dynamic_threshold times their "
+            "standard deviation are set to 0. None disables it. infercnvpy only."
+        ),
     )
 
     # Clustering and visualization options (infercnvpy)
     cluster_cells: bool = Field(False, description="Cluster cells by CNV pattern.")
-    dendrogram: bool = Field(False, description="Compute hierarchical clustering.")
+    dendrogram: bool = Field(
+        False,
+        description=(
+            "Compute a dendrogram of the CNV clusters from the CNV profiles. "
+            "Requires cluster_cells=True."
+        ),
+    )
 
     # Numbat-specific parameters
     numbat_genome: Literal["hg38", "hg19", "mm10"] = Field(
         "hg38", description="Reference genome. Numbat only."
     )
     numbat_t: Annotated[float, Field(gt=0.0, le=1.0)] = Field(
-        0.15, description="Transition probability threshold (default: 0.15)"
+        1e-5,
+        description=(
+            "HMM transition probability between copy-number states; larger values "
+            "call more, shorter segments (Numbat default 1e-5). Numbat only."
+        ),
     )
     numbat_max_entropy: Annotated[float, Field(gt=0.0, le=1.0)] = Field(
         0.8,
         description="Max entropy threshold. 0.8 for spatial, 0.5 for scRNA-seq. Numbat only.",
     )
     numbat_min_cells: Annotated[int, Field(gt=0)] = Field(
-        10, description="Minimum cells per CNV event (default: 10)"
+        10,
+        description=(
+            "Minimum cells in a pseudobulk for Numbat to run its HMM on it "
+            "(Numbat default 50). Numbat only."
+        ),
     )
     numbat_ncores: Annotated[int, Field(gt=0, le=16)] = Field(
         1, description="Number of cores for parallel processing (default: 1)"
@@ -2353,7 +2488,10 @@ class RegistrationParameters(StrictParameters):
     reference_idx: Optional[int] = Field(
         None,
         ge=0,
-        description="Reference slice index (0-indexed). None = first slice.",
+        description=(
+            "Reference slice for PASTE (0 = source, 1 = target). None = source. "
+            "STalign always maps the source onto the target."
+        ),
     )
 
     # PASTE-specific parameters
@@ -2363,7 +2501,11 @@ class RegistrationParameters(StrictParameters):
     )
     paste_n_components: Annotated[int, Field(gt=0, le=100)] = Field(
         30,
-        description="Number of PCA components for PASTE center alignment (default: 30).",
+        description=(
+            "PCA components for PASTE center alignment, which runs only with "
+            "three or more slices; pairwise source-to-target registration "
+            "does not use it."
+        ),
     )
     paste_numItermax: Annotated[int, Field(gt=0, le=1000)] = Field(
         200,
@@ -2377,7 +2519,10 @@ class RegistrationParameters(StrictParameters):
     )
     stalign_niter: Annotated[int, Field(gt=0, le=500)] = Field(
         50,
-        description="Number of LDDMM iterations for STalign (default: 50).",
+        description=(
+            "Number of LDDMM iterations for STalign (default 50 for speed; "
+            "STalign's own default is 5000)."
+        ),
     )
     stalign_a: Annotated[float, Field(gt=0)] = Field(
         500.0,
@@ -2441,7 +2586,7 @@ class ConditionComparisonParameters(StrictParameters):
 
     n_top_genes: Annotated[int, Field(gt=0, le=500)] = Field(
         50,
-        description="Top DEGs to return per comparison.",
+        description="Top up- and top down-regulated DEGs to return per comparison.",
     )
 
     min_cells_per_sample: Annotated[int, Field(gt=0)] = Field(

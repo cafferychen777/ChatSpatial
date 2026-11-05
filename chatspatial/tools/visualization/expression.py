@@ -146,6 +146,7 @@ async def _create_heatmap(
         dendrogram=params.dotplot_dendrogram,
         swap_axes=params.dotplot_swap_axes,
         standard_scale=standard_scale,
+        figsize=tuple(params.figure_size) if params.figure_size else None,
     )
     fig = plt.gcf()
 
@@ -197,6 +198,9 @@ async def _create_violin(
         use_raw=False,
     )
     fig = plt.gcf()
+    # sc.pl.violin takes no figsize; size the figure it drew instead.
+    if params.figure_size:
+        fig.set_size_inches(params.figure_size)
 
     return fig
 
@@ -247,6 +251,8 @@ async def _create_dotplot(
         "show": False,
         "use_raw": False,
     }
+    if params.figure_size:
+        dotplot_kwargs["figsize"] = tuple(params.figure_size)
 
     # Add optional parameters
     if params.dotplot_dendrogram:

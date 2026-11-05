@@ -85,6 +85,14 @@ class _AnalysisConfig:
     # Statistics that divide by a total, rather than by a spread around the
     # mean, are only defined on a non-negative variable with a true zero.
     needs_nonnegative_expression: bool = False
+    # Handlers that build their own libpysal k-NN weights from the coordinates
+    # with k = n_neighbors instead of reading obsp['spatial_connectivities'].
+    # Their result must report that graph, not the stored squidpy graph.
+    builds_own_knn: bool = False
+
+
+# Genes tested by local_moran when neither genes nor n_top_genes is given.
+_LOCAL_MORAN_DEFAULT_N_GENES = 5
 
 
 def _has_negative_values(X: Any) -> bool:
@@ -351,6 +359,14 @@ async def analyze_spatial_statistics(
                 "Replaced the stored spatial graph with a generic "
                 f"{params.n_neighbors}-nearest-neighbor graph as requested by n_neighbors."
             )
+        if config.builds_own_knn:
+            # This statistic weighs spots with its own k-NN graph built from the
+            # coordinates, so the stored graph above is not the one it used.
+            spatial_graph = {
+                "coord_type": "generic",
+                "n_neighbors": params.n_neighbors,
+                "source": "knn_from_coordinates",
+            }
         if config.needs_cluster:
             assert params.cluster_key is not None
             await _warn_about_groups_without_a_neighbourhood(
@@ -369,6 +385,10 @@ async def analyze_spatial_statistics(
                 result = result.dict()
             else:
                 raise ProcessingError("Invalid result format from analysis function")
+
+        # Handlers run synchronously; they hand caveats back for the client.
+        for message in result.get("warnings", []):
+            await ctx.warning(message)
 
         # Add metadata
         result.update(
@@ -403,8 +423,10 @@ async def analyze_spatial_statistics(
         # Add n_perms based on analysis type
         if params.analysis_type == "neighborhood":
             parameters_dict["n_perms"] = params.neighborhood_n_perms
-        if params.analysis_type in ["moran", "local_moran", "geary"]:
+        if params.analysis_type in ["moran", "geary"]:
             parameters_dict["n_perms"] = params.moran_n_perms
+        if params.analysis_type == "local_moran":
+            parameters_dict["n_perms"] = params.local_moran_permutations
         # Add getis_ord-specific params for downstream consumers (viz, export)
         if params.analysis_type == "getis_ord":
             parameters_dict["alpha"] = params.getis_ord_alpha
@@ -1097,6 +1119,7 @@ def _analyze_gearys_c(
         genes=genes,
         n_perms=params.moran_n_perms,
         n_jobs=_get_optimal_n_jobs(adata.n_obs, params.n_jobs),
+        backend=params.backend,
         show_progress_bar=False,
     )
 
@@ -1347,6 +1370,7 @@ def _analyze_getis_ord(
     )
 
     getis_ord_results = {}
+    warnings_out: list[str] = []
 
     getisord = require_module("esda", "esda.getisord", feature="Getis-Ord Gi* analysis")
     weights = require_module(
@@ -1401,6 +1425,24 @@ def _analyze_getis_ord(
         # Both methods correct within each gene across spots (consistent family).
         if params.getis_ord_correction != "none":
             if params.getis_ord_correction == "bonferroni":
+                # p_sim is a permutation p-value, at least 1/(permutations + 1),
+                # so the Bonferroni-corrected value cannot fall below
+                # n_spots/(permutations + 1). Past that floor no spot can ever
+                # be significant, whatever the data.
+                n_permutations = (
+                    getattr(local_g, "permutations", None) if genes else None
+                )
+                if n_permutations:
+                    p_floor = adata.n_obs / (n_permutations + 1)
+                    if p_floor >= params.getis_ord_alpha:
+                        warnings_out.append(
+                            "getis_ord_correction='bonferroni' cannot detect any "
+                            f"hot or cold spot here: with {n_permutations} "
+                            f"permutations and {adata.n_obs} spots the smallest "
+                            f"corrected p-value is {min(p_floor, 1.0):.3g}, above "
+                            f"getis_ord_alpha={params.getis_ord_alpha}. Use "
+                            "getis_ord_correction='fdr_bh'."
+                        )
                 for gene in genes:
                     p_values = all_pvalues[gene]
                     n_spots = len(p_values)
@@ -1481,6 +1523,7 @@ def _analyze_getis_ord(
             "correction": params.getis_ord_correction,
         },
         "results": getis_ord_results,
+        "warnings": warnings_out,
     }
 
 
@@ -2066,9 +2109,12 @@ def _analyze_local_moran(
 
     try:
         # Note: spatial neighbors already ensured by analyze_spatial_statistics()
-        # Unified gene selection (default 5 genes for computational efficiency)
+        # Per-spot permutation tests are costly, so the automatic selection
+        # defaults to 5 genes; an explicit n_top_genes is honoured as given.
         n_genes = (
-            min(5, params.n_top_genes) if params.genes is None else params.n_top_genes
+            params.n_top_genes
+            if params.genes is not None or "n_top_genes" in params.model_fields_set
+            else min(_LOCAL_MORAN_DEFAULT_N_GENES, params.n_top_genes)
         )
         valid_genes = select_genes_for_analysis(
             adata,
@@ -2254,11 +2300,13 @@ _ANALYSIS_REGISTRY: dict[str, _AnalysisConfig] = {
         needs_cluster=False,
         metadata_keys={"obs": []},  # Dynamic: {gene}_getis_ord_z/p
         needs_nonnegative_expression=True,
+        builds_own_knn=True,
     ),
     "bivariate_moran": _AnalysisConfig(
         handler=_analyze_bivariate_moran,
         needs_cluster=False,
         metadata_keys={"uns": ["bivariate_moran"]},
+        builds_own_knn=True,
     ),
     # Cluster-based analyses
     "neighborhood": _AnalysisConfig(
@@ -2286,11 +2334,13 @@ _ANALYSIS_REGISTRY: dict[str, _AnalysisConfig] = {
         handler=_analyze_join_count,
         needs_cluster=True,
         metadata_keys={"uns": ["join_count"]},
+        builds_own_knn=True,
     ),
     "local_join_count": _AnalysisConfig(
         handler=_analyze_local_join_count,
         needs_cluster=True,
         metadata_keys={"obs": [], "uns": ["local_join_count"]},
+        builds_own_knn=True,
     ),
     "network_properties": _AnalysisConfig(
         handler=_analyze_network_properties,

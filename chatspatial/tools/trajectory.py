@@ -445,6 +445,27 @@ def _normalize_palantir_pseudotime(
     return pd.Series(np.clip(values, 0, 1), index=expected_index)
 
 
+def _palantir_effective_start_cell(ms_data: pd.DataFrame, early_cell: str) -> str:
+    """Return the start cell ``palantir.core.run_palantir`` uses for ``early_cell``.
+
+    Mirrors Palantir's default (``scale_components=True``,
+    ``use_early_cell_as_start=False``): the components are min-max scaled and
+    the boundary cell (an extreme of any component) nearest to ``early_cell``
+    becomes the start.
+    """
+    from sklearn.preprocessing import minmax_scale
+
+    scaled = pd.DataFrame(
+        minmax_scale(ms_data), index=ms_data.index, columns=ms_data.columns
+    )
+    boundaries = pd.Index(set(scaled.idxmax()).union(scaled.idxmin()))
+    distances = np.linalg.norm(
+        scaled.loc[boundaries].to_numpy() - scaled.loc[early_cell].to_numpy(),
+        axis=1,
+    )
+    return str(pd.Series(distances, index=boundaries).idxmin())
+
+
 def infer_pseudotime_palantir(
     adata: "ad.AnnData",
     root_cells: Optional[list[str]] = None,
@@ -496,10 +517,15 @@ def infer_pseudotime_palantir(
     else:
         # Sign-invariant: pick cell with largest absolute value in first DC
         start_cell = ms_data.iloc[:, 0].abs().idxmax()
-    adata.uns[TRAJECTORY_ROOT_KEY] = str(start_cell)
 
     pr_res = palantir.core.run_palantir(
         ms_data, start_cell, num_waypoints=num_waypoints
+    )
+    # Palantir does not start from the cell it is given: it moves to the
+    # diffusion-boundary cell closest to it (use_early_cell_as_start=False),
+    # so the recorded root is the cell pseudotime is actually measured from.
+    adata.uns[TRAJECTORY_ROOT_KEY] = str(
+        _palantir_effective_start_cell(ms_data, start_cell)
     )
 
     pseudotime = _normalize_palantir_pseudotime(pr_res.pseudotime, adata.obs_names)
@@ -629,6 +655,14 @@ async def analyze_trajectory(
     # workflow on a candidate so failures cannot leave stale pseudotime,
     # transition states, or metadata in the managed source dataset.
     adata = source_adata.copy()
+    # These keys describe one run. Left over from an earlier run, they would be
+    # read back as this run's root, spatial weight and terminal-state outcome.
+    for run_key in (
+        TRAJECTORY_ROOT_KEY,
+        TRAJECTORY_SPATIAL_WEIGHT_KEY,
+        TRAJECTORY_TERMINAL_STATES_KEY,
+    ):
+        adata.uns.pop(run_key, None)
 
     # Execute requested method
     if params.method == "cellrank":
@@ -716,6 +750,28 @@ async def analyze_trajectory(
             "chosen as the extreme of the first diffusion component. Pseudotime "
             "is measured from that cell; pass root_cells to set the origin."
         )
+    elif params.root_cells:
+        if method_used == "cellrank":
+            await ctx.warning(
+                "root_cells was ignored: CellRank orders cells by fate "
+                "probabilities and takes no root cell. Use 'palantir' or 'dpt' "
+                "to set the origin."
+            )
+        elif len(params.root_cells) > 1:
+            await ctx.warning(
+                f"Only the first of {len(params.root_cells)} root_cells "
+                f"('{params.root_cells[0]}') was used as the origin."
+            )
+        if (
+            method_used == "palantir"
+            and root_cell is not None
+            and root_cell != params.root_cells[0]
+        ):
+            await ctx.warning(
+                f"Palantir measured pseudotime from '{root_cell}', the "
+                f"diffusion-boundary cell nearest the requested root "
+                f"'{params.root_cells[0]}'."
+            )
 
     n_unreachable = int(adata.obs[pseudotime_key].isna().sum())
     if n_unreachable:

@@ -20,6 +20,7 @@ from ...models.data import VisualizationParameters
 from ...utils.adata_utils import (
     get_cluster_key,
     get_gene_expression,
+    get_spatial_key,
     is_categorical_or_string,
     require_spatial_coords,
 )
@@ -30,6 +31,7 @@ from .core import (
     apply_panel_spacing,
     auto_spot_size,
     create_figure,
+    draw_tissue_image,
     get_category_colors,
     get_validated_features,
     plot_spatial_feature,
@@ -234,6 +236,9 @@ async def _create_single_feature_plot(
     # Calculate spot size
     spot_size = auto_spot_size(adata, params.spot_size, basis=basis)
 
+    if basis == "spatial":
+        draw_tissue_image(adata, ax, params, spatial_key=get_spatial_key(adata))
+
     # Determine if feature is a gene or obs column
     if feature in adata.var_names:
         # Gene expression
@@ -310,7 +315,10 @@ async def _create_single_feature_plot(
     if basis == "spatial":
         ax.set_xlabel("Spatial X")
         ax.set_ylabel("Spatial Y")
-        ax.invert_yaxis()  # Spatial coordinates typically need inversion
+        # Image-pixel coordinates grow downward. A tissue image drawn above
+        # already inverted the axis, so set the state rather than toggle it.
+        if not ax.yaxis_inverted():
+            ax.invert_yaxis()
     elif basis == "umap":
         ax.set_xlabel("UMAP1")
         ax.set_ylabel("UMAP2")
@@ -409,7 +417,6 @@ async def _create_multi_feature_plot(
                         )
                         plt.colorbar(scatter, cax=cax)
 
-                ax.invert_yaxis()
             else:
                 # UMAP/PCA plot
                 scatter = ax.scatter(
@@ -436,6 +443,8 @@ async def _create_multi_feature_plot(
             # Categorical obs column
             values = adata.obs[feature]
             is_categorical = is_categorical_or_string(values)
+            if basis == "spatial":
+                draw_tissue_image(adata, ax, params, spatial_key=get_spatial_key(adata))
 
             if is_categorical:
                 cat_series = pd.Categorical(values)
@@ -471,7 +480,7 @@ async def _create_multi_feature_plot(
                     )
                     plt.colorbar(scatter, cax=cax)
 
-            if basis == "spatial":
+            if basis == "spatial" and not ax.yaxis_inverted():
                 ax.invert_yaxis()
 
         if params.add_gene_labels:
@@ -578,7 +587,6 @@ async def _create_lr_pairs_visualization(
                         "right", size=params.colorbar_size, pad=params.colorbar_pad
                     )
                     plt.colorbar(ax.collections[-1], cax=cax)
-                ax.invert_yaxis()
             else:
                 scatter = ax.scatter(
                     coords[:, 0],
@@ -616,7 +624,6 @@ async def _create_lr_pairs_visualization(
                         "right", size=params.colorbar_size, pad=params.colorbar_pad
                     )
                     plt.colorbar(ax.collections[-1], cax=cax)
-                ax.invert_yaxis()
             else:
                 scatter = ax.scatter(
                     coords[:, 0],

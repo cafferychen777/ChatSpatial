@@ -42,6 +42,11 @@ from ..utils.exceptions import (
 from ..utils.mcp_utils import suppress_output
 from ..utils.results_export import export_analysis_result
 
+# Preprocessing settings that only act when scVelo has to compute moments.
+_VELOCITY_PREPROCESSING_FIELDS = frozenset(
+    {"min_shared_counts", "n_top_genes", "n_pcs", "n_neighbors"}
+)
+
 
 def _build_velocity_key(params: "RNAVelocityParameters") -> str:
     """Build a parametric analysis key for RNA velocity results.
@@ -113,6 +118,12 @@ def _filter_and_normalize_for_velocity(
     scv.pp.normalize_per_cell(adata, enforce=True)
     sc.pp.log1p(adata)
     ensure_highly_variable_genes(adata, min(n_top_genes, adata.n_vars), subset=True)
+    # A PCA carried in from earlier analysis describes another gene set and
+    # normalization. Scanpy's neighbor search would reuse it, so n_pcs would
+    # only slice it, and fail outright when it holds fewer components.
+    adata.obsm.pop("X_pca", None)
+    adata.uns.pop("pca", None)
+    adata.varm.pop("PCs", None)
 
 
 def _use_counts_as_velocity_x(adata: "ad.AnnData") -> str:
@@ -746,6 +757,13 @@ async def analyze_rna_velocity(
     # Dispatch based on method
     if params.method == "scvelo":
         scv = require("scvelo", ctx, feature="scVelo RNA velocity analysis")
+        ignored = sorted(_VELOCITY_PREPROCESSING_FIELDS & params.model_fields_set)
+        if ignored and "Ms" in adata.layers and "Mu" in adata.layers:
+            await ctx.warning(
+                "The dataset already holds Ms/Mu moments, so scVelo reused them "
+                f"and {', '.join(ignored)} had no effect. Reload the data "
+                "without Ms/Mu layers to recompute them."
+            )
         with suppress_output():
             try:
                 adata = compute_rna_velocity(

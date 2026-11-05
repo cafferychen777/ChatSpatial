@@ -981,7 +981,7 @@ async def test_infer_cnv_infercnvpy_cluster_and_dendrogram_success_copies_output
     monkeypatch.setattr(
         cnv.sc.tl,
         "dendrogram",
-        lambda adata_obj, groupby="cnv_clusters": adata_obj.uns.__setitem__(
+        lambda adata_obj, groupby="cnv_clusters", **_kwargs: adata_obj.uns.__setitem__(
             f"dendrogram_{groupby}", {"linkage": "ok"}
         ),
     )

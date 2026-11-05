@@ -412,6 +412,12 @@ async def _select_and_subsample_genes(
                 select_hvgs_by_variance(adata, n_hvgs)
             else:
                 adata.var["highly_variable"] = True
+                if "n_hvgs" in params.model_fields_set and params.n_hvgs < adata.n_vars:
+                    await ctx.warning(
+                        f"n_hvgs={params.n_hvgs} was not applied: panels under "
+                        f"100 genes keep all {adata.n_vars} genes as highly "
+                        "variable. Set subsample_genes to select a subset."
+                    )
         else:
             # Scanpy's default mean-dispersion binning reads adata.X as
             # log-normalized expression. Pearson residuals are neither: they
@@ -497,6 +503,39 @@ async def _scale_preprocessed_data(
         return adata, False, str(exc)
 
 
+async def _warn_inapplicable_parameters(
+    params: PreprocessingParameters,
+    ctx: ToolContext,
+) -> None:
+    """Warn when an explicitly set parameter cannot affect this normalization."""
+    explicit = params.model_fields_set
+    if (
+        "normalize_target_sum" in explicit
+        and params.normalize_target_sum is not None
+        and params.normalization != "log"
+    ):
+        await ctx.warning(
+            f"normalize_target_sum={params.normalize_target_sum:g} applies only to "
+            f"normalization='log' and was ignored for '{params.normalization}'."
+        )
+    if "n_hvgs" in explicit and params.normalization == "sct":
+        await ctx.warning(
+            f"n_hvgs={params.n_hvgs} was ignored: with normalization='sct' the "
+            "highly variable genes are the top sct_var_features_n="
+            f"{params.sct_var_features_n} genes by residual variance."
+        )
+    if (
+        params.normalization == "sct"
+        and params.sct_method == "fix-slope"
+        and not params.sct_exclude_poisson
+    ):
+        await ctx.warning(
+            "sct_exclude_poisson=False has no effect with sct_method='fix-slope': "
+            "sctransform's v2 model always excludes Poisson genes. Use "
+            "sct_method='offset' to keep them in the regularization."
+        )
+
+
 async def preprocess_data(
     data_id: str,
     ctx: ToolContext,
@@ -514,6 +553,7 @@ async def preprocess_data(
     """
     if params is None:
         params = PreprocessingParameters()
+    await _warn_inapplicable_parameters(params, ctx)
 
     # Work on a copy and commit via ctx.set_adata only after all steps succeed.
     source_adata = await ctx.get_adata(data_id)
@@ -646,9 +686,14 @@ async def preprocess_data(
                 r_context["gene_names"] = ro.StrVector(adata.var_names.tolist())
                 r_context["cell_names"] = ro.StrVector(adata.obs_names.tolist())
                 r_context["vst_flavor"] = vst_flavor
+                # sctransform's v2 flavor replaces n_cells=NULL with 2000, so
+                # "None = all cells" has to be spelled out as the cell count.
                 r_context["n_cells_param"] = (
-                    params.sct_n_cells if params.sct_n_cells else ro.NULL
+                    params.sct_n_cells
+                    if params.sct_n_cells is not None
+                    else int(counts_sparse.shape[1])
                 )
+                r_context["exclude_poisson_param"] = bool(params.sct_exclude_poisson)
 
                 # Reconstruct sparse matrix and run SCTransform in R.
                 ro.r(
@@ -671,6 +716,7 @@ async def preprocess_data(
                         return_gene_attr = TRUE,
                         return_cell_attr = TRUE,
                         n_cells = n_cells_param,
+                        exclude_poisson = exclude_poisson_param,
                         verbosity = 0
                     )
                 })
@@ -868,10 +914,21 @@ async def preprocess_data(
                 gene_likelihood=params.scvi_gene_likelihood,
             )
 
+            # scvi-tools refuses to early-stop on the validation ELBO without
+            # a validation set, so train_size=1.0 has to switch it off.
+            early_stopping = params.scvi_early_stopping
+            if early_stopping and params.scvi_train_size >= 1.0:
+                early_stopping = False
+                await ctx.warning(
+                    "scvi_train_size=1.0 leaves no validation cells, so early "
+                    f"stopping was disabled and scVI trains for all "
+                    f"{params.scvi_max_epochs} epochs."
+                )
+
             # Train the model with user-configurable parameters
             scvi_model.train(
                 max_epochs=params.scvi_max_epochs,
-                early_stopping=params.scvi_early_stopping,
+                early_stopping=early_stopping,
                 early_stopping_patience=params.scvi_early_stopping_patience,
                 early_stopping_monitor="elbo_validation",
                 train_size=params.scvi_train_size,

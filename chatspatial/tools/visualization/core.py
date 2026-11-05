@@ -708,6 +708,55 @@ def auto_spot_size(
     return max(min(adaptive_size, 200.0), 5.0)
 
 
+def draw_tissue_image(
+    adata: ad.AnnData,
+    ax: plt.Axes,
+    params: VisualizationParameters,
+    spatial_key: str = "spatial",
+) -> bool:
+    """Draw the tissue image under spatial coordinates when one is available.
+
+    The image is drawn only when ``params.show_tissue_image`` is set, the
+    coordinates are the raw ``obsm['spatial']`` pixels the image was registered
+    to, and ``adata.uns['spatial']`` holds exactly one library. Pooled or
+    multi-library objects have no single image that all spots sit on, so they
+    keep the plain coordinate view. Spots are full-resolution pixels; the image
+    is placed with the matching ``tissue_<hires|lowres>_scalef`` so both share
+    one coordinate frame.
+
+    Returns:
+        True when an image was drawn.
+    """
+    if not params.show_tissue_image or spatial_key != "spatial":
+        return False
+    spatial = adata.uns.get("spatial")
+    if not isinstance(spatial, dict) or len(spatial) != 1:
+        return False
+    library = next(iter(spatial.values()))
+    if not isinstance(library, dict):
+        return False
+    images = library.get("images")
+    scalefactors = library.get("scalefactors") or {}
+    if not isinstance(images, dict):
+        return False
+
+    for img_key in ("hires", "lowres"):
+        image = images.get(img_key)
+        scale = scalefactors.get(f"tissue_{img_key}_scalef")
+        if image is None or not scale or scale <= 0:
+            continue
+        image = np.asarray(image)
+        height, width = image.shape[:2]
+        ax.imshow(
+            image,
+            extent=(0, width / scale, height / scale, 0),
+            alpha=params.alpha_img,
+            zorder=0,
+        )
+        return True
+    return False
+
+
 def plot_spatial_feature(
     adata: ad.AnnData,
     ax: plt.Axes,
@@ -766,6 +815,8 @@ def plot_spatial_feature(
             raise DataNotFoundError(f"Feature '{feature}' not found")
     else:
         raise ParameterError("Either feature or values must be provided")
+
+    draw_tissue_image(adata, ax, params, spatial_key=spatial_key)
 
     # Handle categorical data
     if is_categorical:

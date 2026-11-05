@@ -145,8 +145,6 @@ async def create_multi_gene_visualization(
                         )
                         plt.colorbar(scatter, cax=cax)
 
-                ax.invert_yaxis()
-
             else:  # umap
                 # scanpy requires obs column for color= parameter
                 with temporary_obs_column(
@@ -328,7 +326,6 @@ async def create_lr_pairs_visualization(
                 )
                 plt.colorbar(ax.collections[-1], cax=cax)
 
-            ax.invert_yaxis()
             if params.add_gene_labels:
                 ax.set_title(f"{ligand} (Ligand)", fontsize=10)
             ax_idx += 1
@@ -353,7 +350,6 @@ async def create_lr_pairs_visualization(
                 )
                 plt.colorbar(ax.collections[-1], cax=cax)
 
-            ax.invert_yaxis()
             if params.add_gene_labels:
                 ax.set_title(f"{receptor} (Receptor)", fontsize=10)
             ax_idx += 1
