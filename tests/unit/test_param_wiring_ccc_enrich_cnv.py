@@ -173,8 +173,13 @@ async def test_liana_validation_still_requires_a_graph_without_bandwidth(
     params = CellCommunicationParameters(
         method="liana", species="human", cell_type_key="cell_type"
     )
-    with pytest.raises(DataNotFoundError, match="liana_bandwidth"):
+    with pytest.raises(DataNotFoundError) as excinfo:
         await ccc._validate_ccc_params(adata, params, _Ctx())
+    # The error names both ways to provide the graph.
+    message = str(excinfo.value)
+    assert "Spatial connectivity required" in message
+    assert "compute_embeddings" in message
+    assert "liana_bandwidth" in message
 
 
 @pytest.mark.parametrize(

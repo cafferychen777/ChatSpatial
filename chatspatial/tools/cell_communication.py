@@ -659,8 +659,11 @@ async def _validate_ccc_params(
             and "spatial_connectivities" not in adata.obsp
         ):
             raise DataNotFoundError(
-                "Spatial connectivity required. Run sq.gr.spatial_neighbors() first, "
-                "or set liana_bandwidth to build a LIANA Gaussian-kernel graph."
+                "Spatial connectivity required for LIANA+ spatial analysis: "
+                "adata.obsp['spatial_connectivities'] was not found. Either run "
+                "compute_embeddings (compute_spatial_neighbors=True, the default) "
+                "to build the spatial graph, or set liana_bandwidth to build a "
+                "LIANA Gaussian-kernel graph for this run."
             )
         validate_obs_column(adata, params.cell_type_key, "Cell type")
         if params.species == "mouse" and params.liana_resource == "consensus":
