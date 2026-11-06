@@ -14,7 +14,11 @@ import pandas as pd
 
 from ...utils.dependency_manager import validate_r_environment
 from ...utils.exceptions import ChatSpatialError, DataError, ProcessingError
-from .base import PreparedDeconvolutionData, create_deconvolution_stats
+from .base import (
+    PreparedDeconvolutionData,
+    create_deconvolution_stats,
+    seeded_r_code,
+)
 
 
 def deconvolve(
@@ -105,8 +109,11 @@ def deconvolve(
             r_context["minCountGene"] = minCountGene
             r_context["minCountSpot"] = minCountSpot
 
+            # CARD_deconvolution seeds itself (set.seed(20200107)); the outer
+            # seed covers any other draw and keeps the shared RNG untouched.
             ro.r(
-                """
+                seeded_r_code(
+                    """
                     capture.output(
                         CARD_obj <- createCARDObject(
                             sc_count = sc_count,
@@ -126,6 +133,7 @@ def deconvolve(
                         file = "/dev/null"
                     )
                 """
+                )
             )
 
             row_names = list(ro.r("rownames(CARD_obj@Proportion_CARD)"))
@@ -139,7 +147,8 @@ def deconvolve(
 
             if imputation:
                 ro.r(
-                    f"""
+                    seeded_r_code(
+                        f"""
                         capture.output(
                             CARD_impute <- CARD.imputation(
                                 CARD_object = CARD_obj,
@@ -149,6 +158,7 @@ def deconvolve(
                             file = "/dev/null"
                         )
                 """
+                    )
                 )
 
                 imputed_row_names = list(ro.r("rownames(CARD_impute@refined_prop)"))

@@ -13,7 +13,11 @@ import pandas as pd
 from ...utils.adata_utils import to_dense
 from ...utils.dependency_manager import validate_r_environment
 from ...utils.exceptions import ChatSpatialError, DataError, ProcessingError
-from .base import PreparedDeconvolutionData, create_deconvolution_stats
+from .base import (
+    PreparedDeconvolutionData,
+    create_deconvolution_stats,
+    seeded_r_code,
+)
 
 
 def deconvolve(
@@ -98,7 +102,8 @@ def deconvolve(
             r_context["n_top_genes"] = n_top_genes
 
             ro.r(
-                """
+                seeded_r_code(
+                    """
                     sce <- SingleCellExperiment(
                         assays = list(counts = reference_counts),
                         colData = data.frame(
@@ -150,6 +155,7 @@ def deconvolve(
                         verbose = FALSE
                     )
                 """
+                )
             )
 
             proportions_np = np.array(ro.r("spotlight_result$mat"))

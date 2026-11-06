@@ -175,6 +175,42 @@ class PreparedDeconvolutionData:
 # =============================================================================
 
 
+# Seed of R's random number generator for the R deconvolution backends.
+# spacexr draws random numbers (Reference() downsamples cell types above
+# n_max_cells, and run.RCTD's choose_sigma_c fits sigma on a random sample of
+# spots), so an unseeded run cannot be replayed to the same proportions. No
+# parameter exposes it; 42 is the seed rctd-py, the Python RCTD backend, uses
+# for the same two draws.
+R_RANDOM_SEED = 42
+
+_SEEDED_R_TEMPLATE = """
+.chatspatial_caller_rng <- get0(".Random.seed", envir = .GlobalEnv, inherits = FALSE)
+set.seed({seed})
+tryCatch({{
+{code}
+}}, finally = {{
+    if (is.null(.chatspatial_caller_rng)) {{
+        if (exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)) {{
+            rm(".Random.seed", envir = .GlobalEnv)
+        }}
+    }} else {{
+        assign(".Random.seed", .chatspatial_caller_rng, envir = .GlobalEnv)
+    }}
+}})
+"""
+
+
+def seeded_r_code(code: str, seed: int = R_RANDOM_SEED) -> str:
+    """Wrap R code so it runs under ``set.seed(seed)``.
+
+    The embedded R session is shared by every request, so the caller's RNG
+    state is restored afterwards, whether the code succeeds or fails. The code
+    is evaluated in the calling environment, so its assignments stay visible to
+    later ``ro.r`` calls in the same local context.
+    """
+    return _SEEDED_R_TEMPLATE.format(seed=int(seed), code=code)
+
+
 async def prepare_deconvolution(
     spatial_adata: ad.AnnData,
     reference_adata: ad.AnnData,

@@ -21,7 +21,12 @@ from ...utils.exceptions import (
     ParameterError,
     ProcessingError,
 )
-from .base import PreparedDeconvolutionData, create_deconvolution_stats
+from .base import (
+    R_RANDOM_SEED,
+    PreparedDeconvolutionData,
+    create_deconvolution_stats,
+    seeded_r_code,
+)
 
 _VALID_MODES = frozenset({"full", "doublet", "multi"})
 # Which spacexr result each mode's proportions are read from. Doublet-mode
@@ -438,8 +443,13 @@ def _deconvolve_r(
                 r_context["max_multi_types_val"] = max_multi_types
                 r_context["rctd_input_path"] = str(input_path)
 
+                # Reference() downsampling and run.RCTD's sigma fit draw from
+                # R's RNG. Seeding here and carrying the state into the worker
+                # makes the run equal to one R session started with
+                # set.seed(R_RANDOM_SEED), and replayable.
                 ro.r(
-                    """
+                    seeded_r_code(
+                        """
                     invisible(suppressMessages(suppressWarnings(capture.output({
                         rownames(spatial_counts) <- gene_names_spatial
                         colnames(spatial_counts) <- spot_names
@@ -463,8 +473,8 @@ def _deconvolve_r(
                         )
                         myRCTD@config$CONFIDENCE_THRESHOLD <- conf_thresh
                         myRCTD@config$DOUBLET_THRESHOLD <- doub_thresh
-                        # run.RCTD samples sigma candidates. Transfer the active
-                        # RNG state so process isolation preserves R semantics.
+                        # run.RCTD samples spots to fit sigma. Transfer the
+                        # seeded RNG state so process isolation preserves it.
                         random_seed <- get0(
                             ".Random.seed",
                             envir = .GlobalEnv,
@@ -476,6 +486,7 @@ def _deconvolve_r(
                         )
                     }))))
                 """
+                    )
                 )
 
                 _run_rctd_subprocess(
@@ -487,17 +498,12 @@ def _deconvolve_r(
                 )
 
                 r_context["rctd_output_path"] = str(output_path)
+                # The worker's final RNG state is not copied back: the shared
+                # session keeps the state it had before this request.
                 ro.r(
                     """
                     rctd_bundle <- readRDS(rctd_output_path)
                     myRCTD <- rctd_bundle$rctd
-                    if (!is.null(rctd_bundle$random_seed)) {
-                        assign(
-                            ".Random.seed",
-                            rctd_bundle$random_seed,
-                            envir = .GlobalEnv
-                        )
-                    }
                 """
                 )
                 proportions = _extract_rctd_results(mode, ro)
@@ -537,6 +543,7 @@ def _deconvolve_r(
             doublet_threshold=doublet_threshold,
             weights_normalization=normalization,
             n_filtered_spots=int((~analyzed).sum()),
+            r_random_seed=R_RANDOM_SEED,
             _backend_outputs={
                 "obs": {"rctd_status": np.where(analyzed, "analyzed", "filtered")},
                 "obsm": {},
