@@ -1072,9 +1072,12 @@ def _create_unified_circle_plot(
     if score_col:
         df = df.copy()
         if invert_score:
-            # Rank: lower = stronger → invert to get higher weight for stronger
-            max_val = df[score_col].max()
-            df["weight"] = max_val - df[score_col] + 1
+            # Ranks are p-value-like in (0, 1]: -log10 makes a pair at p=1
+            # weigh nothing and a pair at 1e-4 weigh 4, as LIANA's own plots
+            # size them (inverse_size). "max - rank + 1" gave every tested
+            # pair about 1, so edges counted pairs regardless of evidence.
+            ranks = pd.to_numeric(df[score_col], errors="coerce").clip(1e-300, 1)
+            df["weight"] = -np.log10(ranks)
         else:
             # Expression: higher = stronger → use directly as weight
             df["weight"] = df[score_col]
@@ -1116,6 +1119,8 @@ def _create_unified_circle_plot(
 
     # Draw edges (simplified chord representation using bezier-like curves)
     max_weight = agg["weight"].max()
+    if not np.isfinite(max_weight) or max_weight <= 0:
+        max_weight = 1.0  # nothing above baseline: draw every edge thin
     for _, row in agg.iterrows():
         src_angle = type_angles[row["source"]]
         tgt_angle = type_angles[row["target"]]

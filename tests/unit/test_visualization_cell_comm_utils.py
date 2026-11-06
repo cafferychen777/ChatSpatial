@@ -1188,3 +1188,27 @@ async def test_get_cell_communication_data_per_method_spatial_obsm(
     data_method = await viz_cc.get_cell_communication_data(adata, method="cellphonedb")
     assert data_method.spatial_scores is not None
     assert data_method.spatial_scores[0, 0] == pytest.approx(2.0)
+
+
+def test_circle_plot_edges_follow_significance_not_pair_count():
+    results = pd.DataFrame(
+        {
+            "source": ["A", "A", "A", "A"],
+            "target": ["B", "C", "C", "C"],
+            "ligand_complex": ["L1", "L2", "L3", "L4"],
+            "receptor_complex": ["R1", "R2", "R3", "R4"],
+            "magnitude_rank": [1e-4, 1.0, 1.0, 1.0],
+        }
+    )
+    fig = viz_cc._create_unified_circle_plot(
+        _mock_cc_data(results),
+        VisualizationParameters(plot_type="communication", subtype="circle_plot"),
+    )
+    try:
+        widths = [line.get_linewidth() for line in fig.axes[0].lines]
+        # A->B (one interaction at 1e-4) is drawn first, A->C (three at p=1)
+        # second; only the significant edge may be thick.
+        assert widths[0] == pytest.approx(5.5)
+        assert widths[1] == pytest.approx(0.5)
+    finally:
+        plt.close(fig)
