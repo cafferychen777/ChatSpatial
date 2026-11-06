@@ -35,6 +35,26 @@ from .core import (
     resolve_figure_size,
 )
 
+
+def _default_velocity_genes(adata: "ad.AnnData", n_genes: int) -> list[str]:
+    """Genes to show when none are requested: ones scVelo actually fitted.
+
+    Prefer scVelo's velocity_genes; otherwise the genes that carry moments
+    (velocity layers are NaN on the others); then highly variable genes.
+    """
+    if "velocity_genes" in adata.var.columns:
+        flagged = adata.var["velocity_genes"].fillna(False).astype(bool)
+        if flagged.any():
+            return list(adata.var_names[flagged.to_numpy()][:n_genes])
+    if "velocity_moment_genes" in adata.var.columns:
+        flagged = adata.var["velocity_moment_genes"].fillna(False).astype(bool)
+        if flagged.any():
+            return list(adata.var_names[flagged.to_numpy()][:n_genes])
+    if "highly_variable" in adata.var.columns:
+        return list(adata.var_names[adata.var["highly_variable"].to_numpy()][:n_genes])
+    return list(adata.var_names[:n_genes])
+
+
 # =============================================================================
 # Main Router
 # =============================================================================
@@ -194,11 +214,7 @@ async def _create_velocity_phase_plot(
         else:
             var_names = list(params.feature)
     else:
-        if "velocity_genes" in adata.var.columns:
-            velocity_genes = adata.var_names[adata.var["velocity_genes"]]
-            var_names = list(velocity_genes[:4])
-        else:
-            var_names = list(adata.var_names[:4])
+        var_names = _default_velocity_genes(adata, 4)
 
     valid_genes = [g for g in var_names if g in adata.var_names]
     if not valid_genes:
@@ -347,15 +363,7 @@ async def _create_velocity_heatmap(
             raise DataNotFoundError(f"None of the specified genes found: {var_names}")
         var_names = valid_genes
     else:
-        if "velocity_genes" in adata.var.columns:
-            velocity_genes = adata.var_names[adata.var["velocity_genes"]]
-            var_names = list(velocity_genes[:50])
-        else:
-            if "highly_variable" in adata.var.columns:
-                hvg = adata.var_names[adata.var["highly_variable"]]
-                var_names = list(hvg[:50])
-            else:
-                var_names = list(adata.var_names[:50])
+        var_names = _default_velocity_genes(adata, 50)
 
     if params.cluster_key:
         validate_obs_column(adata, params.cluster_key, "Cluster")

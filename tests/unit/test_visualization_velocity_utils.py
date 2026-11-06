@@ -664,3 +664,15 @@ async def test_paga_computes_on_plot_copy_without_precomputed_paga(with_velocity
 
     assert set(adata.uns) == uns_before
     assert adata.obs.dtypes.to_dict() == obs_before
+
+
+def test_default_velocity_genes_prefer_fitted_genes():
+    import anndata as ad
+
+    adata = ad.AnnData(X=np.zeros((3, 6), dtype=np.float32))
+    adata.var_names = [f"g{i}" for i in range(6)]
+    adata.var["velocity_moment_genes"] = [False, True, True, False, True, True]
+    assert viz_vel._default_velocity_genes(adata, 2) == ["g1", "g2"]
+
+    adata.var["velocity_genes"] = [False, False, True, False, False, True]
+    assert viz_vel._default_velocity_genes(adata, 4) == ["g2", "g5"]
