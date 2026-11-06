@@ -1156,6 +1156,7 @@ def _analyze_gearys_c(
         mode="geary",
         genes=genes,
         n_perms=params.moran_n_perms,
+        two_tailed=params.moran_two_tailed,
         n_jobs=_get_optimal_n_jobs(adata.n_obs, params.n_jobs),
         backend=params.backend,
         seed=_ANALYSIS_SEEDS["geary"],
@@ -1684,7 +1685,7 @@ def _analyze_bivariate_moran(
         raise ProcessingError(f"Bivariate Moran's I failed: {e}") from e
 
     # Build result dict
-    result_dict = {
+    result_dict: dict[str, Any] = {
         "n_pairs_analyzed": len(results),
         "bivariate_morans_i": results,
         "mean_bivariate_i": float(np.mean(list(results.values()))) if results else 0,
@@ -1693,6 +1694,22 @@ def _analyze_bivariate_moran(
     # Store results in adata.uns for persistence and export
     adata.uns["bivariate_moran"] = result_dict
 
+    # Pairs naming a gene that is not in the matrix were skipped; say so
+    # rather than returning fewer pairs than were asked for.
+    skipped = [
+        f"{gene1}_vs_{gene2}"
+        for gene1, gene2 in gene_pairs
+        if gene1 not in adata.var_names or gene2 not in adata.var_names
+    ]
+    if skipped:
+        return {
+            **result_dict,
+            "skipped_pairs": skipped,
+            "warnings": [
+                f"Bivariate Moran's I skipped {len(skipped)} gene pair(s) with a "
+                f"gene absent from the expression matrix: {skipped[:5]}."
+            ],
+        }
     return result_dict
 
 
@@ -1760,10 +1777,17 @@ def _analyze_join_count(
 
     try:
         coords = require_spatial_coords(adata)
-        w = weights.KNN.from_array(coords, k=params.n_neighbors)
 
-        # Get categorical data (now guaranteed to be 0/1)
-        y = adata.obs[cluster_key].cat.codes.values
+        # Codes of the observed categories: 0/1. The column's own codes number
+        # every declared category, so an unused one (left behind by subsetting)
+        # turns the second label into 2, and a missing label is -1; Join_Counts
+        # needs a 0/1 indicator. Unlabelled spots have no colour to join, so
+        # the weights are built over the labelled spots only.
+        labelled = observed.notna().to_numpy()
+        y = observed.cat.codes.to_numpy()[labelled]
+        if not labelled.all():
+            coords = coords[labelled]
+        w = weights.KNN.from_array(coords, k=params.n_neighbors)
 
         # Compute join counts
         # Join_Counts draws its permutations from NumPy's global RNG and
@@ -1771,13 +1795,21 @@ def _analyze_join_count(
         with _seeded_numpy_global_rng(_ANALYSIS_SEEDS["join_count"]):
             jc = join_counts.Join_Counts(y, w)
 
-        return {
+        result = {
             "bb": float(jc.bb),  # Black-Black joins
             "ww": float(jc.ww),  # White-White joins
             "bw": float(jc.bw),  # Black-White joins
             "J": float(jc.J),  # Total joins
             "p_value": float(jc.p_sim) if hasattr(jc, "p_sim") else None,
         }
+        n_unlabelled = int((~labelled).sum())
+        if n_unlabelled:
+            result["n_unlabelled_excluded"] = n_unlabelled
+            result["warnings"] = [
+                f"Join Count excluded {n_unlabelled} spots with no label in "
+                f"'{cluster_key}'."
+            ]
+        return result
 
     except ChatSpatialError:
         raise

@@ -1048,7 +1048,10 @@ class SpatialStatisticsParameters(StrictParameters):
             "local_moran_permutations). Use 100+ for publication."
         ),
     )
-    moran_two_tailed: bool = Field(False, description="Use two-tailed test.")
+    moran_two_tailed: bool = Field(
+        False,
+        description="Two-tailed normal-approximation p-values for moran and geary.",
+    )
 
     # Local Moran's I (LISA) specific parameters
     local_moran_permutations: Annotated[int, Field(gt=0, le=9999)] = Field(
