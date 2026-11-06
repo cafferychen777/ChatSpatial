@@ -36,6 +36,7 @@ from .core import (
     create_figure,
     get_categorical_columns,
     plot_spatial_feature,
+    plot_view,
     resolve_figure_size,
     safe_tight_layout,
     setup_multi_panel_figure,
@@ -106,7 +107,7 @@ def _ensure_enrichmap_compatibility(adata: "ad.AnnData") -> "ad.AnnData":
     Returns a shallow copy so the original AnnData is never mutated.
     """
     library_id = _resolve_enrichmap_library_id(adata)
-    adata = adata.copy()
+    adata = plot_view(adata)
 
     if "library_id" not in adata.obs.columns:
         adata.obs["library_id"] = library_id

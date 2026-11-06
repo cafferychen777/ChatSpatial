@@ -20,7 +20,12 @@ from ...utils.adata_utils import (
 )
 from ...utils.dependency_manager import require
 from ...utils.exceptions import DataNotFoundError, ParameterError
-from .core import create_figure_from_params, plot_spatial_feature, resolve_figure_size
+from .core import (
+    create_figure_from_params,
+    plot_spatial_feature,
+    plot_view,
+    resolve_figure_size,
+)
 
 if TYPE_CHECKING:
     import anndata as ad
@@ -242,7 +247,7 @@ async def _create_cnv_heatmap(
             await context.info(
                 "Converting Numbat CNV data to infercnvpy format for visualization"
             )
-        adata = adata.copy()
+        adata = plot_view(adata)
         adata.obsm["X_cnv"] = adata.obsm["X_cnv_numbat"]
         if "cnv" not in adata.uns:
             adata.uns["cnv"] = {
