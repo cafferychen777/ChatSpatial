@@ -209,9 +209,23 @@ async def _create_co_occurrence_visualization(
         # that would otherwise fail on sorted().
         categories = sorted(str(v) for v in col.dropna().unique())
     max_clusters = 4
-    clusters_to_show = categories[:max_clusters]
+    requested = (
+        [params.feature] if isinstance(params.feature, str) else params.feature
+    ) or []
+    if requested:
+        # params.feature selects which clusters' co-occurrence curves to draw.
+        missing = [c for c in requested if str(c) not in map(str, categories)]
+        if missing:
+            raise ParameterError(
+                f"Clusters {missing} not found in '{cluster_key}'. "
+                f"Available: {categories[:20]}"
+            )
+        by_name = {str(c): c for c in categories}
+        clusters_to_show = [by_name[str(c)] for c in requested]
+    else:
+        clusters_to_show = categories[:max_clusters]
 
-    if len(categories) > max_clusters and context:
+    if not requested and len(categories) > max_clusters and context:
         await context.warning(
             f"Showing {max_clusters} of {len(categories)} clusters "
             f"in co-occurrence plot. Specify feature parameter to select "

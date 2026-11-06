@@ -706,3 +706,44 @@ class TestMoranBarplotColourEncoding:
         )
         assert len(colors) > 1
         assert n_cbar >= 1
+
+
+@pytest.mark.asyncio
+async def test_co_occurrence_feature_selects_the_clusters_drawn(
+    minimal_spatial_adata, monkeypatch: pytest.MonkeyPatch
+):
+    adata = minimal_spatial_adata.copy()
+    labels = np.array(list("ABCDEF"))[np.arange(adata.n_obs) % 6]
+    adata.obs["group"] = pd.Categorical(labels)
+    adata.uns["group_co_occurrence"] = {"dummy": True}
+    called: dict[str, object] = {}
+
+    def _co(*_args, **kwargs):
+        called["clusters"] = kwargs.get("clusters")
+        plt.figure()
+
+    monkeypatch.setattr(viz_ss, "require", _required_dependency)
+    monkeypatch.setitem(sys.modules, "squidpy", _fake_squidpy_module(co_occurrence=_co))
+
+    fig = await viz_ss._create_co_occurrence_visualization(
+        adata,
+        VisualizationParameters(
+            plot_type="statistics",
+            subtype="co_occurrence",
+            cluster_key="group",
+            feature=["E", "F"],
+        ),
+    )
+    plt.close(fig)
+    assert called["clusters"] == ["E", "F"]
+
+    with pytest.raises(ParameterError, match="not found"):
+        await viz_ss._create_co_occurrence_visualization(
+            adata,
+            VisualizationParameters(
+                plot_type="statistics",
+                subtype="co_occurrence",
+                cluster_key="group",
+                feature="Z",
+            ),
+        )
