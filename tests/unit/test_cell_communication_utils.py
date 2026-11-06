@@ -588,10 +588,14 @@ async def test_analyze_cell_communication_spatial_writes_obsm_scores(
     assert out.analysis_type == "spatial"
     committed = ctx.committed
     assert committed is not adata
-    # Shared keys still written for viz backward compatibility
-    assert ccc.CCC_SPATIAL_SCORES_KEY in committed.obsm
-    assert ccc.CCC_SPATIAL_PVALS_KEY in committed.obsm
-    # Per-method keys also written
+    # One copy per matrix: the per-method obsm keys, named in method_data.
+    assert ccc.CCC_SPATIAL_SCORES_KEY not in committed.obsm
+    assert ccc.CCC_SPATIAL_PVALS_KEY not in committed.obsm
+    for key in ("ccc", "ccc_liana"):
+        method_data = committed.uns[key]["method_data"]
+        assert "spatial_scores" not in method_data
+        assert method_data["spatial_scores_obsm_key"] == "ccc_spatial_scores_liana"
+    # The per-method keys hold them
     assert "ccc_spatial_scores_liana" in committed.obsm
     assert "ccc_spatial_pvals_liana" in committed.obsm
     # Metadata points to per-method keys (not shared)

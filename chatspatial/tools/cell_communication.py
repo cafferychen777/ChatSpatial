@@ -82,8 +82,12 @@ logger = logging.getLogger(__name__)
 
 # Storage keys (single source of truth)
 CCC_UNS_KEY = "ccc"  # Main storage in adata.uns
-CCC_SPATIAL_SCORES_KEY = "ccc_spatial_scores"  # Spatial scores in adata.obsm
-CCC_SPATIAL_PVALS_KEY = "ccc_spatial_pvals"  # Spatial p-values in adata.obsm
+# Shared obsm keys written before 1.7.0; read only for files saved then.
+CCC_SPATIAL_SCORES_KEY = "ccc_spatial_scores"
+CCC_SPATIAL_PVALS_KEY = "ccc_spatial_pvals"
+# method_data fields naming the obsm keys that hold a spatial run's matrices.
+SPATIAL_SCORES_OBSM_FIELD = "spatial_scores_obsm_key"
+SPATIAL_PVALS_OBSM_FIELD = "spatial_pvals_obsm_key"
 # Run-scoped LIANA kernel graph built from liana_bandwidth/liana_cutoff
 _LIANA_CONNECTIVITY_KEY = "liana_kernel_connectivities"
 # Options the FastCCC Cauchy combination merges (its upstream defaults)
@@ -364,6 +368,34 @@ def _normalize_fastccc_matrix(
     return normalized
 
 
+def spatial_ccc_obsm_keys(
+    adata: Any, storage: "CCCStorage", method: Optional[str] = None
+) -> tuple[str, str]:
+    """obsm keys holding the per-observation scores and p-values of a spatial run.
+
+    Runs since 1.7.0 name them in ``method_data``; earlier files carry them
+    under ``ccc_spatial_*_{method}`` or, for the latest run, the shared
+    ``ccc_spatial_scores`` / ``ccc_spatial_pvals`` keys.
+    """
+    scores_key = storage.method_data.get(SPATIAL_SCORES_OBSM_FIELD)
+    pvals_key = storage.method_data.get(SPATIAL_PVALS_OBSM_FIELD)
+    if scores_key is None:
+        if method:
+            scores_key = f"ccc_spatial_scores_{method}"
+        elif CCC_SPATIAL_SCORES_KEY in adata.obsm:
+            scores_key = CCC_SPATIAL_SCORES_KEY
+        else:
+            scores_key = f"ccc_spatial_scores_{storage.method}"
+    if pvals_key is None:
+        if method:
+            pvals_key = f"ccc_spatial_pvals_{method}"
+        elif CCC_SPATIAL_PVALS_KEY in adata.obsm:
+            pvals_key = CCC_SPATIAL_PVALS_KEY
+        else:
+            pvals_key = f"ccc_spatial_pvals_{storage.method}"
+    return str(scores_key), str(pvals_key)
+
+
 def store_ccc_results(adata: Any, storage: CCCStorage) -> None:
     """Store CCC results in unified structure.
 
@@ -468,30 +500,32 @@ async def analyze_cell_communication(
         # === Extract autocrine loops and integrate into storage ===
         _integrate_autocrine_detection(storage, params.plot_top_pairs)
 
+        # === Per-observation spatial matrices: one copy, in obsm ===
+        # Dense n_obs x n_LR scores and p-values are stored once, under the
+        # per-method obsm keys the metadata points to. The uns snapshots keep
+        # only those key names: storing the arrays there too, and under the
+        # shared obsm keys, wrote every matrix four times to h5ad.
+        spatial_scores = storage.method_data.pop("spatial_scores", None)
+        spatial_pvals = storage.method_data.pop("spatial_pvals", None)
+        if storage.analysis_type == "spatial" and spatial_scores is not None:
+            method_scores_key = f"ccc_spatial_scores_{params.method}"
+            adata.obsm[method_scores_key] = spatial_scores
+            storage.method_data[SPATIAL_SCORES_OBSM_FIELD] = method_scores_key
+            if spatial_pvals is not None:
+                method_pvals_key = f"ccc_spatial_pvals_{params.method}"
+                adata.obsm[method_pvals_key] = spatial_pvals
+                storage.method_data[SPATIAL_PVALS_OBSM_FIELD] = method_pvals_key
+            # Matrices of an earlier run under the shared keys would now
+            # describe a different analysis than uns['ccc'].
+            for legacy_key in (CCC_SPATIAL_SCORES_KEY, CCC_SPATIAL_PVALS_KEY):
+                adata.obsm.pop(legacy_key, None)
+
         # === Store results in unified structure ===
         store_ccc_results(adata, storage)
 
         # Per-method snapshot so earlier metadata remains valid
         method_ccc_key = f"ccc_{params.method}"
         adata.uns[method_ccc_key] = storage.to_dict()
-
-        # === Store spatial data in obsm if applicable ===
-        if (
-            storage.analysis_type == "spatial"
-            and "spatial_scores" in storage.method_data
-        ):
-            # Shared keys for viz backward compatibility
-            adata.obsm[CCC_SPATIAL_SCORES_KEY] = storage.method_data["spatial_scores"]
-            if "spatial_pvals" in storage.method_data:
-                adata.obsm[CCC_SPATIAL_PVALS_KEY] = storage.method_data["spatial_pvals"]
-
-            # Per-method copies for provenance (metadata points here)
-            method_scores_key = f"ccc_spatial_scores_{params.method}"
-            adata.obsm[method_scores_key] = storage.method_data["spatial_scores"]
-            method_pvals_key: str | None = None
-            if "spatial_pvals" in storage.method_data:
-                method_pvals_key = f"ccc_spatial_pvals_{params.method}"
-                adata.obsm[method_pvals_key] = storage.method_data["spatial_pvals"]
 
         # === Store scientific metadata for reproducibility ===
         from ..utils.adata_utils import store_analysis_metadata

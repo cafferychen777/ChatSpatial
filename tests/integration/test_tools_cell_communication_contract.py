@@ -144,8 +144,9 @@ async def test_analyze_cell_communication_stores_results_and_returns_contract(
     assert ctx._adata is not adata
     assert "ccc" not in adata.uns
     assert "ccc" in ctx._adata.uns
-    assert "ccc_spatial_scores" in ctx._adata.obsm
-    assert "ccc_spatial_pvals" in ctx._adata.obsm
+    assert "ccc_spatial_scores_liana" in ctx._adata.obsm
+    assert "ccc_spatial_pvals_liana" in ctx._adata.obsm
+    assert "spatial_scores" not in ctx._adata.uns["ccc"]["method_data"]
 
 
 @pytest.mark.integration

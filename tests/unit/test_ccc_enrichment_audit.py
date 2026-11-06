@@ -323,3 +323,128 @@ def test_analyze_enrichment_passes_gsea_reference_group(monkeypatch):
     asyncio.run(enr.analyze_enrichment("d", _Ctx(), params))
 
     assert captured["reference_group"] == "treated"
+
+
+# ---------------------------------------------------------------------------
+# LIANA spatial matrices: stored once, read back from h5ad and old layouts
+# ---------------------------------------------------------------------------
+
+
+def _spatial_ccc_adata(n_obs: int = 40) -> ad.AnnData:
+    rng = np.random.default_rng(0)
+    adata = ad.AnnData(rng.poisson(1, (n_obs, 5)).astype(np.float32))
+    adata.obs_names = [f"s{i}" for i in range(n_obs)]
+    adata.obsm["spatial"] = rng.uniform(0, 10, (n_obs, 2))
+    adata.obs["cell_type"] = pd.Categorical(["T", "B"] * (n_obs // 2))
+    return adata
+
+
+async def _run_fake_liana_spatial(monkeypatch, adata, scores, pvals):
+    class _Ctx:
+        def __init__(self):
+            self.adata = adata
+
+        async def get_adata(self, _id):
+            return self.adata
+
+        async def set_adata(self, _id, new):
+            self.adata = new
+
+        async def info(self, _msg):
+            return None
+
+        async def warning(self, _msg):
+            return None
+
+    async def _run(*_args, **_kwargs):
+        return ccc.CCCStorage(
+            method="liana",
+            analysis_type="spatial",
+            species="human",
+            database="consensus",
+            lr_pairs=[f"L{i}^R{i}" for i in range(scores.shape[1])],
+            top_lr_pairs=["L0^R0"],
+            n_pairs=scores.shape[1],
+            n_significant=1,
+            results=pd.DataFrame(
+                {"morans": np.linspace(0, 1, scores.shape[1])},
+                index=[f"L{i}^R{i}" for i in range(scores.shape[1])],
+            ),
+            method_data={"spatial_scores": scores, "spatial_pvals": pvals},
+        )
+
+    async def _validate(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(ccc, "_validate_ccc_params", _validate)
+    monkeypatch.setattr(ccc, "_run_ccc_analysis", _run)
+    monkeypatch.setattr(
+        "chatspatial.utils.results_export.export_analysis_result",
+        lambda *_a, **_k: [],
+    )
+    ctx = _Ctx()
+    params = ccc.CellCommunicationParameters(
+        method="liana",
+        species="human",
+        cell_type_key="cell_type",
+        perform_spatial_analysis=True,
+    )
+    await ccc.analyze_cell_communication("d", ctx, params)
+    return ctx.adata
+
+
+def test_liana_spatial_matrices_round_trip_through_h5ad(tmp_path, monkeypatch):
+    import asyncio
+
+    from chatspatial.tools.visualization.cell_comm import (
+        get_cell_communication_data,
+    )
+    from chatspatial.utils import results_export
+
+    adata = _spatial_ccc_adata()
+    rng = np.random.default_rng(1)
+    scores = rng.normal(size=(adata.n_obs, 6))
+    pvals = rng.uniform(size=(adata.n_obs, 6))
+    result = asyncio.run(_run_fake_liana_spatial(monkeypatch, adata, scores, pvals))
+
+    stored = [k for k in result.obsm if "spatial_scores" in k or "spatial_pvals" in k]
+    assert sorted(stored) == ["ccc_spatial_pvals_liana", "ccc_spatial_scores_liana"]
+
+    path = tmp_path / "ccc.h5ad"
+    result.write_h5ad(path)
+    reloaded = ad.read_h5ad(path)
+
+    for method in (None, "liana"):
+        data = asyncio.run(get_cell_communication_data(reloaded, method=method))
+        np.testing.assert_array_equal(data.spatial_scores, scores)
+        np.testing.assert_array_equal(data.spatial_pvals, pvals)
+    exported = results_export._extract_from_obsm(reloaded, "ccc_spatial_scores_liana")
+    assert list(exported.columns) == [f"L{i}^R{i}" for i in range(6)]
+    np.testing.assert_array_equal(exported.to_numpy(), scores)
+
+
+def test_spatial_matrices_of_pre_1_7_files_are_still_read():
+    """Files written before 1.7.0 hold the matrices under the shared keys and
+    in method_data, with no key names."""
+    import asyncio
+
+    from chatspatial.tools.visualization.cell_comm import (
+        get_cell_communication_data,
+    )
+
+    adata = _spatial_ccc_adata()
+    scores = np.arange(adata.n_obs * 2, dtype=float).reshape(adata.n_obs, 2)
+    storage = ccc.CCCStorage(
+        method="liana",
+        analysis_type="spatial",
+        species="human",
+        database="consensus",
+        lr_pairs=["A^B", "C^D"],
+        results=pd.DataFrame({"morans": [0.1, 0.2]}, index=["A^B", "C^D"]),
+        method_data={"spatial_scores": scores, "spatial_pvals": None},
+    )
+    adata.uns["ccc"] = storage.to_dict()
+    adata.obsm["ccc_spatial_scores"] = scores
+
+    data = asyncio.run(get_cell_communication_data(adata))
+    np.testing.assert_array_equal(data.spatial_scores, scores)

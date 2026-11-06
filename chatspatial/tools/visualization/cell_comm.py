@@ -34,10 +34,9 @@ if TYPE_CHECKING:
 
 from ...models.data import VisualizationParameters
 from ...tools.cell_communication import (
-    CCC_SPATIAL_PVALS_KEY,
-    CCC_SPATIAL_SCORES_KEY,
     CCCStorage,
     get_ccc_results,
+    spatial_ccc_obsm_keys,
     standardize_lr_pair,
 )
 from ...utils.adata_utils import require_spatial_coords
@@ -503,14 +502,9 @@ async def get_cell_communication_data(
     spatial_scores = None
     spatial_pvals = None
     if ccc.analysis_type == "spatial":
-        # Use per-method keys when a method is specified; shared keys represent
-        # only the latest analysis and must not leak into cluster-level results.
-        if method:
-            scores_key = f"ccc_spatial_scores_{method}"
-            pvals_key = f"ccc_spatial_pvals_{method}"
-        else:
-            scores_key = CCC_SPATIAL_SCORES_KEY
-            pvals_key = CCC_SPATIAL_PVALS_KEY
+        # The stored run names its matrices; older files fall back to the
+        # per-method or (latest run) shared keys.
+        scores_key, pvals_key = spatial_ccc_obsm_keys(adata, ccc, method)
         n_pairs = len(ccc.lr_pairs)
         spatial_scores = _validate_spatial_ccc_matrix(
             adata.obsm.get(scores_key),
