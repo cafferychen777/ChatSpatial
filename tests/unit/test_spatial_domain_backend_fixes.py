@@ -468,3 +468,32 @@ def test_schema_states_effective_defaults_and_applicability() -> None:
     assert "graphst_refinement=True" in fields["graphst_radius"].description
     assert "Ignored by leiden" in fields["n_domains"].description
     assert "Not used by graphst" in fields["resolution"].description
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flavor", ["leidenalg", "igraph"])
+async def test_domain_leiden_flavor_reaches_scanpy(
+    monkeypatch: pytest.MonkeyPatch, flavor: str
+) -> None:
+    calls: list[dict] = []
+
+    def _leiden(a, **kwargs):
+        calls.append(kwargs)
+        a.obs[kwargs["key_added"]] = ["0"] * a.n_obs
+
+    adata = _pca_adata()
+    adata.obsm["spatial"] = _visium_pixels()[:80]
+    sc.pp.neighbors(adata, n_neighbors=15, use_rep="X_pca")
+    monkeypatch.setattr(sd.sc.tl, "leiden", _leiden)
+    _, _, stats = await sd._identify_domains_clustering(
+        adata,
+        SpatialDomainParameters(method="leiden", cluster_leiden_flavor=flavor),
+        _Ctx(),
+    )
+    if flavor == "leidenalg":
+        assert set(calls[0]) == {"resolution", "key_added"}
+        assert "leiden_flavor" not in stats
+    else:
+        assert calls[0]["flavor"] == "igraph" and calls[0]["n_iterations"] == 2
+        assert calls[0]["directed"] is False
+        assert stats["leiden_flavor"] == "igraph"

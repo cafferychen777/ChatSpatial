@@ -32,7 +32,12 @@ from ..utils.adata_utils import (
     store_analysis_metadata,
 )
 from ..utils.async_utils import run_sync, run_sync_with_timeout
-from ..utils.compute import ensure_neighbors, ensure_pca
+from ..utils.compute import (
+    LARGE_LEIDEN_N_OBS,
+    ensure_neighbors,
+    ensure_pca,
+    leiden_kwargs,
+)
 from ..utils.dependency_manager import require, require_module
 from ..utils.device_utils import resolve_device_async
 from ..utils.exceptions import (
@@ -844,8 +849,24 @@ async def _identify_domains_clustering(
         )
 
         method_used = params.method
+        flavor_kwargs = leiden_kwargs(params.cluster_leiden_flavor)
         if params.method == "leiden":
-            sc.tl.leiden(adata, resolution=params.resolution, key_added=key_added)
+            if (
+                params.cluster_leiden_flavor == "leidenalg"
+                and adata.n_obs > LARGE_LEIDEN_N_OBS
+            ):
+                await ctx.warning(
+                    f"Leiden with cluster_leiden_flavor='leidenalg' on "
+                    f"{adata.n_obs:,} spots may take an hour or more; "
+                    "cluster_leiden_flavor='igraph' is much faster, with a "
+                    "different partition."
+                )
+            sc.tl.leiden(
+                adata,
+                resolution=params.resolution,
+                key_added=key_added,
+                **flavor_kwargs,
+            )
         else:  # louvain
             # Deprecation notice for louvain
             await ctx.warning(
@@ -870,7 +891,12 @@ async def _identify_domains_clustering(
                     "the result keys keep the requested 'louvain' name, and "
                     "statistics['method'] records leiden as what actually ran."
                 )
-                sc.tl.leiden(adata, resolution=params.resolution, key_added=key_added)
+                sc.tl.leiden(
+                    adata,
+                    resolution=params.resolution,
+                    key_added=key_added,
+                    **flavor_kwargs,
+                )
 
         domain_labels = adata.obs[key_added].astype(str)
 
@@ -880,6 +906,8 @@ async def _identify_domains_clustering(
             "n_neighbors": n_neighbors,
             "spatial_weight": spatial_weight if detected_spatial_key else 0.0,
         }
+        if method_used == "leiden" and params.cluster_leiden_flavor != "leidenalg":
+            statistics["leiden_flavor"] = params.cluster_leiden_flavor
 
         return domain_labels, "X_pca", statistics
 
