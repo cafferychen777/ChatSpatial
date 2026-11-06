@@ -222,6 +222,39 @@ async def _filter_and_subsample(
     return adata
 
 
+def _scrublet_gene_counts(counts_adata, batch_key: str | None) -> list[int]:
+    """Genes left for Scrublet's PCA, per batch, selected as sc.pp.scrublet does.
+
+    Scrublet keeps genes in at least 3 cells, cells with at least 3 genes,
+    then the highly variable genes of the normalized, log1p-transformed counts
+    (scanpy's ``_run_scrublet``), separately per batch. Its PCA needs fewer
+    components than genes, a bound ``n_vars`` alone does not give on small
+    panels.
+    """
+    import anndata as ad_module
+
+    groups = (
+        [np.ones(counts_adata.n_obs, dtype=bool)]
+        if batch_key is None
+        else [
+            (counts_adata.obs[batch_key] == batch).to_numpy()
+            for batch in np.unique(counts_adata.obs[batch_key])
+        ]
+    )
+    n_genes = []
+    for mask in groups:
+        ad_obs = ad_module.AnnData(X=counts_adata.X[mask].copy())
+        sc.pp.filter_genes(ad_obs, min_cells=3)
+        sc.pp.filter_cells(ad_obs, min_genes=3)
+        sc.pp.normalize_total(ad_obs)
+        # Scrublet log-transforms a layer copy and ranks that; ranking a
+        # log-transformed X reads the same values.
+        sc.pp.log1p(ad_obs)
+        sc.pp.highly_variable_genes(ad_obs)
+        n_genes.append(int(ad_obs.var["highly_variable"].sum()))
+    return n_genes
+
+
 async def _run_scrublet(
     adata,
     params: PreprocessingParameters,
@@ -253,18 +286,36 @@ async def _run_scrublet(
         expression = candidate.X
         if counts is not None:
             candidate.X = counts[0].copy()
+        batch_key = (
+            params.batch_key if params.batch_key in candidate.obs.columns else None
+        )
         try:
+            # Scrublet's PCA runs on the genes it selects itself, which on a
+            # small panel can be fewer than scrublet_n_prin_comps; without this
+            # bound it failed and doublet detection was skipped.
+            n_selected = min(_scrublet_gene_counts(candidate, batch_key))
+            if n_selected < 2:
+                raise DataError(
+                    f"Scrublet keeps {n_selected} variable gene(s) on this "
+                    "data, too few for its PCA."
+                )
+            n_prin_comps = min(
+                params.scrublet_n_prin_comps, adata.n_vars - 1, n_selected - 1
+            )
+            qc_metrics["scrublet_n_prin_comps"] = n_prin_comps
+            if n_prin_comps < params.scrublet_n_prin_comps:
+                await ctx.warning(
+                    f"Scrublet keeps {n_selected} variable genes on this panel, "
+                    f"so it used {n_prin_comps} principal components instead of "
+                    f"scrublet_n_prin_comps={params.scrublet_n_prin_comps}."
+                )
             sc.pp.scrublet(
                 candidate,
                 expected_doublet_rate=params.scrublet_expected_doublet_rate,
                 threshold=params.scrublet_threshold,
                 sim_doublet_ratio=params.scrublet_sim_doublet_ratio,
-                n_prin_comps=min(params.scrublet_n_prin_comps, adata.n_vars - 1),
-                batch_key=(
-                    params.batch_key
-                    if params.batch_key in candidate.obs.columns
-                    else None
-                ),
+                n_prin_comps=n_prin_comps,
+                batch_key=batch_key,
             )
         finally:
             candidate.X = expression

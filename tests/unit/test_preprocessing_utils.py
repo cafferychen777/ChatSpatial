@@ -2201,3 +2201,68 @@ async def test_untouched_normalization_still_discards_when_x_changes(
     out = ctx.saved_adata
     assert "X_pca" not in out.obsm
     assert any("Discarded" in w and reason in w for w in ctx.warnings)
+
+
+def _panel(n_obs: int, n_vars: int, seed: int = 3) -> AnnData:
+    rng = np.random.default_rng(seed)
+    groups = rng.integers(0, 5, size=n_obs)
+    rates = rng.gamma(0.6, 2.0, size=(5, n_vars))
+    X = rng.poisson(rates[groups] * rng.uniform(0.5, 2.0, size=(n_obs, 1)))
+    adata = AnnData(X=X.astype(np.float32))
+    adata.var_names = [f"gene_{i}" for i in range(n_vars)]
+    adata.obs_names = [f"cell_{i}" for i in range(n_obs)]
+    return adata
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("n_vars", [50, 120, 300])
+async def test_scrublet_runs_on_small_panels(n_vars: int):
+    """Scrublet's PCA runs on the genes Scrublet selects, which on a small
+    panel are fewer than 30; it failed there and detection was skipped."""
+    adata = _panel(400, n_vars)
+    ctx = DummyCtx(adata)
+    metrics: dict = {}
+
+    kept = await preprocessing_mod._run_scrublet(
+        adata,
+        PreprocessingParameters(use_scrublet=True, scrublet_filter_doublets=False),
+        ctx,
+        metrics,
+    )
+
+    assert metrics["use_scrublet"] is True, metrics.get("scrublet_error")
+    assert "doublet_score" in kept.obs
+    n_selected = min(preprocessing_mod._scrublet_gene_counts(adata, None))
+    assert metrics["scrublet_n_prin_comps"] == min(30, n_vars - 1, n_selected - 1)
+    if metrics["scrublet_n_prin_comps"] < 30:
+        assert any("principal components" in w for w in ctx.warnings)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batched", [False, True])
+async def test_scrublet_keeps_the_requested_components_when_genes_suffice(
+    monkeypatch: pytest.MonkeyPatch, batched: bool
+):
+    """The bound only binds on small panels: default-size input still gets
+    n_prin_comps=30, the argument the call was made with before."""
+    adata = _panel(400, 2000)
+    if batched:
+        adata.obs["batch"] = np.where(np.arange(400) < 200, "a", "b")
+    seen: dict = {}
+    real = preprocessing_mod.sc.pp.scrublet
+
+    def _scrublet(a, **kwargs):
+        seen.update(kwargs)
+        return real(a, **kwargs)
+
+    monkeypatch.setattr(preprocessing_mod.sc.pp, "scrublet", _scrublet)
+    metrics: dict = {}
+    ctx = DummyCtx(adata)
+    await preprocessing_mod._run_scrublet(
+        adata, PreprocessingParameters(use_scrublet=True), ctx, metrics
+    )
+
+    assert metrics["use_scrublet"] is True
+    assert seen["n_prin_comps"] == 30
+    assert seen["batch_key"] == ("batch" if batched else None)
+    assert not any("principal components" in w for w in ctx.warnings)
