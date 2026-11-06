@@ -245,8 +245,9 @@ async def test_compute_embeddings_force_removes_dependency_artifacts(
     ctx = DummyCtx(adata)
 
     def _ensure_neighbors(adata_obj, **_kwargs):
-        assert "X_pca" not in adata_obj.obsm
-        assert "pca" not in adata_obj.uns
+        # The stale PCA is gone; the one present is the recomputed dependency.
+        assert adata_obj.obsm["X_pca"].shape[1] > 2
+        assert not np.array_equal(adata_obj.uns["pca"]["variance_ratio"], [1.0])
         assert "neighbors" not in adata_obj.uns
         assert "connectivities" not in adata_obj.obsp
         assert "distances" not in adata_obj.obsp
@@ -483,3 +484,31 @@ async def test_reused_cluster_labels_keep_the_provenance_of_the_run_that_made_th
     assert ctx._adata.obs["leiden"].equals(labels)
     metadata = ctx._adata.uns["embeddings_leiden_metadata"]
     assert metadata["parameters"]["clustering_resolution"] == 1.0
+
+
+@pytest.mark.asyncio
+async def test_dependency_pca_follows_use_highly_variable(minimal_spatial_adata):
+    """compute_pca=False still needs a PCA for the graph; it must use every gene
+    when use_highly_variable=False, not the highly variable mask."""
+    import scanpy as sc
+
+    adata = minimal_spatial_adata.copy()
+    adata.var["highly_variable"] = np.arange(adata.n_vars) < 8
+    ctx = DummyCtx(adata)
+
+    out = await emb.compute_embeddings(
+        "d8",
+        ctx,
+        emb.EmbeddingParameters(
+            compute_pca=False,
+            compute_umap=False,
+            compute_clustering=False,
+            compute_spatial_neighbors=False,
+            use_highly_variable=False,
+            n_pcs=5,
+        ),
+    )
+
+    assert "PCA (dependency)" in out.computed
+    expected = sc.pp.pca(adata.X.copy(), n_comps=5, random_state=0)
+    np.testing.assert_array_equal(ctx._adata.obsm["X_pca"], expected)

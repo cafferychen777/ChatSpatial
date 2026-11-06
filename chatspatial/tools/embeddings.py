@@ -22,6 +22,7 @@ from ..utils.compute import (
     ensure_pca,
     ensure_spatial_neighbors,
     ensure_umap,
+    has_neighbors,
 )
 from ..utils.exceptions import DataNotFoundError
 from ..utils.results_export import export_analysis_result
@@ -368,6 +369,16 @@ async def compute_embeddings(
     # 2. Neighbors (required by UMAP, clustering, and diffusion maps)
     if needs_neighbors:
         had_pca = "X_pca" in adata.obsm
+        if not had_pca and not has_neighbors(adata):
+            # A PCA computed only as the graph's dependency still follows the
+            # requested gene set; ensure_neighbors' own fallback would always
+            # mask to the highly variable genes.
+            ensure_pca(
+                adata,
+                n_comps=params.n_pcs,
+                use_highly_variable=params.use_highly_variable,
+                random_state=params.random_state,
+            )
         neighbors_computed = ensure_neighbors(
             adata,
             n_neighbors=params.n_neighbors,
