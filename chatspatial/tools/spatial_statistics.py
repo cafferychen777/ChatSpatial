@@ -2072,6 +2072,92 @@ def _analyze_network_properties(
         raise ProcessingError(f"Network properties analysis failed: {e}") from e
 
 
+def _graph_centralities(
+    connectivities: Any,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Degree, closeness and betweenness centrality of every spot, in spot order.
+
+    The values are networkx's (degree_centrality, closeness_centrality with
+    the Wasserman-Faust correction for disconnected graphs, and
+    betweenness_centrality normalized without endpoints), all unweighted.
+    They are computed with igraph's C implementation and converted to those
+    conventions: igraph's closeness averages over the reachable spots only, so
+    it is scaled by (component size - 1) / (n - 1), and isolated spots get 0;
+    igraph counts each unordered pair once, so betweenness is scaled by
+    2 / ((n - 1)(n - 2)). Without igraph, networkx computes them directly.
+    """
+    try:
+        import igraph
+    except ImportError:
+        return _networkx_centralities(connectivities)
+
+    from scipy import sparse
+
+    matrix = sparse.csr_matrix(connectivities)
+    n = matrix.shape[0]
+    # networkx reads the matrix as an undirected graph: an edge wherever
+    # either direction is nonzero, self-loops included.
+    structure = (matrix != 0).astype(np.int8)
+    structure = sparse.triu(structure.maximum(structure.T), k=0).tocoo()
+    graph = igraph.Graph(
+        n=n,
+        edges=np.column_stack([structure.row, structure.col]).tolist(),
+        directed=False,
+    )
+
+    if n <= 1:
+        return np.ones(n), np.zeros(n), np.zeros(n)
+    degree = np.asarray(graph.degree(), dtype=float) / (n - 1)
+
+    closeness = np.asarray(graph.closeness(normalized=True), dtype=float)
+    components = graph.connected_components()
+    component_size = np.asarray(components.sizes())[np.asarray(components.membership)]
+    closeness = np.where(
+        np.isnan(closeness), 0.0, closeness * (component_size - 1) / (n - 1)
+    )
+
+    betweenness = np.asarray(graph.betweenness(directed=False), dtype=float)
+    if n > 2:
+        betweenness = betweenness * 2.0 / ((n - 1) * (n - 2))
+    return degree, closeness, betweenness
+
+
+def _networkx_centralities(
+    connectivities: Any,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """The networkx computation :func:`_graph_centralities` reproduces."""
+    nx = require("networkx", feature="spatial centrality analysis")
+    G = nx.from_scipy_sparse_array(connectivities)
+    degree_centrality = nx.degree_centrality(G)
+    closeness_centrality = nx.closeness_centrality(G)
+    betweenness_centrality = nx.betweenness_centrality(G)
+
+    # networkx keys nodes by integer position, not by obs name.
+    n_nodes = connectivities.shape[0]
+    expected_keys = set(range(n_nodes))
+    missing_degree = expected_keys - set(degree_centrality.keys())
+    missing_closeness = expected_keys - set(closeness_centrality.keys())
+    missing_betweenness = expected_keys - set(betweenness_centrality.keys())
+    if missing_degree or missing_closeness or missing_betweenness:
+        warnings.warn(
+            f"Centrality computation incomplete: "
+            f"missing degree={len(missing_degree)}, "
+            f"closeness={len(missing_closeness)}, "
+            f"betweenness={len(missing_betweenness)} nodes. "
+            f"Graph may have disconnected components.",
+            stacklevel=3,
+        )
+
+    def _ordered(values: dict) -> np.ndarray:
+        return np.array([values.get(i, 0.0) for i in range(n_nodes)], dtype=float)
+
+    return (
+        _ordered(degree_centrality),
+        _ordered(closeness_centrality),
+        _ordered(betweenness_centrality),
+    )
+
+
 def _analyze_spatial_centrality(
     adata: ad.AnnData,
     params: SpatialStatisticsParameters,
@@ -2079,7 +2165,6 @@ def _analyze_spatial_centrality(
 ) -> dict[str, Any]:
     """Compute various centrality measures for spatial network."""
     cluster_key = params.cluster_key
-    nx = require("networkx", feature="spatial centrality analysis")
 
     try:
         # Get connectivity matrix
@@ -2093,44 +2178,7 @@ def _analyze_spatial_centrality(
                 coords, n_neighbors=params.n_neighbors, mode="connectivity"
             )
 
-        # Convert to networkx
-        G = nx.from_scipy_sparse_array(conn_matrix)
-
-        # Compute centrality measures (returns dict with integer keys)
-        degree_centrality = nx.degree_centrality(G)
-        closeness_centrality = nx.closeness_centrality(G)
-        betweenness_centrality = nx.betweenness_centrality(G)
-
-        # FIX: NetworkX returns {0: val0, 1: val1, ...} with integer keys,
-        # but adata.obs_names are strings. We need to extract values in order.
-        # Bug: pd.Series(dict) cannot align integer keys to string obs_names
-        n_nodes = adata.n_obs
-
-        # Validate that all expected node keys exist in centrality results
-        # This catches edge cases like disconnected graphs or isolated nodes
-        expected_keys = set(range(n_nodes))
-        missing_degree = expected_keys - set(degree_centrality.keys())
-        missing_closeness = expected_keys - set(closeness_centrality.keys())
-        missing_betweenness = expected_keys - set(betweenness_centrality.keys())
-
-        if missing_degree or missing_closeness or missing_betweenness:
-            warnings.warn(
-                f"Centrality computation incomplete: "
-                f"missing degree={len(missing_degree)}, "
-                f"closeness={len(missing_closeness)}, "
-                f"betweenness={len(missing_betweenness)} nodes. "
-                f"Graph may have disconnected components.",
-                stacklevel=2,
-            )
-
-        # Use .get() with default 0.0 for missing nodes (isolated/disconnected)
-        degree_vals = np.array([degree_centrality.get(i, 0.0) for i in range(n_nodes)])
-        closeness_vals = np.array(
-            [closeness_centrality.get(i, 0.0) for i in range(n_nodes)]
-        )
-        betweenness_vals = np.array(
-            [betweenness_centrality.get(i, 0.0) for i in range(n_nodes)]
-        )
+        degree_vals, closeness_vals, betweenness_vals = _graph_centralities(conn_matrix)
 
         # Store in adata.obs (directly as numpy array)
         adata.obs["degree_centrality"] = degree_vals
@@ -2156,11 +2204,9 @@ def _analyze_spatial_centrality(
             "centrality_computed": True,
             "cluster_centrality": centrality_stats,
             "global_stats": {
-                "mean_degree": float(np.mean(list(degree_centrality.values()))),
-                "mean_closeness": float(np.mean(list(closeness_centrality.values()))),
-                "mean_betweenness": float(
-                    np.mean(list(betweenness_centrality.values()))
-                ),
+                "mean_degree": float(np.mean(degree_vals)),
+                "mean_closeness": float(np.mean(closeness_vals)),
+                "mean_betweenness": float(np.mean(betweenness_vals)),
             },
         }
         adata.uns["spatial_centrality"] = result

@@ -402,3 +402,76 @@ def test_exact_permutation_pvalues_leave_off_grid_values_alone():
     values = np.array([0.0123, 0.5, np.nan])
     out = ss._exact_permutation_pvalues(values, 999)
     np.testing.assert_array_equal(out, values)
+
+
+# ---------------------------------------------------------------------------
+# Spatial centrality: igraph's C implementation, networkx's conventions
+# ---------------------------------------------------------------------------
+
+
+def _knn_connectivities(n: int, seed: int, disconnect: bool):
+    import scipy.sparse as sparse
+    from sklearn.neighbors import kneighbors_graph
+
+    rng = np.random.default_rng(seed)
+    coords = rng.uniform(0, 40, size=(n, 2))
+    if disconnect:
+        coords[: n // 4] += 1000.0  # a second component
+    A = kneighbors_graph(coords, 5, mode="connectivity")  # not symmetric
+    A = A.tolil()
+    if disconnect:
+        A[7, :] = 0  # an isolated spot
+        A[:, 7] = 0
+    A[3, 3] = 1.0  # a self-loop, which networkx counts twice in the degree
+    return sparse.csr_matrix(A)
+
+
+@pytest.mark.parametrize("disconnect", [False, True])
+@pytest.mark.parametrize("seed", [0, 1])
+def test_graph_centralities_equal_networkx(seed, disconnect):
+    A = _knn_connectivities(240, seed, disconnect)
+    G = nx.from_scipy_sparse_array(A)
+    n = A.shape[0]
+    expected = [
+        np.array([values[i] for i in range(n)])
+        for values in (
+            nx.degree_centrality(G),
+            nx.closeness_centrality(G),
+            nx.betweenness_centrality(G),
+        )
+    ]
+
+    got = ss._graph_centralities(A)
+
+    for name, a, b in zip(("degree", "closeness", "betweenness"), got, expected):
+        np.testing.assert_allclose(a, b, rtol=1e-12, atol=1e-15, err_msg=name)
+    if disconnect:
+        assert got[1][7] == 0.0 and got[2][7] == 0.0
+
+
+def test_spatial_centrality_handler_matches_networkx_fallback(monkeypatch):
+    import sys
+
+    adata = ad.AnnData(np.zeros((180, 1), dtype=np.float32))
+    adata.obsp["spatial_connectivities"] = _knn_connectivities(180, 3, True)
+    adata.obs["cl"] = pd.Categorical(np.array(["a", "b", "c"])[np.arange(180) % 3])
+    params = SpatialStatisticsParameters(
+        analysis_type="spatial_centrality", cluster_key="cl"
+    )
+
+    fast = adata.copy()
+    fast_result = ss._analyze_spatial_centrality(fast, params, _Ctx())
+    monkeypatch.setitem(sys.modules, "igraph", None)
+    slow = adata.copy()
+    slow_result = ss._analyze_spatial_centrality(slow, params, _Ctx())
+
+    for column in (
+        "degree_centrality",
+        "closeness_centrality",
+        "betweenness_centrality",
+    ):
+        np.testing.assert_allclose(
+            fast.obs[column], slow.obs[column], rtol=1e-12, atol=1e-15
+        )
+    for key, value in slow_result["global_stats"].items():
+        assert fast_result["global_stats"][key] == pytest.approx(value, rel=1e-12)

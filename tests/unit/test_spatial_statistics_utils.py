@@ -967,6 +967,8 @@ def test_analyze_spatial_centrality_handles_missing_node_keys(
     fake_nx.betweenness_centrality = lambda _g: {0: 0.2}
 
     monkeypatch.setitem(__import__("sys").modules, "networkx", fake_nx)
+    # Without igraph the networkx path runs; it backfills missing nodes.
+    monkeypatch.setitem(__import__("sys").modules, "igraph", None)
     monkeypatch.setattr(ss, "require", _required_dependency)
 
     with pytest.warns(UserWarning, match="Centrality computation incomplete"):
@@ -1731,6 +1733,8 @@ def test_analyze_spatial_centrality_fallback_kneighbors_graph_path(
     fake_nx.closeness_centrality = lambda _g: {i: 0.2 for i in range(n_nodes)}
     fake_nx.betweenness_centrality = lambda _g: {i: 0.3 for i in range(n_nodes)}
     monkeypatch.setattr(ss, "require", lambda *_args, **_kwargs: fake_nx)
+    # The networkx path, which runs when igraph is unavailable.
+    monkeypatch.setitem(__import__("sys").modules, "igraph", None)
 
     fake_sklearn_neighbors = ModuleType("sklearn.neighbors")
     fake_sklearn_neighbors.kneighbors_graph = lambda *_args, **_kwargs: eye(
@@ -2015,6 +2019,7 @@ def test_analyze_spatial_centrality_wraps_internal_errors(
     fake_nx.closeness_centrality = lambda *_args, **_kwargs: {}
     fake_nx.betweenness_centrality = lambda *_args, **_kwargs: {}
     monkeypatch.setattr(ss, "require", lambda *_args, **_kwargs: fake_nx)
+    monkeypatch.setitem(__import__("sys").modules, "igraph", None)
 
     with pytest.raises(
         ProcessingError, match="Spatial centrality analysis failed: centrality failed"
