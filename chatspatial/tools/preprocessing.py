@@ -644,27 +644,33 @@ _EXPRESSION_DERIVED_OBSP = ("connectivities", "distances")
 _GRAPH_CLUSTERINGS = ("leiden", "louvain")
 
 
-def _graph_clustering_keys(adata: Any) -> list[str]:
+def _graph_clustering_keys(adata: Any) -> tuple[list[str], list[str]]:
     """obs columns holding clusterings of the expression neighbour graph.
 
-    These are the columns compute_embeddings would report as already existing
-    and reuse: the default keys ``leiden`` and ``louvain`` (named for
-    algorithms that partition that graph), and any custom key compute_embeddings
-    recorded in ``uns['embeddings_<method>_metadata']``.
+    Returns:
+        ``(recorded, unrecorded)``. ``recorded`` are the columns
+        compute_embeddings wrote, as listed in
+        ``uns['embeddings_<method>_metadata']``. ``unrecorded`` are columns
+        under the default keys ``leiden`` and ``louvain`` with no such record:
+        compute_embeddings would reuse them by name, but they may be a
+        user's curated labels.
     """
-    keys = [key for key in _GRAPH_CLUSTERINGS if key in adata.obs]
+    recorded: list[str] = []
     for method in _GRAPH_CLUSTERINGS:
         metadata = adata.uns.get(f"embeddings_{method}_metadata")
         if isinstance(metadata, dict):
             for key in metadata.get("results_keys", {}).get("obs", []):
-                if key in adata.obs and key not in keys:
-                    keys.append(key)
-    return keys
+                if key in adata.obs and key not in recorded:
+                    recorded.append(key)
+    unrecorded = [
+        key for key in _GRAPH_CLUSTERINGS if key in adata.obs and key not in recorded
+    ]
+    return recorded, unrecorded
 
 
 async def _discard_stale_embeddings(
     adata: Any, ctx: ToolContext, reason: str
-) -> list[str]:
+) -> tuple[list[str], list[str]]:
     """Drop embeddings, graphs and graph clusterings of the previous expression.
 
     AnnData only checks that ``obsm`` matches the number of observations, so a
@@ -673,11 +679,18 @@ async def _discard_stale_embeddings(
     would report it as already existing, and every neighbour graph, UMAP and
     clustering built on it would describe a matrix the dataset no longer holds.
 
+    Clusterings compute_embeddings recorded are dropped with their metadata.
+    A ``leiden``/``louvain`` column without that record is kept, since it may
+    be curated, and returned as stale: compute_embeddings recomputes the key
+    and keeps the old labels under ``<key>_before_preprocess``.
+
     Returns:
-        The dropped entries, as ``"obsm['X_pca']"``-style names.
+        The dropped entries, as ``"obsm['X_pca']"``-style names, and the
+        obs keys kept but flagged as stale.
     """
     dropped: list[str] = []
-    for key in _graph_clustering_keys(adata):
+    recorded, stale = _graph_clustering_keys(adata)
+    for key in recorded:
         del adata.obs[key]
         dropped.append(f"obs['{key}']")
     for key in _EXPRESSION_DERIVED_OBSM:
@@ -688,11 +701,12 @@ async def _discard_stale_embeddings(
         if key in adata.obsp:
             del adata.obsp[key]
             dropped.append(f"obsp['{key}']")
-    uns_keys = list(_EXPRESSION_DERIVED_UNS) + [
-        key
-        for method in _GRAPH_CLUSTERINGS
-        for key in (method, f"embeddings_{method}_metadata")
-    ]
+    # scanpy's record of a clustering goes with its column.
+    uns_keys = (
+        list(_EXPRESSION_DERIVED_UNS)
+        + [f"embeddings_{method}_metadata" for method in _GRAPH_CLUSTERINGS]
+        + [method for method in _GRAPH_CLUSTERINGS if method not in stale]
+    )
     for key in uns_keys:
         if key in adata.uns:
             del adata.uns[key]
@@ -704,7 +718,17 @@ async def _discard_stale_embeddings(
             "longer describe the expression matrix. Run compute_embeddings "
             "again before clustering or spatial analysis."
         )
-    return dropped
+    if stale:
+        names = ", ".join(f"obs['{key}']" for key in stale)
+        await ctx.warning(
+            f"Kept {names} although {reason}: nothing records how it was made, "
+            "so it may be curated labels, but if it is a clustering of the old "
+            "neighbour graph it is out of date. It is listed in "
+            "uns['preprocessing']['stale_clusterings']; compute_embeddings "
+            "recomputes it and keeps the old labels as obs['<key>_before_"
+            "preprocess']."
+        )
+    return dropped, stale
 
 
 async def _select_and_subsample_genes(
@@ -1379,12 +1403,13 @@ async def preprocess_data(
         stale_reasons.append("scaling rewrote X")
     if not adata.var_names.equals(input_genes):
         stale_reasons.append("gene filtering or selection changed the genes of X")
-    discarded = (
+    discarded, stale_clusterings = (
         await _discard_stale_embeddings(adata, ctx, " and ".join(stale_reasons))
         if stale_reasons
-        else []
+        else ([], [])
     )
     adata.uns["preprocessing"]["discarded_embeddings"] = discarded
+    adata.uns["preprocessing"]["stale_clusterings"] = stale_clusterings
     adata.uns["preprocessing"]["completed"] = True
     adata.uns["preprocessing"]["scale_requested"] = params.scale
     adata.uns["preprocessing"]["scale_applied"] = scale_applied

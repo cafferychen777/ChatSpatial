@@ -176,6 +176,38 @@ def _clear_requested_embeddings(
         adata.uns.pop("spatial_neighbors", None)
 
 
+async def _set_aside_stale_clustering(
+    adata, params: EmbeddingParameters, ctx: ToolContext
+) -> None:
+    """Move a clustering preprocess_data flagged as stale out of the way.
+
+    preprocess_data keeps a ``leiden``/``louvain`` column it has no record of
+    (it may be curated) but lists it in
+    ``uns['preprocessing']['stale_clusterings']`` when it rewrote X. Reusing it
+    as "already exists" would report labels of the old expression, so it is
+    kept as ``<key>_before_preprocess`` and the key is recomputed.
+    """
+    preprocessing = adata.uns.get("preprocessing")
+    if not isinstance(preprocessing, dict):
+        return
+    stale = [str(key) for key in preprocessing.get("stale_clusterings", [])]
+    key = params.clustering_key
+    if key not in stale or key not in adata.obs:
+        return
+    backup = f"{key}_before_preprocess"
+    adata.obs[backup] = adata.obs[key].copy()
+    del adata.obs[key]
+    adata.uns["preprocessing"] = {
+        **preprocessing,
+        "stale_clusterings": [other for other in stale if other != key],
+    }
+    await ctx.warning(
+        f"obs['{key}'] predates preprocess_data, which rewrote X, so it was "
+        f"not reused: it is kept as obs['{backup}'] and obs['{key}'] is "
+        "recomputed."
+    )
+
+
 def _compute_clustering(
     adata,
     params: EmbeddingParameters,
@@ -355,6 +387,9 @@ async def compute_embeddings(
             params.compute_diffmap,
         )
     )
+
+    if params.compute_clustering:
+        await _set_aside_stale_clustering(adata, params, ctx)
 
     # Handle force recomputation by removing existing results
     if params.force:

@@ -1680,6 +1680,7 @@ async def test_embeddings_are_kept_when_the_gene_set_is_unchanged(
     adata = _make_adata(n_obs=20, n_vars=300)
     adata.X = np.log1p(adata.X)  # already normalized
     adata.obsm["X_pca"] = np.zeros((adata.n_obs, 10), dtype=float)
+    adata.obs["leiden"] = ["0"] * adata.n_obs
     ctx = DummyCtx(adata)
 
     await preprocess_data(
@@ -1697,6 +1698,9 @@ async def test_embeddings_are_kept_when_the_gene_set_is_unchanged(
     assert "X_pca" in ctx.saved_adata.obsm
     assert not [m for m in ctx.warnings if "Discarded" in m]
     assert ctx.saved_adata.uns["preprocessing"]["discarded_embeddings"] == []
+    assert ctx.saved_adata.uns["preprocessing"]["stale_clusterings"] == []
+    assert "leiden" in ctx.saved_adata.obs
+    assert not [m for m in ctx.warnings if "Kept obs" in m]
 
 
 @pytest.mark.unit
@@ -2150,15 +2154,21 @@ async def test_preprocessing_discards_embeddings_of_the_previous_expression(
         assert key not in out.obsm
     for key in ("connectivities", "distances"):
         assert key not in out.obsp
-    for key in ("pca", "neighbors", "leiden"):
+    for key in ("pca", "neighbors"):
         assert key not in out.uns
-    assert "leiden" not in out.obs and "domain_custom" not in out.obs
+    # Recorded by compute_embeddings: dropped with its metadata.
+    assert "domain_custom" not in out.obs
     assert "embeddings_leiden_metadata" not in out.uns
+    # No record of how obs['leiden'] was made: kept, flagged as stale.
+    assert out.obs["leiden"].tolist() == adata.obs["leiden"].tolist()
+    assert out.uns["preprocessing"]["stale_clusterings"] == ["leiden"]
+    assert any("Kept obs['leiden']" in w for w in ctx.warnings)
     assert "annotation" in out.obs and "spatial" in out.obsm
     assert "spatial_connectivities" in out.obsp
     assert {"spatial", "spatial_neighbors"} <= set(out.uns)
     discarded = out.uns["preprocessing"]["discarded_embeddings"]
-    assert "obsm['X_pca']" in discarded and "obs['leiden']" in discarded
+    assert "obsm['X_pca']" in discarded and "obs['domain_custom']" in discarded
+    assert "obs['leiden']" not in discarded
     warning = next(w for w in ctx.warnings if "Discarded" in w)
     assert "obsm['X_pca']" in warning and reason in warning
     assert "X_pca" in adata.obsm and "leiden" in adata.obs  # source untouched
@@ -2291,3 +2301,67 @@ def test_blockwise_pearson_residuals_equal_scanpys(
         blocked.uns["pearson_residuals_normalization"]
         == reference.uns["pearson_residuals_normalization"]
     )
+
+
+def _counts_with_clusters(n_obs: int = 150) -> AnnData:
+    adata = _panel(n_obs, 120, seed=8)
+    adata.obsm["spatial"] = np.random.default_rng(8).uniform(0, 100, (n_obs, 2))
+    return adata
+
+
+@pytest.mark.asyncio
+async def test_curated_leiden_column_survives_as_before_preprocess(monkeypatch):
+    """An unrecorded obs['leiden'] is kept by preprocess_data and, when
+    compute_embeddings needs the key, moved to obs['leiden_before_preprocess']
+    instead of being reported as 'leiden (already exists)'."""
+    from chatspatial.tools import embeddings as emb
+
+    monkeypatch.setattr(emb, "export_analysis_result", lambda *_a, **_k: [])
+    adata = _counts_with_clusters()
+    curated = np.array(["tumour", "stroma", "immune"])[np.arange(adata.n_obs) % 3]
+    adata.obs["leiden"] = curated
+    ctx = DummyCtx(adata)
+    await preprocess_data("d", ctx, PreprocessingParameters())
+    preprocessed = ctx.saved_adata
+    assert preprocessed.obs["leiden"].tolist() == curated.tolist()
+
+    ectx = DummyCtx(preprocessed)
+    ectx.set_adata = ctx.set_adata  # publish into ctx.saved_adata
+    out = await emb.compute_embeddings(
+        "d", ectx, emb.EmbeddingParameters(compute_spatial_neighbors=False)
+    )
+
+    result = ctx.saved_adata
+    assert result.obs["leiden_before_preprocess"].tolist() == curated.tolist()
+    assert set(result.obs["leiden"].astype(str)) != {"tumour", "stroma", "immune"}
+    assert any("Leiden clustering" in step for step in out.computed)
+    assert "leiden (already exists)" not in out.skipped
+    assert any("leiden_before_preprocess" in w for w in ectx.warnings)
+    assert result.uns["preprocessing"]["stale_clusterings"] == []
+
+
+@pytest.mark.asyncio
+async def test_recorded_leiden_clustering_is_replaced(monkeypatch):
+    """Labels compute_embeddings recorded are dropped by preprocess_data and
+    recomputed, with no _before_preprocess copy."""
+    from chatspatial.tools import embeddings as emb
+
+    monkeypatch.setattr(emb, "export_analysis_result", lambda *_a, **_k: [])
+    adata = _counts_with_clusters()
+    adata.obs["leiden"] = ["9"] * adata.n_obs
+    adata.uns["embeddings_leiden_metadata"] = {"results_keys": {"obs": ["leiden"]}}
+    ctx = DummyCtx(adata)
+    await preprocess_data("d", ctx, PreprocessingParameters())
+    preprocessed = ctx.saved_adata
+    assert "leiden" not in preprocessed.obs
+    assert preprocessed.uns["preprocessing"]["stale_clusterings"] == []
+
+    ectx = DummyCtx(preprocessed)
+    ectx.set_adata = ctx.set_adata
+    out = await emb.compute_embeddings(
+        "d", ectx, emb.EmbeddingParameters(compute_spatial_neighbors=False)
+    )
+    result = ctx.saved_adata
+    assert "leiden" in result.obs and "leiden_before_preprocess" not in result.obs
+    assert set(result.obs["leiden"].astype(str)) != {"9"}
+    assert any("Leiden clustering" in step for step in out.computed)
