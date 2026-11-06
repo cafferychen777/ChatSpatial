@@ -2625,3 +2625,27 @@ def test_annotation_candidate_isolates_containers_and_shares_matrices():
     assert np.shares_memory(candidate.X.data, adata.X.data)
     assert np.shares_memory(candidate.raw.X.data, adata.raw.X.data)
     assert candidate.raw.shape == adata.raw.shape
+
+
+@pytest.mark.asyncio
+async def test_duplicate_gene_names_get_a_clear_error_for_log_input_backends():
+    """STAGATE/BANKSY rebuild log expression from counts matched by gene name.
+
+    With duplicate names that match is ambiguous; it used to fail inside pandas
+    with "Reindexing only valid with uniquely valued Index objects".
+    """
+    import anndata as ad
+
+    rng = np.random.default_rng(0)
+    adata = ad.AnnData(
+        sp.csr_matrix(rng.poisson(1.0, size=(40, 12)).astype(np.float32))
+    )
+    adata.var_names = [f"g{i % 10}" for i in range(12)]
+    adata.obsm["spatial"] = rng.uniform(0, 100, size=(40, 2))
+    adata.raw = adata.copy()
+    adata.X = adata.X.toarray() - 0.5  # residual-like, negative values
+
+    with pytest.raises(DataError, match="gene names are not unique"):
+        await sd.identify_spatial_domains(
+            "d1", DummyCtx(adata), SpatialDomainParameters(method="banksy")
+        )

@@ -266,6 +266,15 @@ async def _prepare_domain_input(
         has_negatives = _has_negative_values(adata.X)
         is_counts, _, _ = check_is_integer_counts(adata.X)
         if has_negatives or is_counts:
+            if not adata.var_names.is_unique:
+                # The stored counts are matched to the current genes by name.
+                raise DataError(
+                    f"{method} needs log-normalized expression rebuilt from the "
+                    "stored counts, which are matched to adata.var_names by "
+                    "name, but the gene names are not unique. Run "
+                    "preprocess_data (it makes them unique) or "
+                    "adata.var_names_make_unique() first."
+                )
             lent = log_normalized_counts(adata)
             if lent is not None:
                 matrix, source_name = lent
