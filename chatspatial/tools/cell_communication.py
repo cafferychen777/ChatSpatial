@@ -799,20 +799,31 @@ def _integrate_autocrine_detection(storage: CCCStorage, n_top: int) -> None:
         # CellChat: extract diagonal from 3D probability matrix
         prob_matrix = storage.method_data["prob_matrix"]
         if prob_matrix is not None and len(prob_matrix.shape) == 3:
-            n_cell_types = prob_matrix.shape[0]
             if len(storage.lr_pairs) != prob_matrix.shape[2]:
                 raise ProcessingError(
                     "CellChat LR pair metadata does not match the probability matrix: "
                     f"received {len(storage.lr_pairs)} pairs for shape "
                     f"{prob_matrix.shape}."
                 )
-            # Sum diagonal probabilities
-            autocrine_probs = np.sum(
-                [prob_matrix[i, i, :] for i in range(n_cell_types)], axis=0
-            )
-            autocrine_mask = autocrine_probs > 0
+            # Diagonal (sender == receiver) entries, interactions last.
+            diagonal_probs = np.einsum("iij->ij", prob_matrix)
+            # A loop is an autocrine entry CellChat itself calls significant
+            # (p < 0.05 with nonzero probability, as for n_significant), not
+            # any entry with a probability above zero.
+            pval_matrix = storage.method_data.get("pval_matrix")
+            if pval_matrix is not None and np.shape(pval_matrix) == prob_matrix.shape:
+                called = (np.einsum("iij->ij", pval_matrix) < 0.05) & (
+                    diagonal_probs > 0
+                )
+            else:
+                called = diagonal_probs > 0
+            autocrine_mask = called.any(axis=0)
             if autocrine_mask.any():
-                autocrine_pairs = np.asarray(storage.lr_pairs)[autocrine_mask].tolist()
+                # Strongest first, by the autocrine probability that was called.
+                strength = np.where(called, diagonal_probs, 0.0).sum(axis=0)
+                order = np.argsort(-strength, kind="stable")
+                order = order[autocrine_mask[order]]
+                autocrine_pairs = np.asarray(storage.lr_pairs)[order].tolist()
                 unique_pairs = _unique_standardized_lr_pairs(autocrine_pairs)
                 storage.autocrine = CCCAutocrine(
                     n_loops=len(unique_pairs),

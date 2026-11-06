@@ -1127,8 +1127,10 @@ def test_integrate_autocrine_detection_cellchat_prob_matrix_branch():
 
     ccc._integrate_autocrine_detection(storage, n_top=2)
 
+    # Without p-values every nonzero autocrine probability is a loop, ranked
+    # by that probability (L3^R3 at 2.0 before L1^R1 at 1.0).
     assert storage.autocrine.n_loops == 2
-    assert storage.autocrine.top_pairs == ["L1^R1", "L3^R3"]
+    assert storage.autocrine.top_pairs == ["L3^R3", "L1^R1"]
 
 
 def _install_fake_cellphonedb_download(
