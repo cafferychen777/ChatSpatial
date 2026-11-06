@@ -752,3 +752,64 @@ def test_pooling_from_raw_counts_leaves_the_samples_raw_unchanged():
     )
     np.testing.assert_array_equal(first.raw.X.toarray(), raw_before[0])
     np.testing.assert_array_equal(second.raw.X.toarray(), raw_before[1])
+
+
+def _integration_sample(prefix: str, seed: int):
+    import scanpy as sc
+    from scipy import sparse
+
+    rng = np.random.default_rng(seed)
+    counts = sparse.csr_matrix(rng.poisson(2, (80, 120)).astype(np.float32))
+    adata = ad.AnnData(counts.copy())
+    adata.var_names = [f"g{i}" for i in range(120)]
+    adata.obs_names = [f"{prefix}{i}" for i in range(80)]
+    adata.layers["counts"] = counts
+    adata.raw = adata.copy()
+    sc.pp.normalize_total(adata, target_sum=1e4)
+    sc.pp.log1p(adata)
+    adata.var["highly_variable"] = np.arange(120) < 60
+    return adata
+
+
+def test_classical_integration_keeps_the_pooled_raw_without_touching_inputs():
+    pytest.importorskip("harmonypy")
+    from chatspatial.tools.integration import integrate_multiple_samples
+
+    samples = [_integration_sample("a", 0), _integration_sample("b", 1)]
+    raw_before = [s.raw.X.toarray().copy() for s in samples]
+
+    combined = integrate_multiple_samples(
+        samples, method="harmony", n_pcs=10, sample_keys=["a", "b"]
+    )
+
+    assert combined.raw is not None and combined.raw.n_vars == 120
+    assert combined.raw.n_obs == combined.n_obs == 160
+    np.testing.assert_array_equal(combined.raw.X.toarray(), np.vstack(raw_before))
+    for sample, before in zip(samples, raw_before, strict=True):
+        assert sample.raw is not None
+        np.testing.assert_array_equal(sample.raw.X.toarray(), before)
+
+
+def test_classical_integration_of_a_merged_input_keeps_its_raw():
+    pytest.importorskip("harmonypy")
+    from chatspatial.tools.integration import integrate_multiple_samples
+
+    merged = ad.concat(
+        [_integration_sample("a", 0), _integration_sample("b", 1)],
+        label="batch",
+        keys=["a", "b"],
+        index_unique=":",
+    )
+    merged.raw = ad.concat(
+        [
+            _integration_sample("a", 0).raw.to_adata(),
+            _integration_sample("b", 1).raw.to_adata(),
+        ],
+        index_unique=":",
+        keys=["a", "b"],
+    )
+    merged.var["highly_variable"] = np.arange(120) < 60
+
+    integrate_multiple_samples(merged, method="harmony", n_pcs=10)
+
+    assert merged.raw is not None  # the caller's dataset is not stripped

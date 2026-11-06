@@ -454,8 +454,19 @@ def _compute_integration_pca(combined: ad.AnnData, n_pcs: int) -> None:
     )
 
 
-def _prepare_classical_integration(combined: ad.AnnData, n_pcs: int) -> ad.AnnData:
-    """Select HVGs, remove constant genes, scale, and compute PCA."""
+def _prepare_classical_integration(
+    combined: ad.AnnData, n_pcs: int, *, owns_input: bool = False
+) -> ad.AnnData:
+    """Select HVGs, remove constant genes, scale, and compute PCA.
+
+    ``owns_input`` says that ``combined`` was built here (by concatenation)
+    and is discarded afterwards. Its adata.raw is then handed to the result
+    instead of being copied by every scaling candidate; raw is only read.
+    """
+    raw = None
+    if owns_input and combined.raw is not None:
+        raw = combined.raw
+        combined._raw = None
     if "highly_variable" in combined.var:
         hvg_mask = combined.var["highly_variable"].astype(bool).to_numpy()
         if not hvg_mask.any():
@@ -473,6 +484,10 @@ def _prepare_classical_integration(combined: ad.AnnData, n_pcs: int) -> ad.AnnDa
         combined = combined[:, nonzero_variance]
 
     combined = _scale_integration_data(combined)
+    if raw is not None:
+        combined._raw = ad.Raw(
+            combined, X=raw.X, var=raw.var, varm=dict(raw.varm.items())
+        )
     _compute_integration_pca(combined, n_pcs)
     return combined
 
@@ -729,7 +744,9 @@ def integrate_multiple_samples(
     # CLASSICAL METHODS: Continue with scale → PCA → integration
     # ========================================================================
 
-    combined = _prepare_classical_integration(combined, n_pcs)
+    combined = _prepare_classical_integration(
+        combined, n_pcs, owns_input=isinstance(adatas, list)
+    )
 
     method_settings = _classical_method_settings(method, params)
     _apply_classical_batch_correction(
