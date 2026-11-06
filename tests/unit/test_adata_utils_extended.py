@@ -225,6 +225,26 @@ def test_shallow_copy_adata_shares_expression_but_copies_metadata(
     assert shallow.uns is not adata.uns
 
 
+def test_shallow_copy_adata_keeps_neighbor_graph_for_paga():
+    import scanpy as sc
+
+    rng = np.random.default_rng(0)
+    adata = ad.AnnData(rng.poisson(1.0, (60, 12)).astype(np.float32))
+    sc.pp.pca(adata, n_comps=4)
+    sc.pp.neighbors(adata, n_neighbors=5)
+    adata.obs["cluster"] = pd.Categorical(np.repeat(["a", "b", "c"], 20))
+    adata.varp["gene_graph"] = sparse.eye(adata.n_vars, format="csr")
+
+    shallow = au.shallow_copy_adata(adata)
+
+    assert shallow.obsp["connectivities"] is adata.obsp["connectivities"]
+    assert shallow.obsp["distances"] is adata.obsp["distances"]
+    assert shallow.varp["gene_graph"] is adata.varp["gene_graph"]
+    sc.tl.paga(shallow, groups="cluster")
+    assert "paga" in shallow.uns
+    assert "paga" not in adata.uns
+
+
 def _make_velovi_workspace(adata, *, velocity_key: str = "velocity_velovi"):
     vel = adata[:, :6].copy()
     vel.layers[velocity_key] = np.arange(

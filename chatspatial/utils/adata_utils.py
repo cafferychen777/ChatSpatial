@@ -435,7 +435,8 @@ def is_categorical_or_string(values: Any) -> bool:
 def shallow_copy_adata(adata: "ad.AnnData") -> "ad.AnnData":
     """Create a memory-efficient shallow copy of AnnData.
 
-    This function shares X and existing layers (read-only) but copies obs/uns/var.
+    This function shares X, layers, obsm, varm, obsp, varp and raw (read-only)
+    but copies obs/uns/var.
     Provides ~99% memory savings compared to full .copy().
 
     Safe to use when:
@@ -477,6 +478,14 @@ def shallow_copy_adata(adata: "ad.AnnData") -> "ad.AnnData":
     # Share varm arrays
     for key in adata.varm:
         adata_new.varm[key] = adata.varm[key]
+
+    # Share pairwise graphs. Neighbor-based steps on the copy (for example
+    # sc.tl.paga) read adata.obsp["connectivities"] through the uns entry that
+    # was copied above, so dropping obsp would leave that entry dangling.
+    for key in adata.obsp:
+        adata_new.obsp[key] = adata.obsp[key]
+    for key in adata.varp:
+        adata_new.varp[key] = adata.varp[key]
 
     # Share layers arrays (direct assignment shares memory)
     # NOTE: adata.layers.copy() does deep copy! Must assign individually.
