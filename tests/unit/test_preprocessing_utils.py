@@ -2059,3 +2059,46 @@ async def test_scrublet_reads_counts_when_x_is_log(monkeypatch: pytest.MonkeyPat
     assert metrics["use_scrublet"] is True
     # Scrublet's input swap does not leak into the matrix normalization reads.
     np.testing.assert_array_equal(_dense(out.X), _dense(from_counts.X))
+
+
+@pytest.mark.asyncio
+async def test_scaling_copies_only_the_matrix_it_rewrites():
+    """Scaling needs its own X; raw and layers are shared, not duplicated."""
+    adata = _make_adata(n_obs=40, n_vars=30)
+    adata.layers["counts"] = adata.X.copy()
+    adata.raw = AnnData(adata.X.copy(), var=adata.var.copy())
+    original_X = adata.X.copy()
+
+    scaled, applied, error = await preprocessing_mod._scale_preprocessed_data(
+        adata, PreprocessingParameters(scale=True), DummyCtx(adata)
+    )
+
+    assert applied and error is None
+    assert np.shares_memory(scaled.layers["counts"], adata.layers["counts"])
+    assert np.shares_memory(scaled.raw.X, adata.raw.X)
+    assert not np.shares_memory(scaled.X, adata.X)
+    np.testing.assert_array_equal(adata.X, original_X)
+    np.testing.assert_allclose(scaled.X.mean(axis=0), 0, atol=1e-5)
+    assert "mean" in scaled.var and "mean" not in adata.var
+
+
+@pytest.mark.asyncio
+async def test_scrublet_candidate_does_not_duplicate_layers():
+    adata = _make_adata(n_obs=150, n_vars=60)
+    adata.layers["counts"] = adata.X.copy()
+    original_X = adata.X.copy()
+    metrics: dict = {}
+
+    kept = await preprocessing_mod._run_scrublet(
+        adata,
+        PreprocessingParameters(
+            use_scrublet=True, scrublet_filter_doublets=False, scrublet_n_prin_comps=10
+        ),
+        DummyCtx(adata),
+        metrics,
+    )
+
+    assert metrics["use_scrublet"] is True
+    assert "doublet_score" in kept.obs and "doublet_score" not in adata.obs
+    assert np.shares_memory(kept.layers["counts"], adata.layers["counts"])
+    np.testing.assert_array_equal(adata.X, original_X)

@@ -12,6 +12,7 @@ from ..models.analysis import PreprocessingResult
 from ..models.data import PreprocessingParameters
 from ..spatial_mcp_adapter import ToolContext
 from ..utils.adata_utils import (
+    annotation_candidate,
     check_is_integer_counts,
     ensure_unique_var_names_async,
     sample_expression_values,
@@ -243,7 +244,9 @@ async def _run_scrublet(
             qc_metrics["scrublet_skip_reason"] = "insufficient_cells"
             return adata
 
-        candidate = adata.copy()
+        # Scrublet adds obs columns and uns['scrublet'] and reads X, which is
+        # swapped below, so the candidate needs no copy of raw or layers.
+        candidate = annotation_candidate(adata)
         # Scrublet simulates doublets by summing two cells' counts and
         # normalizes them itself, so it reads counts, not log values.
         counts = _counts_beside_x(candidate)
@@ -677,7 +680,10 @@ async def _scale_preprocessed_data(
     if not params.scale:
         return adata, False, None
     try:
-        candidate = adata.copy()
+        # Scaling rewrites X and adds var['mean'] and var['std'], so only X
+        # needs its own copy; raw and layers stay shared.
+        candidate = annotation_candidate(adata)
+        candidate.X = adata.X.copy()
         sc.pp.scale(candidate, max_value=params.scale_max_value)
         values = (
             candidate.X.data
