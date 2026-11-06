@@ -537,6 +537,7 @@ _RCTD_AUX_OBSM_KEYS = frozenset(
         "rctd_sub_weights",
         "rctd_cell_type_indices",
         "rctd_confident_assignments",
+        "rctd_full_weights",
     }
 )
 

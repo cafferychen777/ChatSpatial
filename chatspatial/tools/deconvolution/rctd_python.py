@@ -26,7 +26,7 @@ from ...utils.exceptions import (
     ProcessingError,
 )
 from .base import PreparedDeconvolutionData, create_deconvolution_stats
-from .rctd import normalize_rctd_weights
+from .rctd import _RCTD_WEIGHT_SOURCES, normalize_rctd_weights
 
 _VALID_MODES = frozenset({"full", "doublet", "multi"})
 _MIN_CELLS_PER_TYPE = 25
@@ -169,6 +169,59 @@ def _resolved_device(device: str) -> str:
         return "cuda" if torch.cuda.is_available() else "cpu"
     except (ImportError, AttributeError):
         return "auto"
+
+
+_SINGLET = 1
+_DOUBLETS = (2, 3)  # doublet_certain, doublet_uncertain
+
+
+def _mode_weights(result: Any, mode: str, full_fit: np.ndarray) -> np.ndarray:
+    """The per-mode weights the spacexr backend reports, from an rctd-py result.
+
+    full: the unconstrained full fit. doublet: weight 1 on the first type of a
+    singlet, the two doublet weights on the first and second types of a
+    doublet, and the full fit for rejected spots and spots whose types are
+    unresolved. multi: each spot's sub_weights on its selected types. These
+    are the definitions of ``_RCTD_DOUBLET_EXTRACTION_CODE`` and
+    ``_RCTD_MULTI_EXTRACTION_CODE``, so both backends report one quantity.
+    """
+    if mode == "full":
+        return full_fit
+    n_spots, n_types = full_fit.shape
+    rows = np.arange(n_spots)
+    if mode == "doublet":
+        spot_class = np.asarray(result.spot_class, dtype=int)
+        first = np.asarray(result.first_type, dtype=int)
+        second = np.asarray(result.second_type, dtype=int)
+        pair = np.asarray(result.weights_doublet, dtype=float)
+        if pair.shape != (n_spots, 2):
+            raise ProcessingError(
+                "rctd-py returned an invalid doublet weights matrix: "
+                f"expected {(n_spots, 2)}, received {pair.shape}."
+            )
+        first_ok = (first >= 0) & (first < n_types)
+        second_ok = (second >= 0) & (second < n_types)
+        doublet = np.isin(spot_class, _DOUBLETS) & first_ok & second_ok
+        singlet = (spot_class == _SINGLET) & first_ok
+        weights = full_fit.copy()
+        weights[doublet | singlet] = 0.0
+        weights[rows[doublet], first[doublet]] = pair[doublet, 0]
+        distinct = doublet & (second != first)
+        weights[rows[distinct], second[distinct]] = pair[distinct, 1]
+        weights[rows[singlet], first[singlet]] = 1.0
+        return weights
+    indices = np.asarray(result.cell_type_indices, dtype=int)
+    sub = np.asarray(result.sub_weights, dtype=float)
+    if indices.shape != sub.shape or indices.shape[0] != n_spots:
+        raise ProcessingError(
+            "rctd-py returned multi-mode sub_weights and cell_type_indices of "
+            f"shapes {sub.shape} and {indices.shape} for {n_spots} spots."
+        )
+    weights = np.zeros_like(full_fit)
+    selected = (indices >= 0) & (indices < n_types)
+    spot_of = np.broadcast_to(rows[:, None], indices.shape)
+    weights[spot_of[selected], indices[selected]] = sub[selected]
+    return weights
 
 
 def _build_backend_outputs(
@@ -387,17 +440,21 @@ def deconvolve(
                 f"rctd-py returned negative weights (minimum={minimum:.3g})."
             )
 
-        full_weights = np.zeros((data.n_spots, len(cell_type_names)), dtype=float)
-        full_weights[mask] = np.maximum(weights, 0.0)
-        # rctd-py returns spacexr's unconstrained full-fit weights in every
-        # mode; filtered spots stay all-zero and are marked in rctd_status.
+        full_fit = np.maximum(weights, 0.0)
+        mode_weights = np.maximum(_mode_weights(result, mode, full_fit), 0.0)
+        if not np.isfinite(mode_weights).all():
+            raise ProcessingError("rctd-py returned non-finite weights.")
+        # The main proportions follow the R/spacexr definition of each mode;
+        # filtered spots stay all-zero and are marked in rctd_status.
+        all_spots = np.zeros((data.n_spots, len(cell_type_names)), dtype=float)
+        all_spots[mask] = mode_weights
         proportions, normalization = normalize_rctd_weights(
             pd.DataFrame(
-                full_weights,
+                all_spots,
                 index=data.spatial.obs_names,
                 columns=cell_type_names,
             ),
-            source="rctd-py result.weights (unconstrained full fit)",
+            source=_RCTD_WEIGHT_SOURCES[mode],
         )
         backend_outputs = _build_backend_outputs(
             result,
@@ -406,6 +463,11 @@ def deconvolve(
             cell_type_names,
             list(rctd.SPOT_CLASS_NAMES),
         )
+        if mode != "full":
+            # The unconstrained full fit stays available beside the result.
+            backend_outputs["obsm"]["rctd_full_weights"] = _expand_rows(
+                full_fit, mask, fill_value=0.0, dtype=float
+            )
         stats = create_deconvolution_stats(
             proportions,
             data.common_genes,
