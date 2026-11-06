@@ -1192,3 +1192,52 @@ def test_utility_branches_for_dataframe_conversion_and_feature_resolution():
     df3 = pd.DataFrame({"score": [1, 2]}, index=pd.Index(["P1", "P2"], name="path"))
     viz_enrich._ensure_term_column(df3)
     assert list(df3["Term"]) == ["P1", "P2"]
+
+
+def _scored_adata(minimal_spatial_adata):
+    adata = minimal_spatial_adata.copy()
+    rng = np.random.default_rng(0)
+    adata.obs["Hypoxia_score"] = rng.normal(1.5, 1.5, adata.n_obs)
+    adata.obs["EMT_score"] = rng.normal(0.5, 1.0, adata.n_obs)
+    adata.obs.loc[adata.obs_names[0], ["Hypoxia_score", "EMT_score"]] = -1.0
+    return adata
+
+
+def test_enrichment_violin_accepts_names_without_score_suffix(minimal_spatial_adata):
+    adata = _scored_adata(minimal_spatial_adata)
+    fig = viz_enrich._create_enrichment_violin(
+        adata,
+        VisualizationParameters(
+            plot_type="enrichment",
+            subtype="violin",
+            cluster_key="group",
+            feature="Hypoxia",
+        ),
+        ["Hypoxia_score", "EMT_score"],
+    )
+    try:
+        assert fig.axes[0].get_title() == "Hypoxia by group"
+    finally:
+        plt.close(fig)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("feature", ["Hypoxia", ["Hypoxia", "EMT"]])
+async def test_enrichment_spatial_centres_signed_scores(minimal_spatial_adata, feature):
+    adata = _scored_adata(minimal_spatial_adata)
+    fig = await viz_enrich._create_enrichment_spatial(
+        adata,
+        VisualizationParameters(
+            plot_type="enrichment", subtype="spatial", feature=feature
+        ),
+        ["Hypoxia_score", "EMT_score"],
+    )
+    try:
+        n_panels = 1 if isinstance(feature, str) else len(feature)
+        for ax in fig.axes[:n_panels]:
+            vmin, vmax = ax.collections[0].get_clim()
+            assert vmin == pytest.approx(-vmax)
+        # Every score panel carries a colorbar.
+        assert len(fig.axes) == 2 * n_panels
+    finally:
+        plt.close(fig)
