@@ -493,8 +493,12 @@ async def _identify_spatial_genes_spatialde(
     # Get raw count data for SpatialDE preprocessing
     # SpatialDE's official workflow (stabilize + regress_out) requires
     # raw counts. Require integer counts to prevent running on normalized data.
+    # Read-only: gene totals, library sizes and a sliced dense copy.
     raw_result = get_raw_data_source(
-        adata, prefer_complete_genes=True, require_integer_counts=True
+        adata,
+        prefer_complete_genes=True,
+        require_integer_counts=True,
+        copy_raw=False,
     )
     raw_data = raw_result.X
     var_names = raw_result.var_names
@@ -895,8 +899,12 @@ async def _identify_spatial_genes_sparkx(
     # Get sparse count matrix using get_raw_data_source (single source of truth)
     # SPARK-X is a count-based method — require integer counts to prevent
     # silent truncation of normalized floats into meaningless integers.
+    # Read-only: the quality filter and the slice below copy what they keep.
     raw_result = get_raw_data_source(
-        adata, prefer_complete_genes=True, require_integer_counts=True
+        adata,
+        prefer_complete_genes=True,
+        require_integer_counts=True,
+        copy_raw=False,
     )
     sparse_counts = raw_result.X  # Keep sparse!
     gene_names = [str(name) for name in raw_result.var_names]

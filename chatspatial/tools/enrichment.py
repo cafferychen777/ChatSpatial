@@ -887,7 +887,10 @@ def perform_gsea(
     else:
         # Compute ranking from expression data
         # Use get_raw_data_source (single source of truth) for complete gene coverage
-        raw_result = get_raw_data_source(adata, prefer_complete_genes=True)
+        # Read-only: the rankings below take means and variances.
+        raw_result = get_raw_data_source(
+            adata, prefer_complete_genes=True, copy_raw=False
+        )
         X = raw_result.X
         var_names = raw_result.var_names
 
@@ -1172,7 +1175,8 @@ def perform_ora(
     # Background genes
     # Use get_raw_data_source (single source of truth) to get complete gene set
     # This handles gene name casing differences between raw and filtered data
-    bg_result = get_raw_data_source(adata, prefer_complete_genes=True)
+    # Only the gene names are read; the matrix is not copied.
+    bg_result = get_raw_data_source(adata, prefer_complete_genes=True, copy_raw=False)
     background_genes = set(bg_result.var_names)
 
     # Both sides of the hypergeometric test are matched against the dataset the

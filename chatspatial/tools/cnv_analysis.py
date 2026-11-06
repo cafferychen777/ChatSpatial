@@ -983,7 +983,8 @@ def _infer_cnv_numbat(
     # Get raw integer count matrix (required by Numbat)
     from ..utils.adata_utils import get_raw_data_source
 
-    raw_result = get_raw_data_source(adata, require_integer_counts=True)
+    # Read-only: handed to R, which converts it into its own matrix.
+    raw_result = get_raw_data_source(adata, require_integer_counts=True, copy_raw=False)
     count_mat = raw_result.X
 
     # Prepare metadata — gene names must match count_mat dimensions

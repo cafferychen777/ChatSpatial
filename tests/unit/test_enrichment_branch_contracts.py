@@ -167,7 +167,7 @@ def test_perform_gsea_covers_ranking_strategy_branches(
     monkeypatch.setattr(
         enrichment_module,
         "get_raw_data_source",
-        lambda _adata, prefer_complete_genes=True: SimpleNamespace(
+        lambda _adata, prefer_complete_genes=True, copy_raw=True: SimpleNamespace(
             X=_adata.X, var_names=_adata.var_names
         ),
     )
@@ -244,7 +244,7 @@ def test_perform_gsea_uses_variance_ranking_mode(
     monkeypatch.setattr(
         enrichment_module,
         "get_raw_data_source",
-        lambda _adata, prefer_complete_genes=True: SimpleNamespace(
+        lambda _adata, prefer_complete_genes=True, copy_raw=True: SimpleNamespace(
             X=_adata.X, var_names=_adata.var_names
         ),
     )
@@ -661,7 +661,7 @@ def test_perform_gsea_reports_the_strongest_depletions_first(
     monkeypatch.setattr(
         enrichment_module,
         "get_raw_data_source",
-        lambda _adata, prefer_complete_genes=True: SimpleNamespace(
+        lambda _adata, prefer_complete_genes=True, copy_raw=True: SimpleNamespace(
             X=_adata.X, var_names=_adata.var_names
         ),
     )

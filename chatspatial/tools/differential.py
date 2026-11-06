@@ -11,6 +11,7 @@ from ..models.data import DifferentialExpressionParameters
 from ..spatial_mcp_adapter import ToolContext
 from ..utils import validate_obs_column
 from ..utils.adata_utils import (
+    annotation_candidate,
     build_log_normalized_view,
     check_is_integer_counts,
     get_raw_data_source,
@@ -177,7 +178,7 @@ async def differential_expression(
 
         # Publish only after the statistical workspace has completed. The
         # managed dataset remains read-only until metadata and export succeed.
-        result_adata = adata.copy()
+        result_adata = annotation_candidate(adata)
         result_adata.uns["rank_genes_groups"] = adata_filtered.uns["rank_genes_groups"]
 
         # Per-run copy for provenance (shared key kept for viz)
@@ -331,7 +332,8 @@ async def differential_expression(
 
     # Calculate fold change from expression data
     # Prefer raw counts for unbiased FC; fall back to normalized data with warning
-    raw_result = get_raw_data_source(adata, prefer_complete_genes=True)
+    # Read-only: library sizes and column slices, never written in place.
+    raw_result = get_raw_data_source(adata, prefer_complete_genes=True, copy_raw=False)
     if not getattr(raw_result, "is_integer_counts", True):
         await ctx.warning(
             f"Using {raw_result.source} (not raw counts) for fold change "
@@ -451,7 +453,7 @@ async def differential_expression(
 
     # Publish onto a fresh candidate only after the statistical computation
     # and fold-change validation have completed.
-    result_adata = adata.copy()
+    result_adata = annotation_candidate(adata)
     result_adata.uns["rank_genes_groups"] = temp_adata.uns["rank_genes_groups"]
 
     # Per-run copy for provenance (shared key kept for viz)
@@ -747,7 +749,7 @@ async def _run_pydeseq2(
     # Use parametric uns key so multiple pydeseq2 comparisons coexist.
     analysis_key = _build_de_key("pydeseq2", group1, group2)
     uns_results_key = f"pydeseq2_results_{group1}_vs_{group2}"
-    result_adata = adata.copy()
+    result_adata = annotation_candidate(adata)
     result_adata.uns[uns_results_key] = results_df.copy()
 
     # Store metadata for scientific provenance tracking

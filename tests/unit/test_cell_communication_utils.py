@@ -499,7 +499,7 @@ async def test_validate_ccc_params_cellphonedb_warns_low_gene_and_cell_counts(
     monkeypatch.setattr(
         ccc,
         "get_raw_data_source",
-        lambda _adata, prefer_complete_genes=True: type(
+        lambda _adata, prefer_complete_genes=True, copy_raw=True: type(
             "Raw", (), {"var_names": list(range(300))}
         )(),
     )

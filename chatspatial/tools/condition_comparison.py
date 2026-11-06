@@ -23,6 +23,7 @@ from ..models.data import ConditionComparisonParameters
 from ..spatial_mcp_adapter import ToolContext
 from ..utils import validate_obs_column
 from ..utils.adata_utils import (
+    annotation_candidate,
     get_raw_data_source,
     shallow_copy_adata,
     store_analysis_metadata,
@@ -131,8 +132,12 @@ async def compare_conditions(
 
     # Get raw counts (required for DESeq2)
     # require_integer_counts=True raises DataError if no integer counts found
+    # Read-only: pseudobulk sums slice it and never write in place.
     raw_result = get_raw_data_source(
-        adata_filtered, prefer_complete_genes=True, require_integer_counts=True
+        adata_filtered,
+        prefer_complete_genes=True,
+        require_integer_counts=True,
+        copy_raw=False,
     )
     raw_X, var_names = raw_result.X, raw_result.var_names
 
@@ -191,7 +196,7 @@ async def compare_conditions(
     # Publish the completed comparison onto a fresh candidate. Pseudobulk
     # computation remains read-only, and metadata/export failures cannot leave
     # half-written summary and gene-level tables in the managed dataset.
-    result_adata = adata.copy()
+    result_adata = annotation_candidate(adata)
     result_adata.uns[results_key] = {
         "comparison": result.comparison,
         "method": result.method,

@@ -708,7 +708,10 @@ async def _validate_ccc_params(
     elif params.method == "cellphonedb":
         validate_obs_column(adata, params.cell_type_key, "Cell type")
         _reject_pipe_in_labels(adata, params)
-        raw_result = get_raw_data_source(adata, prefer_complete_genes=True)
+        # Only the gene count is read; the matrix is not copied.
+        raw_result = get_raw_data_source(
+            adata, prefer_complete_genes=True, copy_raw=False
+        )
         if len(raw_result.var_names) < 5000:
             await ctx.warning(
                 f"Gene count ({len(raw_result.var_names)}) is relatively low. "
