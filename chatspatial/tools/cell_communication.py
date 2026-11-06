@@ -830,6 +830,11 @@ async def _analyze_communication_liana(
         CCCStorage with unified results structure
     """
     li = require("liana", ctx, feature="LIANA+ cell communication analysis")
+    from ..utils.gene_annotations import ENSEMBL_NAMES_HINT, looks_like_ensembl_ids
+
+    ensembl_names = looks_like_ensembl_ids(adata.var_names)
+    if ensembl_names:
+        await ctx.warning(f"LIANA+ resources list gene symbols. {ENSEMBL_NAMES_HINT}")
 
     connectivity_key = "spatial_connectivities"
     try:
@@ -879,7 +884,8 @@ async def _analyze_communication_liana(
     except ChatSpatialError:
         raise
     except Exception as e:
-        raise ProcessingError(f"LIANA+ analysis failed: {e}") from e
+        hint = f" {ENSEMBL_NAMES_HINT}" if ensembl_names else ""
+        raise ProcessingError(f"LIANA+ analysis failed: {e}{hint}") from e
     finally:
         adata.obsp.pop(_LIANA_CONNECTIVITY_KEY, None)
 

@@ -178,12 +178,17 @@ async def _filter_and_subsample(
             adata = adata[~high_mito_mask].copy()
             qc_metrics["n_spots_filtered_mito"] = n_high_mito
     elif params.filter_mito_pct is not None:
+        from ..utils.gene_annotations import ENSEMBL_NAMES_HINT, looks_like_ensembl_ids
+
+        ensembl_hint = (
+            f" {ENSEMBL_NAMES_HINT}" if looks_like_ensembl_ids(adata.var_names) else ""
+        )
         await ctx.warning(
             "Mitochondrial filtering requested but mitochondrial QC is unavailable. "
             "Filtering was skipped; an unidentified gene set does not mean 0% "
             "mitochondrial expression. Supply a boolean adata.var['mt'] annotation "
             "for non-standard identifiers, or disable filter_mito_pct for panels "
-            "that do not measure mitochondrial genes."
+            f"that do not measure mitochondrial genes.{ensembl_hint}"
         )
 
     if adata.n_obs == 0 or adata.n_vars == 0:

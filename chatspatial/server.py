@@ -150,12 +150,14 @@ async def load_data(
         top_highly_variable_genes=dataset_info.get("top_highly_variable_genes"),
         top_expressed_genes=dataset_info.get("top_expressed_genes"),
     )
+    for note in dataset_info.get("warnings", []):
+        await ctx.warning(note)
     await ctx.info(
         f"Successfully loaded {dataset_info['type']} data with "
         f"{dataset_info['n_cells']} cells and {dataset_info['n_genes']} genes"
     )
     await data_manager.publish_dataset(data_id, dataset_info)
-    return result
+    return ctx.finalize(result)
 
 
 @mcp.tool(

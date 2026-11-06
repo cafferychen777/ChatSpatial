@@ -68,6 +68,11 @@ class SpatialDataset(FiniteModel):
     # Gene expression profiles
     top_highly_variable_genes: Optional[list[str]] = None
     top_expressed_genes: Optional[list[str]] = None
+    warnings: list[str] = Field(
+        default_factory=list,
+        description="Changes made while loading, such as gene-name conversion.",
+        exclude_if=lambda value: not value,
+    )
 
 
 class PreprocessingParameters(StrictParameters):

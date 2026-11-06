@@ -37,6 +37,10 @@ from .exceptions import (
     ParameterError,
     ProcessingError,
 )
+from .gene_annotations import (
+    ENSEMBL_NAMES_HINT,
+    looks_like_ensembl_ids,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -378,6 +382,134 @@ def _load_xenium_data(data_path: str, scanpy: Any) -> Any:
         ) from exc
 
 
+# var columns that hold gene symbols, in order of preference. scanpy's 10x
+# readers use gene_symbols; CELLxGENE uses feature_name.
+_GENE_SYMBOL_COLUMNS = (
+    "gene_symbols",
+    "gene_symbol",
+    "feature_name",
+    "gene_name",
+    "gene_names",
+    "symbol",
+    "symbols",
+    "Symbol",
+    "SYMBOL",
+)
+
+
+def _symbol_values(var: Any) -> tuple[Optional[str], Any]:
+    """Return the first var column that holds gene symbols, and its values."""
+    for column in _GENE_SYMBOL_COLUMNS:
+        if column not in var.columns:
+            continue
+        values = var[column]
+        text = values.astype(object).where(values.notna(), None)
+        usable = [v is not None and str(v).strip() != "" for v in text]
+        symbols = [str(v) for v, ok in zip(text, usable, strict=True) if ok]
+        if not symbols:
+            continue
+        # A column of Ensembl IDs is not a symbol column.
+        if looks_like_ensembl_ids(symbols):
+            continue
+        return column, text
+    return None, None
+
+
+def _symbol_names(ids: Any, symbols: Any) -> Any:
+    """Symbols as unique names; a gene without a symbol keeps its ID."""
+    import pandas as pd
+    from anndata.utils import make_index_unique
+
+    names = [
+        str(symbol) if symbol is not None and str(symbol).strip() else str(gene_id)
+        for gene_id, symbol in zip(ids, symbols, strict=True)
+    ]
+    return make_index_unique(pd.Index(names))
+
+
+def _promote_gene_symbols(adata: Any) -> Optional[str]:
+    """Use gene symbols as var_names when the loaded names are Ensembl IDs.
+
+    Gene-name rules downstream (MT- mitochondrial genes, ligand-receptor
+    resources, gene sets) match symbols. The IDs are kept in
+    ``var['gene_ids']``, the convention of scanpy's 10x readers (or in
+    ``var['ensembl_ids']`` when a different ``gene_ids`` column exists).
+    ``adata.raw`` is renamed consistently. Returns a message describing what
+    happened, or None when the names were not Ensembl IDs.
+    """
+    import pandas as pd
+
+    ids = adata.var_names.astype(str)
+    if not looks_like_ensembl_ids(ids):
+        return None
+
+    raw_ids = None
+    raw_column, raw_symbols = None, None
+    if adata.raw is not None:
+        raw_ids = adata.raw.var_names.astype(str)
+        if looks_like_ensembl_ids(raw_ids):
+            raw_column, raw_symbols = _symbol_values(adata.raw.var)
+        else:
+            raw_ids = None
+
+    column, symbols = _symbol_values(adata.var)
+    if column is None and raw_column is None:
+        return (
+            "var_names are Ensembl IDs and var has no gene-symbol column "
+            f"({', '.join(_GENE_SYMBOL_COLUMNS)}). {ENSEMBL_NAMES_HINT}"
+        )
+
+    # One mapping from ID to unique name for X and raw, so the active genes
+    # keep the names of their raw counterparts. raw holds the complete gene
+    # set when present, so its symbols decide the de-duplication.
+    if raw_column is not None:
+        mapping = dict(zip(raw_ids, _symbol_names(raw_ids, raw_symbols), strict=True))
+        source = f"raw.var['{raw_column}']"
+        missing = [gene_id for gene_id in ids if gene_id not in mapping]
+        if missing:
+            if column is None:
+                extra_names = list(missing)
+            else:
+                lookup = dict(zip(ids, symbols, strict=True))
+                extra_names = [
+                    str(lookup[g]) if lookup[g] is not None else g for g in missing
+                ]
+            taken = set(mapping.values())
+            for gene_id, name in zip(missing, extra_names, strict=True):
+                candidate, suffix = name, 1
+                while candidate in taken:
+                    candidate, suffix = f"{name}-{suffix}", suffix + 1
+                mapping[gene_id] = candidate
+                taken.add(candidate)
+    else:
+        mapping = dict(zip(ids, _symbol_names(ids, symbols), strict=True))
+        source = f"var['{column}']"
+
+    id_column = "gene_ids"
+    if (
+        id_column in adata.var.columns
+        and not (adata.var[id_column].astype(str).to_numpy() == ids.to_numpy()).all()
+    ):
+        id_column = "ensembl_ids"
+    adata.var[id_column] = ids.to_numpy()
+    adata.var_names = pd.Index([mapping[gene_id] for gene_id in ids])
+    if raw_ids is not None:
+        adata.raw.var[id_column] = raw_ids.to_numpy()
+        adata.raw.var.index = pd.Index(
+            [mapping.get(gene_id, gene_id) for gene_id in raw_ids]
+        )
+
+    n_without_symbol = int(
+        sum(name == gene_id for name, gene_id in zip(adata.var_names, ids))
+    )
+    return (
+        "var_names were Ensembl IDs; they are now the gene symbols from "
+        f"{source} (duplicates made unique), and the IDs are kept in "
+        f"var['{id_column}']. {n_without_symbol} genes without a symbol keep "
+        "their ID."
+    )
+
+
 def _ensure_raw_count_sources(adata: Any) -> None:
     """Populate raw/count containers only when integer counts are proven."""
     import anndata as ad
@@ -440,6 +572,9 @@ def _finalize_loaded_data(
     n_cells, n_genes = adata.n_obs, adata.n_vars
     spatial_coordinates_available = get_spatial_key(adata) is not None
     tissue_image_available = has_tissue_image(adata)
+    gene_name_note = _promote_gene_symbols(adata)
+    if gene_name_note:
+        logger.warning(gene_name_note)
     ensure_unique_var_names(adata)
     _ensure_raw_count_sources(adata)
     # Record the platform on the object itself: downstream tools need to know
@@ -454,6 +589,7 @@ def _finalize_loaded_data(
         "n_genes": n_genes,
         "spatial_coordinates_available": spatial_coordinates_available,
         "tissue_image_available": tissue_image_available,
+        "warnings": [gene_name_note] if gene_name_note else [],
         **get_adata_profile(adata),
     }
 
