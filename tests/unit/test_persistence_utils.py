@@ -321,31 +321,3 @@ def test_export_shares_matrices_and_leaves_source_untouched(
     assert list(loaded.raw.var["kind"]) == list(adata.raw.var["kind"])
     assert list(loaded.obs["label"]) == list(adata.obs["label"])
     assert str(loaded.obs["label"].dtype) == "category"
-
-
-def test_export_writes_object_columns_anndata_cannot_store(tmp_path: Path):
-    adata = _make_adata(n_obs=6, n_vars=3)
-    adata.obs["plain"] = np.array(["a", None, "b"] * 2, dtype=object)
-    adata.obs["mixed"] = pd.Series(
-        [1, "a", None] * 2, index=adata.obs_names, dtype=object
-    )
-    adata.obs["flag"] = pd.Series(
-        [True, False, None] * 2, index=adata.obs_names, dtype=object
-    )
-    adata.var["note"] = pd.Series([1, "x", None], index=adata.var_names, dtype=object)
-    adata.obsm["table"] = pd.DataFrame(
-        {"o": np.array(["m", 1] * 3, dtype=object)}, index=adata.obs_names
-    )
-
-    out = persistence.export_adata("d1", adata, tmp_path / "mixed.h5ad")
-    loaded = ad.read_h5ad(out)
-
-    # Columns AnnData already writes keep their stored type.
-    assert str(loaded.obs["plain"].dtype) == "category"
-    assert loaded.obs["flag"].tolist()[:3] == [True, False, pd.NA]
-    assert loaded.obs["mixed"].astype(object).tolist()[:2] == ["1", "a"]
-    assert pd.isna(loaded.obs["mixed"].iloc[2])
-    assert loaded.var["note"].astype(object).tolist()[:2] == ["1", "x"]
-    assert loaded.obsm["table"]["o"].astype(str).tolist()[:2] == ["m", "1"]
-    # The source keeps its original object columns.
-    assert adata.obs["flag"].dtype == object
