@@ -132,6 +132,41 @@ def prepare_gam_model_for_visualization(
     return model, lineage_names
 
 
+def _spatial_similarity_kernel(coords: Any) -> Any:
+    """Dense spatial similarity ``exp(-d / mean(d))`` as a CSR matrix.
+
+    Every pair of cells has a nonzero similarity, so the matrix is n x n and
+    dominates the memory of a CellRank run. It is built in one float64 buffer:
+    the distances are scaled and exponentiated in place (``d / -m`` equals
+    ``-d / m`` exactly in IEEE arithmetic) and that buffer becomes the CSR
+    data array, instead of allocating the negated, divided and exponentiated
+    copies and then a CSR conversion through COO indices.
+
+    Returns None when the coordinates are degenerate (mean distance ~ 0).
+    """
+    from scipy.sparse import csr_matrix
+    from scipy.spatial.distance import pdist, squareform
+
+    similarity = squareform(pdist(coords))
+    dist_mean = similarity.mean()
+    if dist_mean < 1e-10:
+        return None
+    np.divide(similarity, -dist_mean, out=similarity)
+    np.exp(similarity, out=similarity)
+
+    n_cells = similarity.shape[0]
+    if not similarity.all():
+        # Underflow to exactly zero only happens for extreme outliers; let
+        # SciPy drop those entries as it always did.
+        return csr_matrix(similarity)
+    index_dtype = np.int32 if n_cells * n_cells < np.iinfo(np.int32).max else np.int64
+    indices = np.tile(np.arange(n_cells, dtype=index_dtype), n_cells)
+    indptr = np.arange(0, n_cells * n_cells + 1, n_cells, dtype=index_dtype)
+    return csr_matrix(
+        (similarity.reshape(-1), indices, indptr), shape=(n_cells, n_cells)
+    )
+
+
 def infer_spatial_trajectory_cellrank(
     adata: "ad.AnnData",
     spatial_weight: float = 0.5,
@@ -160,8 +195,6 @@ def infer_spatial_trajectory_cellrank(
         ProcessingError: If CellRank computation fails.
     """
     cr = require("cellrank", feature="CellRank trajectory inference")
-    from scipy.sparse import csr_matrix
-    from scipy.spatial.distance import pdist, squareform
 
     # Check if spatial data is available
     spatial_key = get_spatial_key(adata)
@@ -193,10 +226,8 @@ def infer_spatial_trajectory_cellrank(
     vk_weight, ck_weight = kernel_weights
 
     if has_spatial and spatial_weight > 0:
-        spatial_coords = adata.obsm[spatial_key]
-        spatial_dist = squareform(pdist(spatial_coords))
-        dist_mean = spatial_dist.mean()
-        if dist_mean < 1e-10:
+        spatial_kernel = _spatial_similarity_kernel(adata.obsm[spatial_key])
+        if spatial_kernel is None:
             logging.getLogger(__name__).warning(
                 "Spatial coordinates are nearly identical; disabling spatial kernel."
             )
@@ -204,9 +235,6 @@ def infer_spatial_trajectory_cellrank(
             spatial_weight = 0.0
             combined_kernel = vk_weight * vk + ck_weight * ck
         else:
-            spatial_sim = np.exp(-spatial_dist / dist_mean)
-            spatial_kernel = csr_matrix(spatial_sim)
-
             sk = cr.kernels.PrecomputedKernel(spatial_kernel, adata_for_cellrank)
             sk.compute_transition_matrix()
 

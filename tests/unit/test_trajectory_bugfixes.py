@@ -185,3 +185,28 @@ class TestDPTAutoRoot:
 
         assert adata.uns["iroot"] == 0
         assert adata.uns[TRAJECTORY_ROOT_KEY] == adata.obs_names[0]
+
+
+def test_spatial_similarity_kernel_matches_the_dense_formula():
+    from scipy.sparse import csr_matrix
+    from scipy.spatial.distance import pdist, squareform
+
+    from chatspatial.tools.trajectory import _spatial_similarity_kernel
+
+    coords = np.random.default_rng(0).random((60, 2)) * 500
+    distances = squareform(pdist(coords))
+    expected = csr_matrix(np.exp(-distances / distances.mean()))
+
+    kernel = _spatial_similarity_kernel(coords)
+
+    assert kernel.shape == expected.shape
+    np.testing.assert_array_equal(kernel.indptr, expected.indptr)
+    np.testing.assert_array_equal(kernel.indices, expected.indices)
+    np.testing.assert_array_equal(kernel.data, expected.data)
+    assert kernel.has_canonical_format
+
+
+def test_spatial_similarity_kernel_rejects_degenerate_coordinates():
+    from chatspatial.tools.trajectory import _spatial_similarity_kernel
+
+    assert _spatial_similarity_kernel(np.ones((5, 2))) is None
