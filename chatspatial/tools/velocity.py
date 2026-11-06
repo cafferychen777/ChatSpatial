@@ -112,8 +112,14 @@ _VELOCITY_RESULT_UNS = (
     "velocity_params",
     "recover_dynamics",
 )
-# Genes that carry scVelo moments (the filtered, variable genes the workspace
-# kept). Moment layers are NaN on every other gene.
+# Per-gene scVelo outputs are stored compactly, over the genes that carry
+# moments only: obsm['scvelo_<layer>'] is n_obs x n_moment_genes, its
+# columns are uns['scvelo_moment_genes'], and var['velocity_moment_genes']
+# marks the same genes. scvelo_moment_view() turns them back into layers.
+# (obsm 'velocity_<basis>' is scVelo's embedding-velocity namespace, hence the
+# scvelo_ prefix.)
+SCVELO_OBSM_PREFIX = "scvelo_"
+SCVELO_MOMENT_GENE_NAMES_KEY = "scvelo_moment_genes"
 VELOCITY_MOMENT_GENES_KEY = "velocity_moment_genes"
 # The neighbour graph scVelo averaged moments over, kept apart from the
 # dataset's own graph so CellRank can reuse it without replacing that graph.
@@ -122,31 +128,80 @@ VELOCITY_CONNECTIVITIES_KEY = "velocity_connectivities"
 VELOCITY_DISTANCES_KEY = "velocity_distances"
 
 
+def has_compact_scvelo_results(adata: "ad.AnnData") -> bool:
+    """Whether ``adata`` holds compactly stored scVelo moments."""
+    return (
+        SCVELO_MOMENT_GENE_NAMES_KEY in adata.uns
+        and f"{SCVELO_OBSM_PREFIX}Ms" in adata.obsm
+        and f"{SCVELO_OBSM_PREFIX}Mu" in adata.obsm
+    )
+
+
+def has_scvelo_moments(adata: "ad.AnnData") -> bool:
+    """Ms/Mu moments are available, as layers or compactly stored."""
+    return ("Ms" in adata.layers and "Mu" in adata.layers) or (
+        has_compact_scvelo_results(adata)
+    )
+
+
+def scvelo_moment_view(adata: "ad.AnnData") -> "ad.AnnData":
+    """The moment genes as an AnnData with scVelo's layers attached.
+
+    scVelo plots and CellRank's VelocityKernel read velocity, Ms and Mu as
+    layers. They are rebuilt here from the compact obsm arrays on a new object
+    restricted to the moment genes; obs, var and uns are its own, embeddings,
+    graphs and the velocity graph are shared. Returns ``adata`` itself when
+    nothing is stored compactly.
+    """
+    import anndata as ad
+
+    if not has_compact_scvelo_results(adata):
+        return adata
+    genes = pd.Index(list(map(str, adata.uns[SCVELO_MOMENT_GENE_NAMES_KEY])))
+    positions = adata.var_names.get_indexer(genes)
+    if np.any(positions < 0):
+        raise DataCompatibilityError(
+            "Stored scVelo moment genes are no longer in the dataset; re-run "
+            "analyze_velocity_data."
+        )
+    layers = {}
+    for key in ("spliced", "unspliced"):
+        if key in adata.layers:
+            layers[key] = adata.layers[key][:, positions]
+    for key in _VELOCITY_RESULT_LAYERS:
+        stored = adata.obsm.get(f"{SCVELO_OBSM_PREFIX}{key}")
+        if stored is not None:
+            layers[key] = np.asarray(stored)
+    view = ad.AnnData(
+        X=adata.X[:, positions] if adata.X is not None else None,
+        obs=adata.obs.copy(),
+        var=adata.var.iloc[positions].copy(),
+        uns=dict(adata.uns),
+        obsm={
+            key: value
+            for key, value in adata.obsm.items()
+            if not key.startswith(SCVELO_OBSM_PREFIX)
+        },
+        obsp=dict(adata.obsp),
+        layers=layers,
+    )
+    return view
+
+
 def _velocity_workspace(adata: "ad.AnnData") -> "ad.AnnData":
     """Working copy that scVelo may filter, normalize and re-graph freely.
 
     It owns obs, var and uns, and its own spliced/unspliced when moments must
     be computed (scVelo normalizes them in place; X is replaced by a copy of
     the counts before normalizing). Every other matrix is shared.
-    When ``adata`` holds moments from an earlier run, the workspace is
-    restricted to the genes that carry them and uses that run's neighbour
-    graph, exactly the state the earlier run left scVelo in.
+    When ``adata`` holds moments from an earlier run, the workspace is the
+    moment-gene view with that run's neighbour graph, exactly the state the
+    earlier run left scVelo in.
     """
     from ..utils.adata_utils import shallow_copy_adata
 
-    work = shallow_copy_adata(adata)
-    for key in adata.obsp:
-        work.obsp[key] = adata.obsp[key]
-    if not ("Ms" in adata.layers and "Mu" in adata.layers):
-        # Preprocessing will normalize these in place.
-        for key in ("spliced", "unspliced"):
-            work.layers[key] = _copy_matrix_data(adata.layers[key])
-
-    if VELOCITY_MOMENT_GENES_KEY in adata.var.columns:
-        moment_genes = adata.var[VELOCITY_MOMENT_GENES_KEY].fillna(False)
-        moment_genes = moment_genes.astype(bool).to_numpy()
-        if moment_genes.any() and not moment_genes.all():
-            work._inplace_subset_var(moment_genes)
+    if has_compact_scvelo_results(adata):
+        work = scvelo_moment_view(adata)
         neighbors = adata.uns.get(VELOCITY_NEIGHBORS_KEY)
         if (
             isinstance(neighbors, dict)
@@ -160,6 +215,15 @@ def _velocity_workspace(adata: "ad.AnnData") -> "ad.AnnData":
                 "connectivities_key": "connectivities",
                 "distances_key": "distances",
             }
+        return work
+
+    work = shallow_copy_adata(adata)
+    for key in adata.obsp:
+        work.obsp[key] = adata.obsp[key]
+    if not ("Ms" in adata.layers and "Mu" in adata.layers):
+        # Preprocessing will normalize these in place.
+        for key in ("spliced", "unspliced"):
+            work.layers[key] = _copy_matrix_data(adata.layers[key])
     return work
 
 
@@ -168,35 +232,28 @@ def _transfer_velocity_results(
 ) -> None:
     """Copy scVelo's outputs from the workspace onto the managed dataset.
 
-    Layers are aligned to the dataset's genes: genes outside the workspace
-    (filtered out or not variable) get NaN, never a value scVelo did not
-    compute. var columns are reindexed the same way, with velocity gene flags
-    False outside the workspace.
+    Per-gene matrices are stored compactly over the workspace genes (see
+    SCVELO_OBSM_PREFIX), so no value is invented for genes scVelo filtered
+    out and no n_obs x n_vars array is allocated. var columns are reindexed
+    to the dataset's genes, with velocity gene flags False outside the
+    workspace.
     """
     from ..utils.adata_utils import to_dense
 
     positions = target.var_names.get_indexer(work.var_names)
     if np.any(positions < 0):
         raise ProcessingError("scVelo returned genes that are not in the dataset.")
-    same_genes = len(positions) == target.n_vars and np.array_equal(
-        positions, np.arange(target.n_vars)
-    )
 
     for key in _VELOCITY_RESULT_LAYERS:
-        if key not in work.layers:
-            continue
-        values = work.layers[key]
-        if same_genes:
-            target.layers[key] = values
-            continue
-        dense = to_dense(values)
-        dtype = dense.dtype if np.issubdtype(dense.dtype, np.floating) else np.float32
-        full = np.full((target.n_obs, target.n_vars), np.nan, dtype=dtype)
-        full[:, positions] = dense
-        target.layers[key] = full
+        target.obsm.pop(f"{SCVELO_OBSM_PREFIX}{key}", None)
+        if key in work.layers:
+            target.obsm[f"{SCVELO_OBSM_PREFIX}{key}"] = to_dense(work.layers[key])
+    target.uns[SCVELO_MOMENT_GENE_NAMES_KEY] = list(map(str, work.var_names))
 
     for column in work.var.columns:
         if not (column.startswith("velocity") or column.startswith("fit_")):
+            continue
+        if column == VELOCITY_MOMENT_GENES_KEY:
             continue
         series = work.var[column].reindex(target.var_names)
         if pd.api.types.is_bool_dtype(work.var[column].dtype):
@@ -210,9 +267,6 @@ def _transfer_velocity_results(
     for key in work.obsp:
         if key.startswith("velocity_graph"):
             target.obsp[key] = work.obsp[key]
-    for key in work.obsm:
-        if key.startswith("velocity_"):
-            target.obsm[key] = work.obsm[key]
     for column in work.obs.columns:
         if column.startswith("velocity") or column == "latent_time":
             target.obs[column] = work.obs[column].to_numpy()
@@ -895,7 +949,7 @@ async def analyze_rna_velocity(
     if params.method == "scvelo":
         scv = require("scvelo", ctx, feature="scVelo RNA velocity analysis")
         ignored = sorted(_VELOCITY_PREPROCESSING_FIELDS & params.model_fields_set)
-        if ignored and "Ms" in adata.layers and "Mu" in adata.layers:
+        if ignored and has_scvelo_moments(adata):
             await ctx.warning(
                 "The dataset already holds Ms/Mu moments, so scVelo reused them "
                 f"and {', '.join(ignored)} had no effect. Reload the data "

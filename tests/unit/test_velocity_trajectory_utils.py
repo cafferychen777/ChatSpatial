@@ -2422,17 +2422,21 @@ async def test_scvelo_leaves_dataset_genes_x_and_neighbors_untouched(monkeypatch
 
     moment_genes = out.var[vel.VELOCITY_MOMENT_GENES_KEY].to_numpy()
     assert moment_genes.sum() == 10
-    velocity = out.layers["velocity"]
-    assert velocity.shape == out.shape
-    assert np.isnan(velocity[:, ~moment_genes]).all()
-    assert np.isfinite(velocity[:, moment_genes]).all()
-    # Values on the kept genes are exactly the workspace's: Mu - 0.3 Ms of
-    # the normalized (halved) spliced/unspliced counts.
+    # Stored compactly over the 10 moment genes, not as n_obs x n_vars layers.
+    assert not {"velocity", "Ms", "Mu"} & set(out.layers)
+    assert out.obsm["scvelo_velocity"].shape == (out.n_obs, 10)
+    assert out.uns["scvelo_moment_genes"] == list(out.var_names[moment_genes])
+
+    view = vel.scvelo_moment_view(out)
+    assert list(view.var_names) == list(out.var_names[moment_genes])
+    velocity = view.layers["velocity"]
+    # Values are exactly the workspace's: Mu - 0.3 Ms of the normalized
+    # (halved) spliced/unspliced counts.
     expected = (
         out.layers["unspliced"].toarray()[:, moment_genes] / 2
         - 0.3 * out.layers["spliced"].toarray()[:, moment_genes] / 2
     )
-    np.testing.assert_allclose(velocity[:, moment_genes], expected, rtol=1e-6)
+    np.testing.assert_allclose(velocity, expected, rtol=1e-6)
     assert out.var["velocity_genes"].dtype == bool
     assert out.var["velocity_genes"].sum() == 4
     assert "velocity_graph" in out.uns
@@ -2444,7 +2448,41 @@ async def test_scvelo_leaves_dataset_genes_x_and_neighbors_untouched(monkeypatch
         "d", ctx2, vel.RNAVelocityParameters(method="scvelo")
     )
     again = ctx2._adata
-    np.testing.assert_array_equal(
-        again.layers["velocity"][:, moment_genes], velocity[:, moment_genes]
-    )
+    np.testing.assert_array_equal(again.obsm["scvelo_velocity"], velocity)
     assert list(again.var_names) == before["var_names"]
+
+
+def test_cellrank_reads_compact_velocity_through_the_moment_view(
+    minimal_spatial_adata, monkeypatch: pytest.MonkeyPatch
+):
+    adata = minimal_spatial_adata.copy()
+    genes = list(adata.var_names[:3])
+    rng = np.random.default_rng(0)
+    for key in ("velocity", "Ms", "Mu"):
+        adata.obsm[f"scvelo_{key}"] = rng.random((adata.n_obs, 3)).astype(np.float32)
+    adata.uns["scvelo_moment_genes"] = genes
+    monkeypatch.setattr(traj, "get_spatial_key", lambda _a: None)
+    _install_fake_cellrank(
+        monkeypatch,
+        n_obs=adata.n_obs,
+        terminal_categories=["T0"],
+        fail_macrostates=False,
+    )
+    seen = {}
+    fake_cr = traj.require("cellrank")
+    base_kernel = fake_cr.kernels.VelocityKernel
+
+    class _RecordingKernel(base_kernel):
+        def __init__(self, data, *args, **kwargs):
+            seen["genes"] = list(data.var_names)
+            seen["velocity"] = np.asarray(data.layers["velocity"])
+            super().__init__(data, *args, **kwargs)
+
+    fake_cr.kernels.VelocityKernel = _RecordingKernel
+
+    traj.infer_spatial_trajectory_cellrank(adata, spatial_weight=0.0, n_states=3)
+
+    assert seen["genes"] == genes
+    np.testing.assert_array_equal(seen["velocity"], adata.obsm["scvelo_velocity"])
+    assert "pseudotime" in adata.obs and "fate_probabilities" in adata.obsm
+    assert "velocity" not in adata.layers

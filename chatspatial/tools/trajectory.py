@@ -276,8 +276,14 @@ def infer_spatial_trajectory_cellrank(
         vk = cr.kernels.VelocityKernel(adata_for_cellrank)
         vk.compute_transition_matrix()
         conn_kwargs: dict[str, str] = {}
+        moment_view_used = False
     else:
-        adata_for_cellrank = adata
+        # Velocity, Ms and Mu are stored compactly over the moment genes; the
+        # kernel reads them as layers of the moment-gene view.
+        from .velocity import scvelo_moment_view
+
+        adata_for_cellrank = scvelo_moment_view(adata)
+        moment_view_used = adata_for_cellrank is not adata
         # scVelo's moments and velocity graph were built on its own neighbour
         # graph, which the velocity step keeps under velocity_connectivities
         # (the dataset's graph is left as it was). The kernels use it, as they
@@ -455,9 +461,22 @@ def infer_spatial_trajectory_cellrank(
     ):
         adata.obsm["to_terminal_states"] = adata_for_cellrank.obsm["to_terminal_states"]
 
-    # Note: With optimized storage, velovi data is stored as individual arrays
-    # in uns (velovi_velocity, velovi_Ms, etc.) rather than a full adata copy.
-    # Results are already transferred to original adata above.
+    # CellRank also stores its own state (macrostate memberships, Schur
+    # vectors, colors, lineage keys) on the object it ran on. When that was a
+    # view, carry over whatever it added, as if it had run on the dataset.
+    if moment_view_used:
+        for key, value in adata_for_cellrank.uns.items():
+            if key not in adata.uns or adata.uns[key] is not value:
+                adata.uns[key] = value
+        for key, value in adata_for_cellrank.obsm.items():
+            if key not in adata.obsm or adata.obsm[key] is not value:
+                adata.obsm[key] = value
+        for column in adata_for_cellrank.obs.columns:
+            produced = adata_for_cellrank.obs[column]
+            if column not in adata.obs.columns or not adata.obs[column].equals(
+                produced
+            ):
+                adata.obs[column] = produced.values
 
     return adata
 

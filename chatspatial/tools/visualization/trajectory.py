@@ -251,9 +251,11 @@ async def _create_trajectory_pseudotime_plot(
             feature="RNA velocity stream visualization",
         )
 
+        from ..velocity import scvelo_moment_view
+
         # Note: scvelo uses 'color_map' not 'cmap', disable auto colorbar
         scv.pl.velocity_embedding_stream(
-            adata,
+            scvelo_moment_view(adata),
             basis=basis,
             color=pseudotime_key,
             color_map=params.colormap,

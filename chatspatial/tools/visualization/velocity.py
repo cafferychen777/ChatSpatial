@@ -86,6 +86,15 @@ async def create_rna_velocity_visualization(
     """
     subtype = params.subtype or "stream"
 
+    # scVelo plots read velocity, Ms and Mu as layers; they are stored
+    # compactly over the moment genes. Proportions needs every gene's
+    # spliced/unspliced counts and PAGA only the graphs, so they keep the
+    # full dataset.
+    if subtype in {"stream", "phase", "heatmap"}:
+        from ..velocity import scvelo_moment_view
+
+        adata = scvelo_moment_view(adata)
+
     if context:
         await context.info(f"Creating RNA velocity visualization (subtype: {subtype})")
 
