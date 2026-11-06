@@ -19,6 +19,7 @@ from ..utils.adata_utils import (
     store_analysis_metadata,
 )
 from ..utils.compute import (
+    LARGE_LEIDEN_N_OBS,
     ensure_diffmap,
     ensure_leiden,
     ensure_louvain,
@@ -46,7 +47,12 @@ class EmbeddingParameters(StrictParameters):
     )
     compute_umap: bool = Field(
         default=True,
-        description="Compute UMAP embedding (requires neighbors)",
+        description=(
+            "Compute UMAP embedding (requires neighbors). Visualization only: "
+            "the clustering, PCA, neighbour and spatial graphs never read it. "
+            "It runs single-threaded so a seed reproduces it, which takes tens "
+            "of minutes above ~100k cells; set False to skip it."
+        ),
     )
     compute_clustering: bool = Field(
         default=True,
@@ -93,6 +99,18 @@ class EmbeddingParameters(StrictParameters):
     clustering_method: Literal["leiden", "louvain"] = Field(
         default="leiden",
         description="Clustering algorithm",
+    )
+    leiden_flavor: Literal["leidenalg", "igraph"] = Field(
+        default="leidenalg",
+        description=(
+            "Leiden implementation (clustering_method='leiden' only). "
+            "'leidenalg' is scanpy's default call (directed graph, iterated to "
+            "convergence) and reproduces earlier results; above ~100k cells it "
+            "can run for an hour or more. 'igraph' uses scanpy's recommended "
+            "igraph settings (2 iterations, undirected graph), is much faster "
+            "and recommended above ~100k cells, but gives a different "
+            "partition than 'leidenalg'."
+        ),
     )
     clustering_resolution: float = Field(
         default=1.0,
@@ -148,6 +166,10 @@ class EmbeddingParameters(StrictParameters):
 
 
 _SPATIAL_OBSP_KEYS = ("spatial_connectivities", "spatial_distances")
+
+# Measured: default Leiden on Xenium breast (arseven, 8 CPUs) after default
+# preprocessing.
+_LEIDENALG_LARGE_EXAMPLE = " (over 60 minutes on 527,000 Xenium cells)"
 
 
 def _clear_requested_embeddings(
@@ -208,6 +230,32 @@ async def _set_aside_stale_clustering(
     )
 
 
+async def _warn_large_dataset_steps(
+    adata, params: EmbeddingParameters, ctx: ToolContext
+) -> None:
+    """Say ahead of time which steps will be slow on a very large dataset."""
+    if adata.n_obs <= LARGE_LEIDEN_N_OBS:
+        return
+    if params.compute_umap and "X_umap" not in adata.obsm:
+        await ctx.warning(
+            f"UMAP on {adata.n_obs:,} cells runs single-threaded so the seed "
+            "reproduces it and takes tens of minutes. It is for visualization "
+            "only: no clustering, graph or spatial result reads it. Set "
+            "compute_umap=False to skip it."
+        )
+    if (
+        params.compute_clustering
+        and params.clustering_method == "leiden"
+        and params.leiden_flavor == "leidenalg"
+        and params.clustering_key not in adata.obs
+    ):
+        await ctx.warning(
+            f"Leiden with leiden_flavor='leidenalg' on {adata.n_obs:,} cells "
+            f"may take an hour or more{_LEIDENALG_LARGE_EXAMPLE}. "
+            "leiden_flavor='igraph' is much faster, with a different partition."
+        )
+
+
 def _compute_clustering(
     adata,
     params: EmbeddingParameters,
@@ -220,15 +268,21 @@ def _compute_clustering(
         The number of clusters (None when no labels exist) and whether this
         call produced the labels rather than finding them already stored.
     """
-    ensure_cluster = (
-        ensure_leiden if params.clustering_method == "leiden" else ensure_louvain
-    )
-    created = ensure_cluster(
-        adata,
-        resolution=params.clustering_resolution,
-        key_added=params.clustering_key,
-        random_state=params.random_state,
-    )
+    if params.clustering_method == "leiden":
+        created = ensure_leiden(
+            adata,
+            resolution=params.clustering_resolution,
+            key_added=params.clustering_key,
+            random_state=params.random_state,
+            flavor=params.leiden_flavor,
+        )
+    else:
+        created = ensure_louvain(
+            adata,
+            resolution=params.clustering_resolution,
+            key_added=params.clustering_key,
+            random_state=params.random_state,
+        )
     if params.clustering_key not in adata.obs:
         skipped.append(f"{params.clustering_key} (missing; clustering not computed)")
         return None, False
@@ -320,6 +374,12 @@ def _store_embedding_metadata(
             "n_neighbors": actual_n_neighbors,
             "clustering_resolution": params.clustering_resolution,
             "clustering_key": params.clustering_key,
+            **(
+                {"leiden_flavor": params.leiden_flavor}
+                if params.clustering_method == "leiden"
+                and params.leiden_flavor != "leidenalg"
+                else {}
+            ),
         },
         results_keys={"obs": [params.clustering_key]},
         statistics={
@@ -434,6 +494,8 @@ async def compute_embeddings(
             )
         elif params.compute_neighbors:
             skipped.append("neighbors (already exists)")
+
+    await _warn_large_dataset_steps(adata, params, ctx)
 
     # 3. UMAP (requires neighbors)
     if params.compute_umap:

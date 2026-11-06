@@ -643,3 +643,91 @@ async def test_compute_embeddings_equals_the_deep_copy_result(
         np.testing.assert_array_equal(a.obsm[key], b.obsm[key])
     for key in a.obsp:
         assert (a.obsp[key] != b.obsp[key]).nnz == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flavor", ["leidenalg", "igraph"])
+async def test_leiden_flavor_reaches_scanpy(
+    monkeypatch: pytest.MonkeyPatch, flavor: str
+):
+    """leidenalg keeps scanpy's default call (no extra arguments); igraph uses
+    scanpy's recommended settings."""
+    import scanpy as sc
+
+    from chatspatial.utils import compute
+
+    calls: list[dict] = []
+    real = sc.tl.leiden
+
+    def _leiden(adata, **kwargs):
+        calls.append(kwargs)
+        return real(adata, **kwargs)
+
+    monkeypatch.setattr(compute.sc.tl, "leiden", _leiden)
+    monkeypatch.setattr(emb, "export_analysis_result", lambda *_a, **_k: [])
+    ctx = DummyCtx(_embedding_input())
+    params = emb.EmbeddingParameters(
+        compute_umap=False, compute_spatial_neighbors=False
+    )
+    if flavor == "igraph":
+        params = params.model_copy(update={"leiden_flavor": "igraph"})
+    await emb.compute_embeddings("d12", ctx, params)
+
+    expected = {"resolution", "key_added", "random_state"}
+    if flavor == "leidenalg":
+        assert set(calls[0]) == expected
+    else:
+        assert calls[0]["flavor"] == "igraph"
+        assert calls[0]["n_iterations"] == 2 and calls[0]["directed"] is False
+    metadata = ctx._adata.uns["embeddings_leiden_metadata"]["parameters"]
+    assert ("leiden_flavor" in metadata) == (flavor == "igraph")
+
+
+@pytest.mark.asyncio
+async def test_skipping_umap_changes_no_clustering(monkeypatch: pytest.MonkeyPatch):
+    """UMAP is visualization only: Leiden labels and the graph are the same
+    with and without it."""
+    monkeypatch.setattr(emb, "export_analysis_result", lambda *_a, **_k: [])
+    source = _embedding_input()
+    results = {}
+    for compute_umap in (True, False):
+        ctx = DummyCtx(source)
+        await emb.compute_embeddings(
+            "d13",
+            ctx,
+            emb.EmbeddingParameters(
+                compute_umap=compute_umap, compute_spatial_neighbors=False
+            ),
+        )
+        results[compute_umap] = ctx._adata
+    with_umap, without = results[True], results[False]
+    assert "X_umap" in with_umap.obsm and "X_umap" not in without.obsm
+    assert with_umap.obs["leiden"].equals(without.obs["leiden"])
+    assert (with_umap.obsp["connectivities"] != without.obsp["connectivities"]).nnz == 0
+
+
+@pytest.mark.asyncio
+async def test_large_datasets_are_warned_about_umap_and_leidenalg(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from chatspatial.utils import compute
+
+    monkeypatch.setattr(emb, "LARGE_LEIDEN_N_OBS", 100)
+    monkeypatch.setattr(compute, "LARGE_LEIDEN_N_OBS", 100)
+    monkeypatch.setattr(emb, "export_analysis_result", lambda *_a, **_k: [])
+    ctx = DummyCtx(_embedding_input())  # 400 cells > 100
+    await emb.compute_embeddings(
+        "d14", ctx, emb.EmbeddingParameters(compute_spatial_neighbors=False)
+    )
+    assert any("compute_umap=False" in w for w in ctx.warnings)
+    assert any("leiden_flavor='igraph'" in w for w in ctx.warnings)
+
+    quiet = DummyCtx(_embedding_input())
+    await emb.compute_embeddings(
+        "d15",
+        quiet,
+        emb.EmbeddingParameters(
+            compute_umap=False, leiden_flavor="igraph", compute_spatial_neighbors=False
+        ),
+    )
+    assert not any("leiden_flavor" in w or "UMAP" in w for w in quiet.warnings)

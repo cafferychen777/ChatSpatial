@@ -20,6 +20,7 @@ Usage:
 """
 
 import inspect
+import logging
 from typing import TYPE_CHECKING, Any, Literal, Optional
 
 import numpy as np
@@ -33,6 +34,7 @@ from .exceptions import DataError, DataNotFoundError
 if TYPE_CHECKING:
     import anndata as ad
 
+logger = logging.getLogger(__name__)
 
 # =============================================================================
 # Core Computation Functions
@@ -269,11 +271,37 @@ def ensure_umap(
     return True
 
 
+# Above this many observations scanpy's default Leiden (leidenalg, iterated to
+# convergence on the directed graph) runs for an hour or more.
+LARGE_LEIDEN_N_OBS = 100_000
+
+# scanpy's recommended settings for its igraph Leiden implementation.
+IGRAPH_LEIDEN_KWARGS: dict[str, Any] = {
+    "flavor": "igraph",
+    "n_iterations": 2,
+    "directed": False,
+}
+
+
+def leiden_kwargs(flavor: str) -> dict[str, Any]:
+    """Extra sc.tl.leiden arguments for ``flavor``.
+
+    "leidenalg" adds none, so the call stays scanpy's default; "igraph" uses
+    scanpy's recommended igraph settings, which partition differently.
+    """
+    if flavor == "leidenalg":
+        return {}
+    if flavor == "igraph":
+        return dict(IGRAPH_LEIDEN_KWARGS)
+    raise ValueError(f"Unknown Leiden flavor: {flavor!r}")
+
+
 def ensure_leiden(
     adata: "ad.AnnData",
     resolution: float = 1.0,
     key_added: str = "leiden",
     random_state: int = 0,
+    flavor: Literal["leidenalg", "igraph"] = "leidenalg",
 ) -> bool:
     """
     Ensure Leiden clustering is computed.
@@ -285,6 +313,9 @@ def ensure_leiden(
         resolution: Clustering resolution (higher = more clusters)
         key_added: Key for storing results in adata.obs
         random_state: Random seed
+        flavor: "leidenalg" (scanpy's default call) or "igraph" (scanpy's
+            recommended igraph settings, much faster on large graphs, with a
+            different partition)
 
     Returns:
         True if clustering was computed, False if already existed
@@ -294,11 +325,18 @@ def ensure_leiden(
 
     ensure_neighbors(adata)
 
+    if flavor == "leidenalg" and adata.n_obs > LARGE_LEIDEN_N_OBS:
+        logger.warning(
+            "Leiden (leidenalg) on %d observations may take an hour or more; "
+            "flavor='igraph' is much faster.",
+            adata.n_obs,
+        )
     sc.tl.leiden(
         adata,
         resolution=resolution,
         key_added=key_added,
         random_state=random_state,
+        **leiden_kwargs(flavor),
     )
 
     ensure_categorical(adata, key_added)
