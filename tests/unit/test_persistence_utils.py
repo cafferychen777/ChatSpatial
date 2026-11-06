@@ -349,3 +349,43 @@ def test_export_roundtrip_is_complete_and_leaves_source_unchanged(tmp_path: Path
         .astype(object)
         .where(loaded.uns["table"]["x"].notna(), None)
     ) == ["a", None, "3"]
+
+
+def test_export_writes_tuples_in_uns_as_lists(tmp_path: Path):
+    adata = _make_adata()
+    adata.uns["params"] = {"figsize": (4, 3), "nested": [(1, "a")]}
+
+    out = persistence.export_adata("d1", adata, tmp_path / "tuples.h5ad")
+    loaded = persistence.load_adata_from_active("d1", out)
+
+    assert list(loaded.uns["params"]["figsize"]) == [4, 3]
+    assert adata.uns["params"]["figsize"] == (4, 3)
+
+
+def test_export_converts_mixed_object_columns_on_the_copy_only(tmp_path: Path):
+    adata = _make_adata(n_obs=4)
+    adata.obs["mixed"] = pd.Series([1, "a", None, 2.5], index=adata.obs_names)
+    adata.obs["all_missing"] = pd.Series([None] * 4, index=adata.obs_names)
+    adata.obs["labels"] = pd.Series(["x", "y", "x", None], index=adata.obs_names)
+    adata.var["mixed_var"] = pd.Series(
+        ["g", 1, "h", 2, "i"], index=adata.var_names, dtype=object
+    )
+    obs_before = adata.obs.copy()
+    var_before = adata.var.copy()
+    notes: list[str] = []
+
+    out = persistence.export_adata("d1", adata, tmp_path / "mixed.h5ad", messages=notes)
+    loaded = persistence.load_adata_from_active("d1", out)
+
+    pd.testing.assert_frame_equal(adata.obs, obs_before)
+    pd.testing.assert_frame_equal(adata.var, var_before)
+    mixed = loaded.obs["mixed"]
+    assert list(mixed.iloc[[0, 1, 3]]) == ["1", "a", "2.5"]
+    assert pd.isna(mixed.iloc[2])
+    assert loaded.obs["all_missing"].isna().all()
+    assert list(loaded.obs["labels"].iloc[:3]) == ["x", "y", "x"]
+    assert list(loaded.var["mixed_var"]) == ["g", "1", "h", "2", "i"]
+    assert len(notes) == 2
+    assert "['mixed', 'all_missing']" in notes[0]
+    assert "labels" not in notes[0]
+    assert "['mixed_var']" in notes[1]

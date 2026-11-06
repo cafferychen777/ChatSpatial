@@ -813,6 +813,7 @@ async def export_data(
     Returns:
         Absolute path where data was exported
     """
+    from functools import partial
     from pathlib import Path as PathLib
 
     from .utils.async_utils import run_sync
@@ -828,9 +829,15 @@ async def export_data(
     # Writing a large h5ad takes seconds to minutes; run it off the event loop
     # so concurrent MCP calls on other datasets keep being served. The dataset
     # lock held by this call keeps the object unchanged meanwhile.
+    export_notes: list[str] = []
     export_path = await run_sync(
-        export_adata, data_id, adata, PathLib(path) if path else None
+        partial(export_adata, messages=export_notes),
+        data_id,
+        adata,
+        PathLib(path) if path else None,
     )
+    for note in export_notes:
+        await ctx.warning(note)
     absolute_path = export_path.resolve()
     await ctx.info(f"Dataset exported to: {absolute_path}")
     return ctx.finalize(f"Dataset '{data_id}' exported to: {absolute_path}")

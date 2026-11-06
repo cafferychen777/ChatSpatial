@@ -48,7 +48,7 @@ async def test_export_data_writes_off_the_event_loop(
     data_id = await reset_data_manager.create_dataset(_small_adata())
     target = tmp_path / "out.h5ad"
 
-    def slow_export(data_id, adata, path=None):
+    def slow_export(data_id, adata, path=None, **_kwargs):
         time.sleep(0.3)
         return target
 
@@ -94,3 +94,20 @@ async def test_reload_data_rejects_unknown_id_before_reading(
     with pytest.raises(DataNotFoundError):
         await server.reload_data("data_404", str(tmp_path / "x.h5ad"))
     assert calls == []
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_export_data_reports_converted_columns(reset_data_manager, tmp_path):
+    import pandas as pd
+
+    adata = _small_adata()
+    adata.obs["mixed"] = pd.Series([1, "a", None, 2], index=adata.obs_names)
+    data_id = await reset_data_manager.create_dataset(adata)
+
+    result = await server.export_data(data_id, str(tmp_path / "mixed.h5ad"))
+
+    assert "Warnings:" in result
+    assert "['mixed']" in result
+    stored = (await reset_data_manager.get_dataset(data_id))["adata"]
+    assert stored.obs["mixed"].dtype == object

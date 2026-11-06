@@ -154,7 +154,7 @@ async def test_export_data_does_not_emit_duplicate_error_status(
 
         return {"adata": FakeAdata()}
 
-    def fake_export_adata(data_id, adata, path):
+    def fake_export_adata(data_id, adata, path, **_kwargs):
         raise BoomError("boom")
 
     monkeypatch.setattr(data_manager, "get_dataset", fake_get_dataset)
