@@ -389,3 +389,104 @@ def test_export_converts_mixed_object_columns_on_the_copy_only(tmp_path: Path):
     assert "['mixed', 'all_missing']" in notes[0]
     assert "labels" not in notes[0]
     assert "['mixed_var']" in notes[1]
+
+
+# The two tests below come from audit2/dynviz (f4760cd, 4c61147), merged here.
+
+
+def _dynviz_rich_adata() -> ad.AnnData:
+    import scipy.sparse as sp
+
+    rng = np.random.default_rng(0)
+    adata = _make_adata(n_obs=12, n_vars=6)
+    adata.layers["counts"] = adata.X.copy()
+    adata.obs["label"] = np.array(["a", "b", "c"], dtype=object)[rng.integers(0, 3, 12)]
+    adata.obsm["X_pca"] = rng.random((12, 3))
+    adata.obsp["connectivities"] = sp.eye(12, format="csr")
+    adata.varm["PCs"] = rng.random((6, 3))
+    adata.uns["nested"] = {"table": pd.DataFrame({"o": ["1", None]})}
+    raw = ad.AnnData(rng.random((12, 8)).astype(np.float32))
+    raw.var_names = [f"raw_{i}" for i in range(8)]
+    raw.var["kind"] = np.array(["x", "y"], dtype=object)[rng.integers(0, 2, 8)]
+    adata.raw = raw
+    return adata
+
+
+def test_export_shares_matrices_and_leaves_source_untouched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    adata = _dynviz_rich_adata()
+
+    def _no_full_copy(self, *args, **kwargs):
+        raise AssertionError("export must not deep-copy the dataset")
+
+    monkeypatch.setattr(ad.AnnData, "copy", _no_full_copy)
+    out = persistence.export_adata("d1", adata, tmp_path / "rich.h5ad")
+    monkeypatch.undo()
+
+    # Writing turns string columns into categoricals; that stays on the copy.
+    assert adata.obs["label"].dtype == object
+    assert adata.raw.var["kind"].dtype == object
+    assert isinstance(adata.uns["nested"]["table"], pd.DataFrame)
+
+    loaded = ad.read_h5ad(out)
+    np.testing.assert_array_equal(loaded.X, adata.X)
+    np.testing.assert_array_equal(loaded.layers["counts"], adata.layers["counts"])
+    np.testing.assert_array_equal(loaded.obsm["X_pca"], adata.obsm["X_pca"])
+    np.testing.assert_array_equal(loaded.varm["PCs"], adata.varm["PCs"])
+    assert (loaded.obsp["connectivities"] != adata.obsp["connectivities"]).nnz == 0
+    np.testing.assert_array_equal(loaded.raw.X, adata.raw.X)
+    assert list(loaded.raw.var["kind"]) == list(adata.raw.var["kind"])
+    assert list(loaded.obs["label"]) == list(adata.obs["label"])
+    assert str(loaded.obs["label"].dtype) == "category"
+
+
+def test_export_reads_back_equal_to_the_full_copy_route(tmp_path: Path):
+    import anndata
+    from anndata.tests.helpers import assert_equal
+
+    adata = _dynviz_rich_adata()
+    reference = adata.copy()
+    for key in list(reference.uns.keys()):
+        reference.uns[key] = persistence._sanitize_value_for_h5ad(reference.uns[key])
+    with anndata.settings.override(allow_write_nullable_strings=True):
+        reference.write_h5ad(tmp_path / "reference.h5ad")
+
+    out = persistence.export_adata("d1", adata, tmp_path / "shared.h5ad")
+
+    expected = ad.read_h5ad(tmp_path / "reference.h5ad")
+    loaded = ad.read_h5ad(out)
+    assert_equal(loaded, expected)
+    assert_equal(loaded.raw.to_adata(), expected.raw.to_adata())
+
+
+def test_export_writes_object_columns_anndata_cannot_store(tmp_path: Path):
+    adata = _make_adata(n_obs=6, n_vars=3)
+    adata.obs["plain"] = np.array(["a", None, "b"] * 2, dtype=object)
+    adata.obs["mixed"] = pd.Series(
+        [1, "a", None] * 2, index=adata.obs_names, dtype=object
+    )
+    adata.obs["flag"] = pd.Series(
+        [True, False, None] * 2, index=adata.obs_names, dtype=object
+    )
+    adata.var["note"] = pd.Series([1, "x", None], index=adata.var_names, dtype=object)
+    adata.obsm["table"] = pd.DataFrame(
+        {"o": np.array(["m", 1] * 3, dtype=object)}, index=adata.obs_names
+    )
+    notes: list[str] = []
+
+    out = persistence.export_adata("d1", adata, tmp_path / "mixed.h5ad", messages=notes)
+    loaded = ad.read_h5ad(out)
+
+    # Columns AnnData already writes keep their stored type.
+    assert str(loaded.obs["plain"].dtype) == "category"
+    assert loaded.obs["flag"].tolist()[:3] == [True, False, pd.NA]
+    assert loaded.obs["mixed"].astype(object).tolist()[:2] == ["1", "a"]
+    assert pd.isna(loaded.obs["mixed"].iloc[2])
+    assert loaded.var["note"].astype(object).tolist()[:2] == ["1", "x"]
+    assert loaded.obsm["table"]["o"].astype(str).tolist()[:2] == ["m", "1"]
+    # The source keeps its original object columns.
+    assert adata.obs["flag"].dtype == object
+    assert adata.obsm["table"]["o"].dtype == object
+    assert any("obsm['table']" in note for note in notes)
+    assert any("'flag'" in note for note in notes)

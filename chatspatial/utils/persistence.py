@@ -98,30 +98,47 @@ def _sanitize_value_for_h5ad(value: Any) -> Any:
 def _sanitize_annotation_columns(
     frame: pd.DataFrame, label: str, messages: list[str] | None
 ) -> pd.DataFrame:
-    """Make object columns of an obs/var copy writable, naming what changed.
+    """Make object columns of an export copy writable, naming what changed.
 
-    ``write_h5ad`` turns all-string object columns into categoricals and
-    rejects any other object column (numbers mixed with strings, all
-    missing). Only those columns are converted, on the export copy.
+    ``write_h5ad`` stores an object column only when every value is a string
+    (as a categorical) and rejects any other object column: strings mixed
+    with numbers, booleans with missing values, or nothing but missing
+    values. Only those columns are converted; booleans with missing values
+    become nullable booleans, the rest get the ``uns`` table coercion
+    (nullable strings, or numbers when every value is numeric). Columns that
+    already write keep their stored type. ``frame`` must be a copy.
     """
     from pandas.api.types import infer_dtype
 
     changed = []
     for column in frame.columns:
         series = frame[column]
-        if is_object_dtype(series.dtype) and infer_dtype(series, skipna=True) != (
-            "string"
-        ):
+        if not is_object_dtype(series.dtype):
+            continue
+        kind = infer_dtype(series, skipna=True)
+        if kind == "string":
+            continue
+        if kind == "boolean":
+            frame[column] = series.astype("boolean")
+        else:
             frame[column] = _coerce_object_series_for_h5ad(series)
-            changed.append(str(column))
+        changed.append(str(column))
     if changed and messages is not None:
         messages.append(
             f"Exported {label} columns {changed} held mixed or non-string "
-            "values; they were written as strings (missing values kept) or, "
-            "when every value is numeric, as numbers. The loaded dataset is "
-            "unchanged."
+            "values; they were written as nullable booleans, numbers or "
+            "strings (missing values kept). The loaded dataset is unchanged."
         )
     return frame
+
+
+def _writable_obsm_value(value: Any, key: str, messages: list[str] | None) -> Any:
+    """Sanitized copy of an obsm DataFrame with unwritable columns, else value."""
+    if isinstance(value, pd.DataFrame) and any(
+        is_object_dtype(dtype) for dtype in value.dtypes
+    ):
+        return _sanitize_annotation_columns(value.copy(), f"obsm['{key}']", messages)
+    return value
 
 
 def _prepare_export_adata(
@@ -147,6 +164,10 @@ def _prepare_export_adata(
         _sanitize_annotation_columns(export_adata_obj.var, "var", messages)
         if export_adata_obj.raw is not None:
             _sanitize_annotation_columns(export_adata_obj.raw.var, "raw.var", messages)
+        for key in list(export_adata_obj.obsm.keys()):
+            export_adata_obj.obsm[key] = _writable_obsm_value(
+                export_adata_obj.obsm[key], key, messages
+            )
         return export_adata_obj
 
     export_adata_obj = ad.AnnData(
@@ -155,9 +176,12 @@ def _prepare_export_adata(
         var=_sanitize_annotation_columns(adata.var.copy(), "var", messages),
         uns={key: _sanitize_value_for_h5ad(value) for key, value in adata.uns.items()},
     )
+    for key in adata.obsm:
+        export_adata_obj.obsm[key] = _writable_obsm_value(
+            adata.obsm[key], key, messages
+        )
     for target, source in (
         (export_adata_obj.layers, adata.layers),
-        (export_adata_obj.obsm, adata.obsm),
         (export_adata_obj.varm, adata.varm),
         (export_adata_obj.obsp, adata.obsp),
         (export_adata_obj.varp, adata.varp),
