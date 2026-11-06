@@ -21,6 +21,7 @@ from pydantic import BaseModel
 
 from . import __version__
 from .utils.adata_utils import get_spatial_key, has_tissue_image
+from .utils.async_utils import run_coroutine_off_loop, run_on_session_loop
 from .utils.exceptions import DataNotFoundError, ParameterError
 from .utils.mcp_utils import expose_anticipated_errors
 
@@ -525,9 +526,13 @@ class ToolContext:
             return
         self._progress_step += 1
         try:
-            await self._mcp_context.report_progress(
-                float(self._progress_step),
-                message=msg,
+            # Tool bodies run on a worker loop; the session's streams belong
+            # to the MCP loop, so the notification is sent from there.
+            await run_on_session_loop(
+                self._mcp_context.report_progress(
+                    float(self._progress_step),
+                    message=msg,
+                )
             )
         except Exception:
             if self._logger:
@@ -606,6 +611,20 @@ def serialize_dataset_access(
         return wrapper
 
     return decorator
+
+
+def run_off_event_loop(func: Callable[P, Any]) -> Callable[P, Any]:
+    """Run an async MCP tool body on a worker thread with its own event loop.
+
+    Apply it below :func:`serialize_dataset_access`, so that the dataset locks
+    are taken on the session loop and held until the body has finished.
+    """
+
+    @wraps(func)
+    async def wrapper(*args: P.args, **kwargs: P.kwargs) -> Any:
+        return await run_coroutine_off_loop(lambda: func(*args, **kwargs))
+
+    return wrapper
 
 
 def create_spatial_mcp_server(

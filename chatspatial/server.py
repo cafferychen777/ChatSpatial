@@ -55,6 +55,7 @@ from .models.data import TrajectoryParameters  # noqa: E402
 from .models.data import VisualizationParameters  # noqa: E402
 from .spatial_mcp_adapter import ToolContext  # noqa: E402
 from .spatial_mcp_adapter import create_spatial_mcp_server  # noqa: E402
+from .spatial_mcp_adapter import run_off_event_loop  # noqa: E402
 from .spatial_mcp_adapter import serialize_dataset_access  # noqa: E402
 from .tools.embeddings import EmbeddingParameters  # noqa: E402
 from .utils.mcp_utils import (  # noqa: E402
@@ -94,6 +95,7 @@ def _finalize_result(ctx: ToolContext, result: R) -> R:
     )
 )
 @mcp_tool_error_handler()
+@run_off_event_loop
 async def load_data(
     data_path: str,
     data_type: SpatialPlatform,
@@ -165,6 +167,7 @@ async def load_data(
 )
 @mcp_tool_error_handler()
 @serialize_dataset_access(data_manager, "data_id")
+@run_off_event_loop
 async def preprocess_data(
     data_id: str,
     params: Optional[PreprocessingParameters] = None,
@@ -204,6 +207,7 @@ async def preprocess_data(
 )
 @mcp_tool_error_handler()
 @serialize_dataset_access(data_manager, "data_id")
+@run_off_event_loop
 async def compute_embeddings(
     data_id: str,
     params: Optional[EmbeddingParameters] = None,
@@ -234,6 +238,7 @@ async def compute_embeddings(
 )
 @mcp_tool_error_handler()
 @serialize_dataset_access(data_manager, "data_id")
+@run_off_event_loop
 async def visualize_data(
     data_id: str,
     params: Optional[VisualizationParameters] = None,
@@ -271,6 +276,7 @@ async def visualize_data(
 )
 @mcp_tool_error_handler()
 @serialize_dataset_access(data_manager, "data_id", "params.reference_data_id")
+@run_off_event_loop
 async def annotate_cell_types(
     data_id: str,
     params: Optional[AnnotationParameters] = None,
@@ -313,6 +319,7 @@ async def annotate_cell_types(
 )
 @mcp_tool_error_handler()
 @serialize_dataset_access(data_manager, "data_id")
+@run_off_event_loop
 async def analyze_spatial_statistics(
     data_id: str,
     params: Optional[SpatialStatisticsParameters] = None,
@@ -353,6 +360,7 @@ async def analyze_spatial_statistics(
 )
 @mcp_tool_error_handler()
 @serialize_dataset_access(data_manager, "data_id")
+@run_off_event_loop
 async def find_markers(
     data_id: str,
     params: DifferentialExpressionParameters,
@@ -382,6 +390,7 @@ async def find_markers(
 )
 @mcp_tool_error_handler()
 @serialize_dataset_access(data_manager, "data_id")
+@run_off_event_loop
 async def compare_conditions(
     data_id: str,
     params: ConditionComparisonParameters,
@@ -411,6 +420,7 @@ async def compare_conditions(
 )
 @mcp_tool_error_handler()
 @serialize_dataset_access(data_manager, "data_id")
+@run_off_event_loop
 async def analyze_cnv(
     data_id: str,
     params: CNVParameters,
@@ -446,6 +456,7 @@ async def analyze_cnv(
 )
 @mcp_tool_error_handler()
 @serialize_dataset_access(data_manager, "data_id")
+@run_off_event_loop
 async def analyze_velocity_data(
     data_id: str,
     params: Optional[RNAVelocityParameters] = None,
@@ -481,6 +492,7 @@ async def analyze_velocity_data(
 )
 @mcp_tool_error_handler()
 @serialize_dataset_access(data_manager, "data_id")
+@run_off_event_loop
 async def analyze_trajectory_data(
     data_id: str,
     params: Optional[TrajectoryParameters] = None,
@@ -516,6 +528,7 @@ async def analyze_trajectory_data(
 )
 @mcp_tool_error_handler()
 @serialize_dataset_access(data_manager, "data_ids")
+@run_off_event_loop
 async def integrate_samples(
     data_ids: Annotated[
         list[str],
@@ -559,6 +572,7 @@ async def integrate_samples(
 )
 @mcp_tool_error_handler()
 @serialize_dataset_access(data_manager, "data_id", "params.reference_data_id")
+@run_off_event_loop
 async def deconvolve_data(
     data_id: str,
     params: DeconvolutionParameters,  # No default - LLM must provide parameters
@@ -592,6 +606,7 @@ async def deconvolve_data(
 )
 @mcp_tool_error_handler()
 @serialize_dataset_access(data_manager, "data_id")
+@run_off_event_loop
 async def identify_spatial_domains(
     data_id: str,
     params: Optional[SpatialDomainParameters] = None,
@@ -627,6 +642,7 @@ async def identify_spatial_domains(
 )
 @mcp_tool_error_handler()
 @serialize_dataset_access(data_manager, "data_id")
+@run_off_event_loop
 async def analyze_cell_communication(
     data_id: str,
     params: CellCommunicationParameters,  # No default - LLM must provide parameters
@@ -666,6 +682,7 @@ async def analyze_cell_communication(
 )
 @mcp_tool_error_handler()
 @serialize_dataset_access(data_manager, "data_id")
+@run_off_event_loop
 async def analyze_enrichment(
     data_id: str,
     params: EnrichmentParameters,
@@ -698,6 +715,7 @@ async def analyze_enrichment(
 )
 @mcp_tool_error_handler()
 @serialize_dataset_access(data_manager, "data_id")
+@run_off_event_loop
 async def find_spatial_genes(
     data_id: str,
     params: Optional[SpatialVariableGenesParameters] = None,
@@ -733,6 +751,7 @@ async def find_spatial_genes(
 )
 @mcp_tool_error_handler()
 @serialize_dataset_access(data_manager, "source_id", "target_id")
+@run_off_event_loop
 async def register_spatial_data(
     source_id: str,
     target_id: str,
@@ -779,6 +798,7 @@ async def register_spatial_data(
 )
 @mcp_tool_error_handler()
 @serialize_dataset_access(data_manager, "data_id")
+@run_off_event_loop
 async def export_data(
     data_id: str,
     path: Optional[str] = None,
@@ -826,6 +846,7 @@ async def export_data(
 )
 @mcp_tool_error_handler()
 @serialize_dataset_access(data_manager, "data_id")
+@run_off_event_loop
 async def reload_data(
     data_id: str,
     path: Optional[str] = None,
