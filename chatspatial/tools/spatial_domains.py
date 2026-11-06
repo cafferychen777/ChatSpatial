@@ -11,6 +11,7 @@ function, which handles data preparation and dispatches to the selected method.
 import logging
 import sys
 import tempfile
+from copy import deepcopy
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -199,6 +200,27 @@ def _workspace_with_context(adata: Any, matrix: Any, var: pd.DataFrame) -> Any:
     )
 
 
+def _expression_copy(adata: Any, gene_mask: Any) -> Any:
+    """Copy ``adata`` restricted to ``gene_mask``, without raw or layers.
+
+    The backends handed ``adata.X`` read X, var, obs, obsm, obsp and uns.
+    ``AnnData.copy`` would also duplicate ``adata.raw`` (every gene, not just
+    the selected ones) and every layer, which no backend on this path reads.
+    """
+    import anndata as ad
+
+    view = adata if gene_mask is None else adata[:, np.asarray(gene_mask, bool)]
+    return ad.AnnData(
+        X=view.X.copy(),
+        obs=view.obs.copy(),
+        var=view.var.copy(),
+        obsm={key: value.copy() for key, value in view.obsm.items()},
+        varm={key: value.copy() for key, value in view.varm.items()},
+        obsp={key: value.copy() for key, value in view.obsp.items()},
+        uns=deepcopy(adata.uns),
+    )
+
+
 def _has_negative_values(X: Any) -> bool:
     """Whether any stored value of a dense or sparse matrix is negative."""
     from scipy.sparse import issparse
@@ -281,8 +303,7 @@ async def _prepare_domain_input(
         # normalize them; never swaps the matrix for non-negative input.
         await resolve_expression_source(adata, ctx, feature=method)
 
-    workspace = adata[:, hvg_mask].copy() if hvg_mask is not None else adata.copy()
-    return workspace, "adata.X"
+    return _expression_copy(adata, hvg_mask), "adata.X"
 
 
 async def identify_spatial_domains(

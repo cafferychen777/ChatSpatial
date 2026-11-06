@@ -2516,3 +2516,50 @@ def test_refinement_matches_the_per_spot_majority_rule(layout: str, threshold: f
     expected = _loop_refine_reference(coords, labels.astype(object), threshold)
     assert refined.tolist() == expected
     assert list(refined.index) == list(adata.obs_names)
+
+
+@pytest.mark.parametrize("use_mask", [True, False])
+@pytest.mark.parametrize("sparse_x", [True, False])
+def test_expression_copy_matches_anndata_copy_without_raw_or_layers(
+    minimal_spatial_adata, use_mask: bool, sparse_x: bool
+):
+    """The adata.X workspace keeps what backends read and drops raw and layers.
+
+    AnnData.copy duplicated adata.raw (all genes) and every layer, which no
+    backend handed adata.X reads.
+    """
+    import anndata as ad
+
+    adata = minimal_spatial_adata.copy()
+    if sparse_x:
+        adata.X = sp.csr_matrix(adata.X)
+    adata.layers["counts"] = adata.X.copy()
+    adata.raw = ad.AnnData(adata.X.copy(), var=adata.var.copy())
+    adata.var["highly_variable"] = np.arange(adata.n_vars) % 3 == 0
+    adata.obsm["X_pca"] = np.ones((adata.n_obs, 4))
+    adata.obsp["connectivities"] = sp.identity(adata.n_obs, format="csr")
+    adata.varm["PCs"] = np.ones((adata.n_vars, 4))
+    mask = adata.var["highly_variable"] if use_mask else None
+
+    workspace = sd._expression_copy(adata, mask)
+    reference = adata[:, mask].copy() if use_mask else adata.copy()
+
+    assert workspace.raw is None and len(workspace.layers) == 0
+    X, X_ref = workspace.X, reference.X
+    if sparse_x:
+        assert sp.issparse(X) and (X != X_ref).nnz == 0
+    else:
+        np.testing.assert_array_equal(X, X_ref)
+    assert workspace.obs.equals(reference.obs)
+    assert workspace.var.equals(reference.var)
+    for key in reference.obsm:
+        np.testing.assert_array_equal(workspace.obsm[key], reference.obsm[key])
+    assert set(workspace.obsp) == set(reference.obsp)
+    np.testing.assert_array_equal(workspace.varm["PCs"], reference.varm["PCs"])
+    assert workspace.uns.keys() == reference.uns.keys()
+
+    # Independent of the source: editing the workspace leaves adata untouched.
+    workspace.obsm["X_pca"][:] = 0
+    workspace.uns["spatial"]["library_id"]["scalefactors"]["x"] = 1
+    assert adata.obsm["X_pca"].min() == 1
+    assert "x" not in adata.uns["spatial"]["library_id"]["scalefactors"]
