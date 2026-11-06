@@ -2334,6 +2334,15 @@ class EnrichmentParameters(StrictParameters):
     n_permutations: int = Field(
         default=1000, gt=0, description="Permutations for GSEA."
     )
+    gsea_reference_group: Optional[str] = Field(
+        default=None,
+        description=(
+            "pathway_gsea signal-to-noise ranking only: the reference level of "
+            "the two-group adata.obs['condition'] (or 'group') column. NES > 0 "
+            "means enriched in the other group. None = the first category; the "
+            "result's comparison field states the direction."
+        ),
+    )
 
 
 class CNVParameters(StrictParameters):

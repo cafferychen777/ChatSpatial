@@ -453,6 +453,11 @@ class EnrichmentResult(BaseAnalysisResult):
     # (distinct from n_significant which requires statistical testing)
     n_successful_signatures: Optional[int] = None
 
+    # pathway_gsea with a two-group signal-to-noise ranking: the direction of
+    # the NES, "test vs reference (reference)". NES > 0 means enriched in the
+    # test group. None when the ranking compares no two groups.
+    comparison: Optional[str] = None
+
     # Spatial info key - included
     # Key in adata.obsm holding the scores, or -- for methods that write one
     # obs column per signature -- the metadata entry naming every column.
