@@ -834,9 +834,10 @@ def test_get_raw_data_source_raw_error_and_counts_skip_path(
     )  # non-integer, skip
     adata.X = np.asarray(adata.X, dtype=float)  # integer-valued floats -> valid current
 
-    monkeypatch.setattr(
-        adata.raw, "to_adata", lambda: (_ for _ in ()).throw(RuntimeError("raw bad"))
-    )
+    def broken_raw_matrix(self):
+        raise RuntimeError("raw bad")
+
+    monkeypatch.setattr(type(adata.raw), "X", property(broken_raw_matrix))
     out = au.get_raw_data_source(
         adata, prefer_complete_genes=True, require_integer_counts=True
     )
