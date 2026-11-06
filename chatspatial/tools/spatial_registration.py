@@ -19,6 +19,7 @@ if TYPE_CHECKING:
 from ..models.analysis import SpatialRegistrationResult
 from ..models.data import RegistrationParameters
 from ..utils.adata_utils import (
+    annotation_candidate,
     ensure_unique_var_names,
     find_common_genes,
     get_spatial_key,
@@ -732,8 +733,10 @@ async def register_spatial_slices_mcp(
     target_adata = await ctx.get_adata(target_id)
 
     try:
-        source_candidate = source_adata.copy()
-        target_candidate = target_adata.copy()
+        # Registration adds obsm and uns entries (and may make gene names
+        # unique); nothing writes into the matrices, which are shared.
+        source_candidate = annotation_candidate(source_adata)
+        target_candidate = annotation_candidate(target_adata)
 
         expression_sources = None
         if params.method == "stalign" and params.stalign_use_expression:
