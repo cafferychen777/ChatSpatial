@@ -135,6 +135,64 @@ def prepare_gam_model_for_visualization(
     return model, lineage_names
 
 
+# The exact spatial kernel has n^2 nonzeros (about 0.8 GB of float64 at 10k
+# cells, 20 GB at 50k). Up to this size it is built exactly; above it each
+# cell keeps only its SPATIAL_KERNEL_NEIGHBORS nearest cells.
+SPATIAL_KERNEL_DENSE_MAX_CELLS = 10_000
+SPATIAL_KERNEL_NEIGHBORS = 50
+# Which spatial kernel CellRank used ("dense" or "knn_truncated(k=...)").
+TRAJECTORY_SPATIAL_KERNEL_KEY = "trajectory_spatial_kernel"
+# How the macrostate fallback pseudotime was oriented ("root_cells" or
+# "arbitrary"); absent when fate probabilities ordered the cells.
+TRAJECTORY_ORIENTATION_KEY = "trajectory_pseudotime_orientation"
+
+
+def _mean_pairwise_distance(coords: np.ndarray, block: int = 1024) -> float:
+    """Mean of the full n x n distance matrix (zero diagonal included).
+
+    Computed in row blocks so no n x n array is held, for the truncated kernel
+    to use the same bandwidth as the exact one.
+    """
+    from scipy.spatial.distance import cdist
+
+    coords = np.asarray(coords, dtype=float)
+    n_cells = coords.shape[0]
+    total = 0.0
+    for start in range(0, n_cells, block):
+        total += float(cdist(coords[start : start + block], coords).sum())
+    return total / (n_cells * n_cells)
+
+
+def _knn_spatial_similarity_kernel(
+    coords: Any, n_neighbors: int = SPATIAL_KERNEL_NEIGHBORS
+) -> Any:
+    """``exp(-d / mean(d))`` restricted to each cell's nearest neighbours.
+
+    The bandwidth is the exact mean pairwise distance of the dense kernel.
+    Entries are kept where either cell is among the other's ``n_neighbors``
+    nearest (self included), so the matrix stays symmetric. Returns None for
+    degenerate coordinates, as the dense kernel does.
+    """
+    from scipy.sparse import csr_matrix
+    from scipy.spatial import cKDTree
+
+    coords = np.asarray(coords, dtype=float)
+    n_cells = coords.shape[0]
+    dist_mean = _mean_pairwise_distance(coords)
+    if dist_mean < 1e-10:
+        return None
+    k = min(n_neighbors, n_cells)
+    distances, neighbors = cKDTree(coords).query(coords, k=k)
+    distances = np.asarray(distances).reshape(n_cells, k)
+    neighbors = np.asarray(neighbors).reshape(n_cells, k)
+    rows = np.repeat(np.arange(n_cells), k)
+    kernel = csr_matrix(
+        (np.exp(-distances.ravel() / dist_mean), (rows, neighbors.ravel())),
+        shape=(n_cells, n_cells),
+    )
+    return kernel.maximum(kernel.T).tocsr()
+
+
 def _spatial_similarity_kernel(coords: Any) -> Any:
     """Dense spatial similarity ``exp(-d / mean(d))`` as a CSR matrix.
 
@@ -176,6 +234,7 @@ def infer_spatial_trajectory_cellrank(
     kernel_weights: tuple[float, float] = (0.8, 0.2),
     n_states: int = 5,
     stability_threshold: float = 0.96,
+    root_cells: Optional[list[str]] = None,
 ) -> "ad.AnnData":
     """Infer cellular trajectories by combining RNA velocity with CellRank.
 
@@ -229,7 +288,15 @@ def infer_spatial_trajectory_cellrank(
     vk_weight, ck_weight = kernel_weights
 
     if has_spatial and spatial_weight > 0:
-        spatial_kernel = _spatial_similarity_kernel(adata.obsm[spatial_key])
+        spatial_coords = adata.obsm[spatial_key]
+        if spatial_coords.shape[0] <= SPATIAL_KERNEL_DENSE_MAX_CELLS:
+            spatial_kernel = _spatial_similarity_kernel(spatial_coords)
+            kernel_kind = "dense"
+        else:
+            spatial_kernel = _knn_spatial_similarity_kernel(spatial_coords)
+            kernel_kind = f"knn_truncated(k={SPATIAL_KERNEL_NEIGHBORS})"
+        if spatial_kernel is not None:
+            adata.uns[TRAJECTORY_SPATIAL_KERNEL_KEY] = kernel_kind
         if spatial_kernel is None:
             logging.getLogger(__name__).warning(
                 "Spatial coordinates are nearly identical; disabling spatial kernel."
@@ -341,6 +408,16 @@ def infer_spatial_trajectory_cellrank(
         macrostate_probs = getattr(g, "macrostates_memberships", None)
         if macrostate_probs is not None:
             pseudotime = 1 - macrostate_probs[:, 0].X.flatten()
+            # Membership of the first macrostate has no inherent direction.
+            # A given root fixes it: the root must sit at the early end.
+            root = root_cells[0] if root_cells else None
+            if root is not None and root in adata_for_cellrank.obs_names:
+                root_value = pseudotime[adata_for_cellrank.obs_names.get_loc(root)]
+                if root_value > np.nanmedian(pseudotime):
+                    pseudotime = 1 - pseudotime
+                adata.uns[TRAJECTORY_ORIENTATION_KEY] = "root_cells"
+            else:
+                adata.uns[TRAJECTORY_ORIENTATION_KEY] = "arbitrary"
             adata_for_cellrank.obs["pseudotime"] = pseudotime
         else:
             raise ProcessingError(
@@ -709,6 +786,8 @@ async def analyze_trajectory(
         TRAJECTORY_ROOT_SELECTION_KEY,
         TRAJECTORY_SPATIAL_WEIGHT_KEY,
         TRAJECTORY_TERMINAL_STATES_KEY,
+        TRAJECTORY_SPATIAL_KERNEL_KEY,
+        TRAJECTORY_ORIENTATION_KEY,
     ):
         adata.uns.pop(run_key, None)
 
@@ -730,6 +809,7 @@ async def analyze_trajectory(
                     ),
                     n_states=params.cellrank_n_states,
                     stability_threshold=params.cellrank_stability_threshold,
+                    root_cells=params.root_cells,
                 )
             pseudotime_key = "pseudotime"
             method_used = "cellrank"
@@ -800,11 +880,12 @@ async def analyze_trajectory(
         )
     elif params.root_cells:
         if method_used == "cellrank":
-            await ctx.warning(
-                "root_cells was ignored: CellRank orders cells by fate "
-                "probabilities and takes no root cell. Use 'palantir' or 'dpt' "
-                "to set the origin."
-            )
+            if adata.uns.get(TRAJECTORY_ORIENTATION_KEY) != "root_cells":
+                await ctx.warning(
+                    "root_cells was ignored: CellRank orders cells by fate "
+                    "probabilities and takes no root cell. Use 'palantir' or "
+                    "'dpt' to set the origin."
+                )
         elif len(params.root_cells) > 1:
             await ctx.warning(
                 f"Only the first of {len(params.root_cells)} root_cells "
@@ -837,6 +918,26 @@ async def analyze_trajectory(
             "so the pseudotime is macrostate membership rather than a fate "
             "ordering, and fate probabilities are unavailable. Lower the "
             "threshold to admit less stable macrostates as terminal."
+        )
+        if adata.uns.get(TRAJECTORY_ORIENTATION_KEY) == "arbitrary":
+            await ctx.warning(
+                "The direction of this macrostate pseudotime is arbitrary: 0 and "
+                "1 could be either end. Pass root_cells to orient it so the root "
+                "sits at the early end."
+            )
+        elif adata.uns.get(TRAJECTORY_ORIENTATION_KEY) == "root_cells":
+            await ctx.info(
+                f"Macrostate pseudotime oriented so root '{params.root_cells[0]}' "
+                "sits at the early end."
+            )
+
+    spatial_kernel_kind = adata.uns.get(TRAJECTORY_SPATIAL_KERNEL_KEY)
+    if method_used == "cellrank" and str(spatial_kernel_kind).startswith("knn"):
+        await ctx.warning(
+            f"The spatial kernel was truncated to each cell's "
+            f"{SPATIAL_KERNEL_NEIGHBORS} nearest cells ({adata.n_obs} cells > "
+            f"{SPATIAL_KERNEL_DENSE_MAX_CELLS}); the exact all-pairs kernel would "
+            "need n^2 memory. Distant cell pairs carry no spatial transition."
         )
 
     if method_used == "palantir" and "palantir_branch_probs" not in adata.obsm:
@@ -903,6 +1004,8 @@ async def analyze_trajectory(
     for stat_name, uns_key in (
         ("root_cell", TRAJECTORY_ROOT_KEY),
         ("root_selection", TRAJECTORY_ROOT_SELECTION_KEY),
+        ("spatial_kernel", TRAJECTORY_SPATIAL_KERNEL_KEY),
+        ("pseudotime_orientation", TRAJECTORY_ORIENTATION_KEY),
     ):
         if uns_key in adata.uns:
             statistics_dict[stat_name] = str(adata.uns[uns_key])

@@ -652,6 +652,8 @@ async def test_cellrank_fields_reach_the_kernel_builder(
         "kernel_weights": (0.6, 0.4),
         "n_states": 4,
         "stability_threshold": 0.8,
+        # Orients the macrostate fallback pseudotime when no terminal states.
+        "root_cells": [str(adata.obs_names[0])],
     }
     assert any("CellRank orders cells" in w for w in ctx.warnings)
 

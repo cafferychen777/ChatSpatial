@@ -2265,3 +2265,63 @@ async def test_dpt_metadata_records_root_cell_and_component(
     iroot = int(np.argmax(np.abs(result.obsm["X_diffmap"][:, 1])))
     assert stats["root_cell"] == str(result.obs_names[iroot])
     assert stats["root_selection"] == "auto: max |DC1| (X_diffmap[:, 1])"
+
+
+@pytest.mark.parametrize("root_index", [None, 0, -1])
+def test_cellrank_macrostate_pseudotime_is_oriented_by_root(
+    minimal_spatial_adata, monkeypatch: pytest.MonkeyPatch, root_index
+):
+    adata = minimal_spatial_adata.copy()
+    monkeypatch.setattr(traj, "get_spatial_key", lambda _a: None)
+    _install_fake_cellrank(
+        monkeypatch, n_obs=adata.n_obs, terminal_categories=[], fail_macrostates=False
+    )
+    roots = None if root_index is None else [str(adata.obs_names[root_index])]
+
+    traj.infer_spatial_trajectory_cellrank(
+        adata, spatial_weight=0.0, n_states=4, root_cells=roots
+    )
+
+    pseudotime = adata.obs["pseudotime"].to_numpy()
+    if roots is None:
+        assert adata.uns[traj.TRAJECTORY_ORIENTATION_KEY] == "arbitrary"
+        # Unoriented: 1 - membership of macrostate 0, as before.
+        np.testing.assert_allclose(pseudotime, 1 - np.linspace(0.1, 0.9, adata.n_obs))
+    else:
+        assert adata.uns[traj.TRAJECTORY_ORIENTATION_KEY] == "root_cells"
+        assert pseudotime[root_index] == pytest.approx(pseudotime.min())
+
+
+def test_cellrank_uses_truncated_spatial_kernel_above_the_size_limit(
+    minimal_spatial_adata, monkeypatch: pytest.MonkeyPatch
+):
+    adata = minimal_spatial_adata.copy()
+    monkeypatch.setattr(traj, "get_spatial_key", lambda _a: "spatial")
+    _install_fake_cellrank(
+        monkeypatch,
+        n_obs=adata.n_obs,
+        terminal_categories=["T0"],
+        fail_macrostates=False,
+    )
+
+    traj.infer_spatial_trajectory_cellrank(adata, spatial_weight=0.5, n_states=3)
+    assert adata.uns[traj.TRAJECTORY_SPATIAL_KERNEL_KEY] == "dense"
+
+    monkeypatch.setattr(traj, "SPATIAL_KERNEL_DENSE_MAX_CELLS", adata.n_obs - 1)
+    traj.infer_spatial_trajectory_cellrank(adata, spatial_weight=0.5, n_states=3)
+    assert adata.uns[traj.TRAJECTORY_SPATIAL_KERNEL_KEY].startswith("knn_truncated")
+
+
+def test_knn_spatial_kernel_keeps_exact_dense_values_on_neighbour_pairs():
+    coords = np.random.default_rng(0).random((200, 2)) * 300
+    dense = traj._spatial_similarity_kernel(coords).toarray()
+    knn = traj._knn_spatial_similarity_kernel(coords, n_neighbors=10)
+
+    assert (knn != knn.T).nnz == 0
+    rows, cols = knn.nonzero()
+    np.testing.assert_allclose(
+        np.asarray(knn[rows, cols]).ravel(), dense[rows, cols], rtol=1e-12
+    )
+    assert np.all(knn.getnnz(axis=1) >= 10)
+    np.testing.assert_allclose(knn.diagonal(), 1.0)
+    assert traj._knn_spatial_similarity_kernel(np.ones((5, 2))) is None
