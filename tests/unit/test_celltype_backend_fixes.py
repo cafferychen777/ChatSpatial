@@ -367,3 +367,33 @@ async def test_spotlight_honors_custom_weight_id():
     proportions, _stats = spotlight_backend.deconvolve(data, weight_id="weight")
 
     assert proportions.shape == (25, n_types)
+
+
+def test_spotlight_sparse_counts_reach_r_as_the_dense_integer_matrix():
+    pytest.importorskip("rpy2")
+    from scipy import sparse
+
+    from chatspatial.tools.deconvolution import spotlight as spotlight_backend
+    from chatspatial.utils.dependency_manager import validate_r_environment
+
+    rng = np.random.default_rng(2)
+    dense = rng.poisson(0.4, (37, 23)).astype(np.int32)
+    dense[:, 5] = 0  # an empty gene
+    dense[4] = 0  # an empty cell
+    matrix = sparse.csr_matrix(dense)
+    r_env = validate_r_environment(None)
+    ro = r_env.robjects
+
+    with r_env.local_context(numpy=True) as r_context:
+        r_context["spatial_counts"] = spotlight_backend._counts_for_r(matrix, ro)
+        r_context["reference_counts"] = spotlight_backend._counts_for_r(dense, ro)
+        ro.r(spotlight_backend._R_INTEGER_COUNTS)
+        from_sparse = np.asarray(ro.r("spatial_counts"))
+        from_dense = np.asarray(ro.r("reference_counts"))
+        storage = list(
+            ro.r("c(storage.mode(spatial_counts), storage.mode(reference_counts))")
+        )
+
+    assert storage == ["integer", "integer"]
+    np.testing.assert_array_equal(from_sparse, dense.T)
+    np.testing.assert_array_equal(from_dense, dense.T)
