@@ -263,3 +263,48 @@ def test_predicted_class_confidence_equals_per_cell_loop():
     np.testing.assert_array_equal(
         _predicted_class_confidence(array, None, digits=3), expected_array
     )
+
+
+# ---------------------------------------------------------------------------
+# mLLMCellType: cluster names map back exactly
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_unclustered", [False, True])
+async def test_mllmcelltype_maps_labels_containing_cluster_prefix(
+    monkeypatch, with_unclustered
+):
+    from types import SimpleNamespace
+
+    from chatspatial.models.data import AnnotationParameters
+    from chatspatial.tools import annotation as ann
+
+    seen: dict = {}
+
+    def _annotate_clusters(marker_genes, **_kwargs):
+        seen["keys"] = sorted(marker_genes)
+        return {key: f"type of {key}" for key in marker_genes}
+
+    fake = SimpleNamespace(annotate_clusters=_annotate_clusters)
+    monkeypatch.setattr(ann, "require", lambda *_a, **_k: fake)
+
+    rng = np.random.default_rng(0)
+    adata = ad.AnnData(rng.poisson(3, (60, 30)).astype(np.float32))
+    adata.var_names = [f"gene_{i}" for i in range(30)]
+    clusters = np.array(["Cluster_1"] * 20 + ["Cluster_2"] * 20 + ["3"] * 20, object)
+    if with_unclustered:
+        clusters[:2] = None
+    adata.obs["domain"] = pd.Categorical(clusters)
+
+    params = AnnotationParameters(method="mllmcelltype", cluster_label="domain")
+    ctx = RecordingCtx()
+    await ann._annotate_with_mllmcelltype(adata, params, ctx, "out", "conf")
+
+    assert seen["keys"] == ["Cluster_3", "Cluster_Cluster_1", "Cluster_Cluster_2"]
+    out = adata.obs["out"].astype(str)
+    assert (out[2:20] == "type of Cluster_Cluster_1").all()
+    assert (out[40:] == "type of Cluster_3").all()
+    assert (
+        out[:2] == ("Unknown" if with_unclustered else "type of Cluster_Cluster_1")
+    ).all()

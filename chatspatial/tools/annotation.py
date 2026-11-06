@@ -1338,7 +1338,8 @@ async def _annotate_with_mllmcelltype(
     marker_genes_dict = {}
     n_genes = params.mllm_n_marker_genes
 
-    for cluster in adata.obs[cluster_key].unique():
+    # Cells without a cluster label are not ranked; they end up "Unknown".
+    for cluster in adata.obs[cluster_key].dropna().unique():
         # Get top genes for this cluster
         gene_names = ranked.uns["rank_genes_groups"]["names"][str(cluster)][:n_genes]
         marker_genes_dict[f"Cluster_{cluster}"] = list(gene_names)
@@ -1420,8 +1421,9 @@ async def _annotate_with_mllmcelltype(
     # Map cluster annotations back to cells
     cluster_to_celltype = {}
     for cluster_name, cell_type in annotations.items():
-        # Extract cluster number from "Cluster_X" format
-        cluster_id = cluster_name.replace("Cluster_", "")
+        # Strip the "Cluster_" prefix added above; replace() would also strip
+        # it from inside labels such as "Cluster_3".
+        cluster_id = str(cluster_name).removeprefix("Cluster_")
         cluster_to_celltype[cluster_id] = cell_type
 
     # Apply cell type annotations to cells (key provided by caller)
