@@ -871,3 +871,63 @@ def test_tangram_deconvolution_is_reproducible_across_processes(tmp_path):
         assert completed.returncode == 0, completed.stderr[-2000:]
         results.append(np.load(out))
     np.testing.assert_array_equal(results[0], results[1])
+
+
+@pytest.mark.asyncio
+async def test_mllmcelltype_single_mode_applies_cluster_cache_and_verbosity(
+    monkeypatch,
+):
+    from types import SimpleNamespace
+
+    from chatspatial.models.data import AnnotationParameters
+    from chatspatial.tools import annotation as ann
+
+    calls: dict = {}
+
+    def _annotate_clusters(marker_genes, **kwargs):
+        calls["single"] = (sorted(marker_genes), kwargs)
+        return {key: "T" for key in marker_genes}
+
+    def _consensus(marker_genes, **kwargs):
+        calls["consensus"] = kwargs
+        return {"consensus": {key: "T" for key in kwargs["clusters_to_analyze"]}}
+
+    fake = SimpleNamespace(
+        annotate_clusters=_annotate_clusters,
+        interactive_consensus_annotation=_consensus,
+    )
+    monkeypatch.setattr(ann, "require", lambda *_a, **_k: fake)
+    rng = np.random.default_rng(0)
+    adata = ad.AnnData(rng.poisson(3, (60, 30)).astype(np.float32))
+    adata.var_names = [f"gene_{i}" for i in range(30)]
+    adata.obs["domain"] = pd.Categorical(np.repeat(["1", "2", "3"], 20))
+
+    params = AnnotationParameters(
+        method="mllmcelltype",
+        cluster_label="domain",
+        mllm_clusters_to_analyze=["1", "3"],
+        mllm_force_rerun=True,
+        mllm_verbose=True,
+    )
+    await ann._annotate_with_mllmcelltype(adata, params, RecordingCtx(), "out", "c")
+
+    keys, kwargs = calls["single"]
+    assert keys == ["Cluster_1", "Cluster_3"]
+    assert kwargs["use_cache"] is False
+    assert kwargs["log_level"] == "INFO"
+    assert (adata.obs["out"].astype(str)[20:40] == "Unknown").all()
+
+    quiet = AnnotationParameters(method="mllmcelltype", cluster_label="domain")
+    await ann._annotate_with_mllmcelltype(adata, quiet, RecordingCtx(), "out", "c")
+    assert calls["single"][1]["log_level"] == "WARNING"
+    assert calls["single"][1]["use_cache"] is True
+
+    consensus = AnnotationParameters(
+        method="mllmcelltype",
+        cluster_label="domain",
+        mllm_use_consensus=True,
+        mllm_models=["m1", "m2"],
+        mllm_clusters_to_analyze=["2"],
+    )
+    await ann._annotate_with_mllmcelltype(adata, consensus, RecordingCtx(), "out", "c")
+    assert calls["consensus"]["clusters_to_analyze"] == ["Cluster_2"]

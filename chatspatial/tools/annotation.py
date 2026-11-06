@@ -1390,7 +1390,30 @@ async def _annotate_with_mllmcelltype(
     base_urls = params.mllm_base_urls
     verbose = params.mllm_verbose
     force_rerun = params.mllm_force_rerun
-    clusters_to_analyze = params.mllm_clusters_to_analyze
+    # Marker lists are keyed "Cluster_<id>", so the requested cluster IDs are
+    # translated to those keys (upstream matches them against the keys).
+    clusters_to_analyze = None
+    if params.mllm_clusters_to_analyze is not None:
+        clusters_to_analyze = [
+            f"Cluster_{cluster}" for cluster in params.mllm_clusters_to_analyze
+        ]
+        unknown = [
+            str(cluster)
+            for cluster, key in zip(
+                params.mllm_clusters_to_analyze, clusters_to_analyze, strict=True
+            )
+            if key not in marker_genes_dict
+        ]
+        if len(unknown) == len(clusters_to_analyze):
+            raise ParameterError(
+                f"None of mllm_clusters_to_analyze {unknown} is a cluster of "
+                f"'{cluster_key}'."
+            )
+        if unknown:
+            await ctx.warning(
+                f"mllm_clusters_to_analyze names clusters not in '{cluster_key}': "
+                f"{unknown}."
+            )
 
     # Check if using multi-model consensus or single model
     use_consensus = params.mllm_use_consensus
@@ -1439,17 +1462,29 @@ async def _annotate_with_mllmcelltype(
             model = params.mllm_model
             api_key = params.mllm_api_key
 
-            # Call annotate_clusters (single model)
+            # annotate_clusters has no clusters_to_analyze, force_rerun or
+            # verbose argument; they are applied here with the meaning they
+            # have in consensus mode. Unanalyzed clusters become "Unknown".
+            single_markers = (
+                marker_genes_dict
+                if clusters_to_analyze is None
+                else {
+                    key: marker_genes_dict[key]
+                    for key in clusters_to_analyze
+                    if key in marker_genes_dict
+                }
+            )
             annotations = mllmcelltype.annotate_clusters(
-                marker_genes=marker_genes_dict,
+                marker_genes=single_markers,
                 species=species,
                 provider=provider,
                 model=model,
                 api_key=api_key,
                 tissue=tissue,
                 additional_context=additional_context,
-                use_cache=use_cache,
+                use_cache=use_cache and not force_rerun,
                 base_urls=base_urls,
+                log_level="INFO" if verbose else "WARNING",
             )
     except ChatSpatialError:
         raise
