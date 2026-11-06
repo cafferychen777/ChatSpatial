@@ -1683,10 +1683,16 @@ async def test_gene_selection_discards_embeddings_of_the_previous_gene_set(
 async def test_embeddings_are_kept_when_the_gene_set_is_unchanged(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """Nothing is invalidated when every gene survives selection."""
+    """Nothing is invalidated when preprocessing leaves X as it is.
+
+    That is normalization='none', no scaling, and every gene kept by the
+    filters and the selection. Any of normalization, scaling or a changed
+    gene set rewrites X and discards the embeddings (tests below).
+    """
     _install_lightweight_preprocess_mocks(monkeypatch)
 
     adata = _make_adata(n_obs=20, n_vars=300)
+    adata.X = np.log1p(adata.X)  # already normalized
     adata.obsm["X_pca"] = np.zeros((adata.n_obs, 10), dtype=float)
     ctx = DummyCtx(adata)
 
@@ -1694,7 +1700,7 @@ async def test_embeddings_are_kept_when_the_gene_set_is_unchanged(
         "d_keep",
         ctx,
         PreprocessingParameters(
-            normalization="log",
+            normalization="none",
             filter_mito_pct=None,
             n_hvgs=300,
             remove_mito_genes=False,
@@ -1704,6 +1710,7 @@ async def test_embeddings_are_kept_when_the_gene_set_is_unchanged(
 
     assert "X_pca" in ctx.saved_adata.obsm
     assert not [m for m in ctx.warnings if "Discarded" in m]
+    assert ctx.saved_adata.uns["preprocessing"]["discarded_embeddings"] == []
 
 
 @pytest.mark.unit
@@ -2104,3 +2111,93 @@ async def test_scrublet_candidate_does_not_duplicate_layers():
     assert "doublet_score" in kept.obs and "doublet_score" not in adata.obs
     assert np.shares_memory(kept.layers["counts"], adata.layers["counts"])
     np.testing.assert_array_equal(adata.X, original_X)
+
+
+def _with_stale_embeddings(adata: AnnData) -> AnnData:
+    n = adata.n_obs
+    adata.obsm["X_pca"] = np.ones((n, 5))
+    adata.obsm["X_umap"] = np.ones((n, 2))
+    adata.obsm["spatial"] = np.arange(2 * n, dtype=float).reshape(n, 2)
+    adata.uns["pca"] = {"variance_ratio": np.ones(5)}
+    adata.uns["neighbors"] = {"params": {"n_neighbors": 15}}
+    adata.uns["leiden"] = {"params": {"resolution": 1.0}}
+    adata.uns["spatial_neighbors"] = {"params": {"coord_type": "generic"}}
+    adata.uns["spatial"] = {"lib": {"images": {}, "scalefactors": {}}}
+    adata.obs["leiden"] = ["0"] * n  # reused by compute_embeddings by name
+    adata.obs["domain_custom"] = ["0"] * n  # custom key compute_embeddings wrote
+    adata.uns["embeddings_leiden_metadata"] = {
+        "results_keys": {"obs": ["domain_custom"]}
+    }
+    adata.obs["annotation"] = ["a"] * n  # not derived from the graph
+    for key in ("connectivities", "distances", "spatial_connectivities"):
+        adata.obsp[key] = sp.identity(n, format="csr")
+    return adata
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "overrides, reason",
+    [
+        ({}, "normalization='pearson_residuals' rewrote X"),
+        ({"normalization": "log"}, "normalization='log' rewrote X"),
+    ],
+)
+async def test_preprocessing_discards_embeddings_of_the_previous_expression(
+    overrides: dict, reason: str
+):
+    """A PCA, graph and clustering loaded with the data describe the old X.
+
+    preprocess_data rewrote X but kept them, so compute_embeddings reported
+    'PCA (already exists)' and reused the stale representation. Spatial
+    graph, coordinates, histology and plain annotations stay.
+    """
+    adata = _with_stale_embeddings(_make_adata(n_obs=60, n_vars=150))
+    ctx = DummyCtx(adata)
+
+    await preprocess_data(
+        "d", ctx, PreprocessingParameters(filter_genes_min_cells=None, **overrides)
+    )
+
+    out = ctx.saved_adata
+    assert out.n_vars == 150  # same genes: the normalization alone triggers it
+    for key in ("X_pca", "X_umap"):
+        assert key not in out.obsm
+    for key in ("connectivities", "distances"):
+        assert key not in out.obsp
+    for key in ("pca", "neighbors", "leiden"):
+        assert key not in out.uns
+    assert "leiden" not in out.obs and "domain_custom" not in out.obs
+    assert "embeddings_leiden_metadata" not in out.uns
+    assert "annotation" in out.obs and "spatial" in out.obsm
+    assert "spatial_connectivities" in out.obsp
+    assert {"spatial", "spatial_neighbors"} <= set(out.uns)
+    discarded = out.uns["preprocessing"]["discarded_embeddings"]
+    assert "obsm['X_pca']" in discarded and "obs['leiden']" in discarded
+    warning = next(w for w in ctx.warnings if "Discarded" in w)
+    assert "obsm['X_pca']" in warning and reason in warning
+    assert "X_pca" in adata.obsm and "leiden" in adata.obs  # source untouched
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "overrides, reason",
+    [
+        ({"scale": True}, "scaling rewrote X"),
+        ({"filter_genes_min_cells": 4}, "changed the genes of X"),
+    ],
+)
+async def test_untouched_normalization_still_discards_when_x_changes(
+    overrides: dict, reason: str
+):
+    adata = _make_adata(n_obs=60, n_vars=150)
+    adata.X = np.log1p(adata.X)
+    adata.X[:, :5] = 0
+    adata.X[:3, :5] = 1.0  # 5 genes in 3 cells: filter_genes_min_cells=4 drops them
+    ctx = DummyCtx(_with_stale_embeddings(adata))
+    params = {"normalization": "none", "filter_genes_min_cells": None, **overrides}
+
+    await preprocess_data("d", ctx, PreprocessingParameters(**params))
+
+    out = ctx.saved_adata
+    assert "X_pca" not in out.obsm
+    assert any("Discarded" in w and reason in w for w in ctx.warnings)

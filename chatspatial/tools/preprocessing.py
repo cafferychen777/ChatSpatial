@@ -509,39 +509,78 @@ async def _select_normalization_input(
     return "X"
 
 
-# Representations derived from the expression matrix: a PCA of one gene set
-# does not describe another, and everything built on it inherits that.
-_GENE_SET_DEPENDENT_OBSM = ("X_pca", "X_umap", "X_tsne", "X_diffmap")
-_GENE_SET_DEPENDENT_UNS = ("neighbors", "pca", "umap")
-_GENE_SET_DEPENDENT_OBSP = ("connectivities", "distances")
+# Representations derived from the expression matrix: a PCA of one matrix
+# does not describe another, and everything built on it inherits that. The
+# spatial graph (spatial_connectivities/distances, uns['spatial_neighbors']),
+# obsm['spatial'] and histology are built from coordinates and are kept.
+_EXPRESSION_DERIVED_OBSM = ("X_pca", "X_umap", "X_tsne", "X_diffmap")
+_EXPRESSION_DERIVED_UNS = ("neighbors", "pca", "umap", "tsne", "diffmap_evals")
+_EXPRESSION_DERIVED_OBSP = ("connectivities", "distances")
+# Clusterings of the expression graph that compute_embeddings reuses by key.
+_GRAPH_CLUSTERINGS = ("leiden", "louvain")
 
 
-async def _discard_embeddings_of_previous_gene_set(
-    adata: Any,
-    ctx: ToolContext,
-) -> None:
-    """Drop embeddings computed before the gene set changed.
+def _graph_clustering_keys(adata: Any) -> list[str]:
+    """obs columns holding clusterings of the expression neighbour graph.
+
+    These are the columns compute_embeddings would report as already existing
+    and reuse: the default keys ``leiden`` and ``louvain`` (named for
+    algorithms that partition that graph), and any custom key compute_embeddings
+    recorded in ``uns['embeddings_<method>_metadata']``.
+    """
+    keys = [key for key in _GRAPH_CLUSTERINGS if key in adata.obs]
+    for method in _GRAPH_CLUSTERINGS:
+        metadata = adata.uns.get(f"embeddings_{method}_metadata")
+        if isinstance(metadata, dict):
+            for key in metadata.get("results_keys", {}).get("obs", []):
+                if key in adata.obs and key not in keys:
+                    keys.append(key)
+    return keys
+
+
+async def _discard_stale_embeddings(
+    adata: Any, ctx: ToolContext, reason: str
+) -> list[str]:
+    """Drop embeddings, graphs and graph clusterings of the previous expression.
 
     AnnData only checks that ``obsm`` matches the number of observations, so a
-    PCA of 19,000 genes stays attached — and usable — after the matrix is cut
-    to 2,000. Every downstream neighbour graph, UMAP and clustering would then
-    silently describe genes the dataset no longer contains.
+    PCA of 19,000 genes, or of the expression before normalization, stays
+    attached — and usable — after preprocessing rewrites X. compute_embeddings
+    would report it as already existing, and every neighbour graph, UMAP and
+    clustering built on it would describe a matrix the dataset no longer holds.
+
+    Returns:
+        The dropped entries, as ``"obsm['X_pca']"``-style names.
     """
-    discarded = [key for key in _GENE_SET_DEPENDENT_OBSM if key in adata.obsm]
-    for key in discarded:
-        del adata.obsm[key]
-    for key in _GENE_SET_DEPENDENT_UNS:
-        adata.uns.pop(key, None)
-    for key in _GENE_SET_DEPENDENT_OBSP:
+    dropped: list[str] = []
+    for key in _graph_clustering_keys(adata):
+        del adata.obs[key]
+        dropped.append(f"obs['{key}']")
+    for key in _EXPRESSION_DERIVED_OBSM:
+        if key in adata.obsm:
+            del adata.obsm[key]
+            dropped.append(f"obsm['{key}']")
+    for key in _EXPRESSION_DERIVED_OBSP:
         if key in adata.obsp:
             del adata.obsp[key]
+            dropped.append(f"obsp['{key}']")
+    uns_keys = list(_EXPRESSION_DERIVED_UNS) + [
+        key
+        for method in _GRAPH_CLUSTERINGS
+        for key in (method, f"embeddings_{method}_metadata")
+    ]
+    for key in uns_keys:
+        if key in adata.uns:
+            del adata.uns[key]
+            dropped.append(f"uns['{key}']")
 
-    if discarded:
+    if dropped:
         await ctx.warning(
-            f"Discarded {', '.join(discarded)} because gene selection changed "
-            "the expression matrix they were computed from. Run "
-            "compute_embeddings again before clustering or spatial analysis."
+            f"Discarded {', '.join(dropped)} because {reason}, so they no "
+            "longer describe the expression matrix. Run compute_embeddings "
+            "again before clustering or spatial analysis."
         )
+    return dropped
 
 
 async def _select_and_subsample_genes(
@@ -667,7 +706,6 @@ async def _select_and_subsample_genes(
         )
     if requested_gene_count is not None and requested_gene_count < adata.n_vars:
         adata = adata[:, adata.var["highly_variable"]].copy()
-        await _discard_embeddings_of_previous_gene_set(adata, ctx)
     return adata
 
 
@@ -770,6 +808,7 @@ async def preprocess_data(
 
     # Handle duplicate gene names (must be done before gene-based operations)
     await ensure_unique_var_names_async(adata, ctx, "data")
+    input_genes = adata.var_names.copy()
 
     mito_pct_col, base_qc_metrics = _calculate_qc_metrics(adata)
     qc_metrics: dict[str, int | float | bool | str] = dict(base_qc_metrics)
@@ -1206,6 +1245,22 @@ async def preprocess_data(
 
     # Store only metadata describing work completed by preprocessing.
     # Embedding and clustering parameters belong to compute_embeddings.
+    # Embeddings that arrived with the data (or an earlier run) describe X as
+    # it was. They stay valid only if X was left as it is: no normalization,
+    # no scaling and the same genes.
+    stale_reasons = []
+    if params.normalization != "none":
+        stale_reasons.append(f"normalization='{params.normalization}' rewrote X")
+    if scale_applied:
+        stale_reasons.append("scaling rewrote X")
+    if not adata.var_names.equals(input_genes):
+        stale_reasons.append("gene filtering or selection changed the genes of X")
+    discarded = (
+        await _discard_stale_embeddings(adata, ctx, " and ".join(stale_reasons))
+        if stale_reasons
+        else []
+    )
+    adata.uns["preprocessing"]["discarded_embeddings"] = discarded
     adata.uns["preprocessing"]["completed"] = True
     adata.uns["preprocessing"]["scale_requested"] = params.scale
     adata.uns["preprocessing"]["scale_applied"] = scale_applied
