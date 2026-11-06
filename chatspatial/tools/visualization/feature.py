@@ -369,6 +369,14 @@ async def _create_multi_feature_plot(
         use_tight_layout=False,
     )
 
+    # Spatial gene panels are drawn by plot_spatial_feature at the automatic
+    # spot size; obs-column panels in the same figure must match them.
+    obs_spot_size = (
+        auto_spot_size(adata, params.spot_size, basis="spatial")
+        if basis == "spatial"
+        else 20
+    )
+
     for i, feature in enumerate(features):
         if i >= len(axes):
             break
@@ -458,7 +466,7 @@ async def _create_multi_feature_plot(
                         coords[mask, 0],
                         coords[mask, 1],
                         c=[colors[j]],
-                        s=20,
+                        s=obs_spot_size,
                         alpha=params.alpha,
                         label=cat,
                     )
@@ -468,7 +476,7 @@ async def _create_multi_feature_plot(
                     coords[:, 1],
                     c=values,
                     cmap=params.colormap,
-                    s=20,
+                    s=obs_spot_size,
                     alpha=params.alpha,
                 )
                 if params.show_colorbar:

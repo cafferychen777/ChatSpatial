@@ -739,3 +739,37 @@ async def test_multi_feature_plot_applies_requested_wspace_verbatim(
 
     assert captured["wspace"] == pytest.approx(0.42)
     plt.close(fig)
+
+
+@pytest.mark.asyncio
+async def test_multi_feature_spatial_panels_share_one_spot_size():
+    import anndata as ad
+
+    from chatspatial.tools.visualization.core import auto_spot_size
+
+    rng = np.random.default_rng(0)
+    adata = ad.AnnData(X=rng.poisson(2, (300, 6)).astype(np.float32))
+    adata.var_names = [f"g{i}" for i in range(6)]
+    adata.obsm["spatial"] = rng.random((300, 2)) * 100
+    adata.obs["ct"] = pd.Categorical(rng.choice(["a", "b"], 300))
+    adata.obs["score"] = rng.random(300)
+
+    fig = await viz_feature._create_multi_feature_plot(
+        adata,
+        VisualizationParameters(plot_type="feature", feature=["g0", "ct", "score"]),
+        None,
+        ["g0", "ct", "score"],
+        "spatial",
+        adata.obsm["spatial"],
+    )
+    try:
+        expected = auto_spot_size(adata, None, basis="spatial")
+        sizes = {
+            float(coll.get_sizes()[0])
+            for ax in fig.axes[:3]
+            for coll in ax.collections
+            if len(coll.get_sizes())
+        }
+        assert sizes == {expected}
+    finally:
+        plt.close(fig)
