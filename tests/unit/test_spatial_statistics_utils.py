@@ -1775,7 +1775,7 @@ def test_analyze_local_moran_success_with_fdr_and_persists_obs_uns(
             self.weights = weights
 
     class _FakeMoranLocal:
-        def __init__(self, expr, w, permutations, seed=None):
+        def __init__(self, expr, w, permutations, seed=None, keep_simulations=True):
             del w, permutations
             n = len(expr)
             self.Is = np.linspace(0.0, 1.0, n)
@@ -1841,7 +1841,7 @@ def test_analyze_local_moran_dense_connectivity_and_no_fdr_branch(
             self.weights = weights
 
     class _FakeMoranLocal:
-        def __init__(self, expr, w, permutations, seed=None):
+        def __init__(self, expr, w, permutations, seed=None, keep_simulations=True):
             del expr, w, permutations
             n = adata.n_obs
             self.Is = np.linspace(0.1, 1.0, n)
@@ -1891,7 +1891,9 @@ def test_analyze_local_moran_preserves_fdr_dependency_error(
             pass
 
     class _FakeMoranLocal:
-        def __init__(self, expr, _weights, permutations, seed=None):
+        def __init__(
+            self, expr, _weights, permutations, seed=None, keep_simulations=True
+        ):
             del permutations
             n = len(expr)
             self.Is = np.zeros(n)

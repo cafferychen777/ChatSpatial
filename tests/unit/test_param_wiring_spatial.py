@@ -535,7 +535,7 @@ def _install_fake_esda(monkeypatch: pytest.MonkeyPatch, recorded: dict) -> None:
     import importlib
 
     class _MoranLocal:
-        def __init__(self, y, w, permutations, seed=None):
+        def __init__(self, y, w, permutations, seed=None, keep_simulations=True):
             recorded.setdefault("local_moran_genes", 0)
             recorded["local_moran_genes"] += 1
             recorded["permutations"] = permutations

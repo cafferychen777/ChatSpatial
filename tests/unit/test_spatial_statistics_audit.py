@@ -319,3 +319,86 @@ def test_bivariate_moran_reports_skipped_pairs():
     assert set(result["bivariate_morans_i"]) == {"G0_vs_G1"}
     assert result["skipped_pairs"] == ["G0_vs_MISSING"]
     assert "G0_vs_MISSING" in result["warnings"][0]
+
+
+# ---------------------------------------------------------------------------
+# Local Moran's I: no kept simulations, p-values restored to exact float64
+# ---------------------------------------------------------------------------
+
+
+def _lisa_adata(seed: int, n_genes: int) -> ad.AnnData:
+    import squidpy as sq
+
+    rng = np.random.default_rng(seed)
+    coords = rng.uniform(0, 30, size=(220, 2))
+    gradient = coords[:, 0] / 30
+    X = np.column_stack(
+        [rng.poisson(1 + 5 * gradient**k) for k in range(n_genes)]
+    ).astype(np.float32)
+    adata = ad.AnnData(np.log1p(X))
+    adata.var_names = [f"G{i}" for i in range(n_genes)]
+    adata.obsm["spatial"] = coords
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        sq.gr.spatial_neighbors(adata, coord_type="generic", n_neighs=6)
+    return adata
+
+
+@pytest.mark.parametrize("seed, n_genes", [(0, 1), (1, 3), (2, 5)])
+@pytest.mark.parametrize("permutations", [99, 999])
+@pytest.mark.parametrize("fdr", [True, False])
+def test_local_moran_is_bit_identical_to_kept_simulations(
+    monkeypatch, seed, n_genes, permutations, fdr
+):
+    import esda.moran
+
+    params = SpatialStatisticsParameters(
+        analysis_type="local_moran",
+        genes=[f"G{i}" for i in range(n_genes)],
+        local_moran_permutations=permutations,
+        local_moran_fdr_correction=fdr,
+    )
+    new = _lisa_adata(seed, n_genes)
+    new_result = ss._analyze_local_moran(new, params, _Ctx())
+
+    original = esda.moran.Moran_Local
+
+    def _keep_simulations(*args, **kwargs):
+        kwargs["keep_simulations"] = True
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(esda.moran, "Moran_Local", _keep_simulations)
+    reference = _lisa_adata(seed, n_genes)
+    reference_result = ss._analyze_local_moran(reference, params, _Ctx())
+
+    for column in new.obs.columns:
+        a, b = new.obs[column].to_numpy(), reference.obs[column].to_numpy()
+        assert a.dtype == b.dtype, column
+        assert np.array_equal(a, b), column
+    assert new_result["results"] == reference_result["results"]
+
+
+@pytest.mark.parametrize("alternative", [None, "two-sided", "greater", "folded"])
+@pytest.mark.parametrize("permutations", [99, 999])
+def test_exact_permutation_pvalues_match_esda_float64(alternative, permutations):
+    from esda.moran import Moran_Local
+    from libpysal.weights import KNN
+
+    rng = np.random.default_rng(permutations)
+    coords = rng.uniform(0, 50, size=(300, 2))
+    y = rng.poisson(2, 300) + coords[:, 0] / 20
+    w = KNN.from_array(coords, k=6)
+    kwargs = {"permutations": permutations, "seed": 7, "alternative": alternative}
+    kept = Moran_Local(y, w, **kwargs)
+    light = Moran_Local(y, w, keep_simulations=False, **kwargs)
+
+    assert light.p_sim.dtype == np.float32
+    restored = ss._exact_permutation_pvalues(light.p_sim, permutations)
+    assert restored.dtype == np.float64
+    assert np.array_equal(restored, kept.p_sim)
+
+
+def test_exact_permutation_pvalues_leave_off_grid_values_alone():
+    values = np.array([0.0123, 0.5, np.nan])
+    out = ss._exact_permutation_pvalues(values, 999)
+    np.testing.assert_array_equal(out, values)

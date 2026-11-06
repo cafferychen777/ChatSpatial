@@ -2172,6 +2172,28 @@ def _analyze_spatial_centrality(
         raise ProcessingError(f"Spatial centrality analysis failed: {e}") from e
 
 
+def _exact_permutation_pvalues(p_values: Any, permutations: int) -> np.ndarray:
+    """Restore permutation p-values to the exact float64 multiples they are.
+
+    A permutation p-value is (count + 1) / (permutations + 1), a multiple of
+    1 / (permutations + 1). esda returns it in float32 when the simulations are
+    not kept, about 1e-8 off the float64 value it computes when they are.
+    Rounding to the nearest multiple recovers that value bit for bit. If the
+    values are not on that grid (another esda p-value definition), they are
+    returned unchanged in float64.
+    """
+    values = np.asarray(p_values, dtype=np.float64)
+    if not permutations:
+        return values
+    scaled = values * (permutations + 1)
+    finite = np.isfinite(scaled)
+    if not np.allclose(scaled[finite], np.round(scaled[finite]), rtol=0, atol=1e-3):
+        return values
+    exact = values.copy()
+    exact[finite] = np.round(scaled[finite]) / (permutations + 1)
+    return exact
+
+
 def _analyze_local_moran(
     adata: ad.AnnData,
     params: SpatialStatisticsParameters,
@@ -2275,19 +2297,22 @@ def _analyze_local_moran(
             # consistent dtypes (float64) for matrix operations
             expr = expr.astype(np.float64, copy=False)
 
-            # Run PySAL Local Moran's I with permutation testing
+            # Run PySAL Local Moran's I with permutation testing. Not keeping
+            # the simulations saves an n_spots x permutations float64 array
+            # per gene; esda then returns p_sim in float32, restored below.
             lisa = moran.Moran_Local(
                 expr,
                 w,
                 permutations=permutations,
                 seed=_ANALYSIS_SEEDS["local_moran"],
+                keep_simulations=False,
             )
 
             # Store local I values in adata.obs
             adata.obs[f"{gene}_local_morans"] = lisa.Is
 
             # Get p-values from permutation test
-            p_values = lisa.p_sim
+            p_values = _exact_permutation_pvalues(lisa.p_sim, permutations)
 
             # Apply FDR correction if requested
             if use_fdr and permutations > 0:
