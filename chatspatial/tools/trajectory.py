@@ -611,10 +611,12 @@ def compute_dpt_trajectory(
                 f"Use valid cell ID from adata.obs_names or omit to auto-select."
             )
     else:
-        # Use first diffusion component for principled root selection
-        # (consistent with Palantir heuristic, sign-invariant)
-        if "X_diffmap" in adata.obsm:
-            dc1 = adata.obsm["X_diffmap"][:, 0]
+        # Extreme of the first informative diffusion component, as Palantir
+        # does (sign-invariant). Column 0 of scanpy's X_diffmap is the
+        # steady-state eigenvector, which is near-constant and peaks at a
+        # dense cell, often mid-trajectory; DC1 is column 1.
+        if "X_diffmap" in adata.obsm and adata.obsm["X_diffmap"].shape[1] > 1:
+            dc1 = adata.obsm["X_diffmap"][:, 1]
             adata.uns["iroot"] = int(np.argmax(np.abs(dc1)))
         else:
             adata.uns["iroot"] = 0

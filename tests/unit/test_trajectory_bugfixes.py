@@ -148,8 +148,9 @@ class TestDPTAutoRoot:
         # Manually set diffmap so cell at index 3 has largest abs value
         n_comps = adata.obsm["X_diffmap"].shape[1]
         adata.obsm["X_diffmap"] = np.zeros((adata.n_obs, n_comps), dtype=np.float64)
-        adata.obsm["X_diffmap"][3, 0] = -2.5  # largest absolute
-        adata.obsm["X_diffmap"][0, 0] = 1.0  # smaller absolute
+        adata.obsm["X_diffmap"][3, 1] = -2.5  # largest absolute DC1 (column 1)
+        adata.obsm["X_diffmap"][0, 1] = 1.0  # smaller absolute
+        adata.obsm["X_diffmap"][5, 0] = 9.0  # steady state (column 0) is ignored
 
         compute_dpt_trajectory(adata, root_cells=None)
 
@@ -210,3 +211,31 @@ def test_spatial_similarity_kernel_rejects_degenerate_coordinates():
     from chatspatial.tools.trajectory import _spatial_similarity_kernel
 
     assert _spatial_similarity_kernel(np.ones((5, 2))) is None
+
+
+def test_dpt_auto_root_sits_at_an_end_of_the_trajectory():
+    import anndata as ad
+    import scanpy as sc
+    from scipy.stats import spearmanr
+
+    from chatspatial.tools.trajectory import compute_dpt_trajectory
+
+    # A linear trajectory, denser in the middle: the steady-state component
+    # (X_diffmap[:, 0]) peaks mid-way, DC1 at an end.
+    rng = np.random.default_rng(4)
+    n = 600
+    t = np.concatenate([rng.random(n // 2), 0.5 + 0.12 * rng.standard_normal(n // 2)])
+    t = t.clip(0, 1)
+    centers = np.linspace(0, 1, 10)
+    X = 1 / (1 + np.exp(-(t[:, None] - centers[None, :]) * 12))
+    X = X + 0.03 * rng.standard_normal((n, 10))
+    adata = ad.AnnData(X=X.astype(np.float32))
+    sc.pp.pca(adata, n_comps=5)
+    sc.pp.neighbors(adata, n_neighbors=15)
+
+    compute_dpt_trajectory(adata)
+
+    root_time = t[adata.uns["iroot"]]
+    assert min(root_time, 1 - root_time) < 0.05
+    rho = spearmanr(adata.obs["dpt_pseudotime"], t)[0]
+    assert abs(rho) > 0.95
