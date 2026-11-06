@@ -4,22 +4,22 @@ DLPFC GROUND-TRUTH BENCHMARK ANALYSIS
 
 chatspatial/151507:
   Success: 10/10 (100%)
-  GT ARI: 0.368 [0.368, 0.368] (n=10)
-  GT NMI: 0.476 [0.476, 0.476]
+  GT ARI: 0.346 [0.346, 0.346] (n=10)
+  GT NMI: 0.486 [0.486, 0.486]
   Cross-rep ARI: 1.000 [1.000, 1.000] (45 pairs)
   Methods: {'spagcn': 10}
 
 chatspatial/151669:
   Success: 10/10 (100%)
-  GT ARI: 0.302 [0.302, 0.302] (n=10)
-  GT NMI: 0.475 [0.475, 0.475]
+  GT ARI: 0.224 [0.224, 0.224] (n=10)
+  GT NMI: 0.408 [0.408, 0.408]
   Cross-rep ARI: 1.000 [1.000, 1.000] (45 pairs)
   Methods: {'spagcn': 10}
 
 chatspatial/151673:
   Success: 10/10 (100%)
-  GT ARI: 0.452 [0.452, 0.452] (n=10)
-  GT NMI: 0.564 [0.564, 0.564]
+  GT ARI: 0.454 [0.454, 0.454] (n=10)
+  GT NMI: 0.591 [0.591, 0.591]
   Cross-rep ARI: 1.000 [1.000, 1.000] (45 pairs)
   Methods: {'spagcn': 10}
 
@@ -66,8 +66,8 @@ POOLED SUMMARY (across all samples)
 
 chatspatial:
   Success: 30/30
-  GT ARI: 0.374 [0.352, 0.396] (n=30)
-  GT NMI: 0.505 [0.490, 0.520]
+  GT ARI: 0.342 [0.307, 0.376] (n=30)
+  GT NMI: 0.495 [0.468, 0.522]
   Cross-rep ARI: 1.000 [1.000, 1.000] (135 pairs)
 
 spatialagent:

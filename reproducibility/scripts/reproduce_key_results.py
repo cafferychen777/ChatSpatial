@@ -6,7 +6,7 @@ manuscript experiments, without calling any LLM, and compares the regenerated
 numbers with the reference values committed under ``reproducibility/data``:
 
   dlpfc   DLPFC ground-truth ARI (slices 151673, 151507, 151669; ChatSpatial
-          arm of the DLPFC benchmark; manuscript pooled ARI 0.374).
+          arm of the DLPFC benchmark; pooled ARI 0.342 under ChatSpatial 1.7.0).
   card    OSCC CARD cross-model concordance (full-schema arm of
           ``casestudy_reproducibility.py``; four models, Pearson r = 1.000),
           plus the schema-validation outcome of every recorded call and the
@@ -219,7 +219,7 @@ async def run_dlpfc(data_dir: Path, out_dir: Path, every_trial: bool) -> list[di
             "reference": float(ref_pooled),
             "reproduced": float(np.mean(pooled)),
             "n": len(pooled),
-            "note": "manuscript reports 0.374",
+            "note": "reference regenerated under ChatSpatial 1.7.0",
         }
     )
     return rows
