@@ -201,6 +201,32 @@ def _summarize_confidence(
     return summary
 
 
+def _predicted_class_confidence(
+    probabilities: Any,
+    labels: Any,
+    *,
+    digits: int,
+) -> np.ndarray:
+    """Per-cell probability of the predicted class, rounded like ``round``.
+
+    ``probabilities`` is a cells x classes DataFrame, in which case ``labels``
+    names each cell's class (cells whose label is not a column stay NaN), or a
+    2-D array, in which case the most probable class is taken.
+    """
+    if isinstance(probabilities, pd.DataFrame):
+        values = probabilities.to_numpy(dtype=float)
+        columns = probabilities.columns.get_indexer(np.asarray(labels, dtype=object))
+    else:
+        values = np.asarray(probabilities, dtype=float)
+        columns = values.argmax(axis=1)
+    confidence = np.full(values.shape[0], np.nan, dtype=float)
+    known = np.flatnonzero(columns >= 0)
+    picked = values[known, columns[known]]
+    # Python's round, value by value, so the result equals the per-cell loop.
+    confidence[known] = [round(float(value), digits) for value in picked]
+    return confidence
+
+
 def _store_confidence_if_available(
     adata: Any,
     confidence_key: str,
@@ -1205,16 +1231,14 @@ async def _annotate_with_scanvi(
         probs = spatial_model.predict(soft=True)
         predicted_labels = adata_subset.obs[cell_type_key].values
 
-        if isinstance(probs, pd.DataFrame):
-            # Each cell's confidence = P(predicted_class) for that cell
-            for i, ct in enumerate(predicted_labels):
-                if ct in probs.columns:
-                    per_cell_confidence[i] = round(float(probs.iloc[i][ct]), 3)
-        elif hasattr(probs, "shape") and probs.ndim == 2:
-            # Array form: use argmax index from predictions
-            pred_idx = probs.argmax(axis=1)
-            for i in range(len(pred_idx)):
-                per_cell_confidence[i] = round(float(probs[i, pred_idx[i]]), 3)
+        # Each cell's confidence = P(predicted_class) for that cell; the
+        # array form carries no labels, so its most probable class is used.
+        if isinstance(probs, pd.DataFrame) or (
+            hasattr(probs, "shape") and probs.ndim == 2
+        ):
+            per_cell_confidence = _predicted_class_confidence(
+                probs, predicted_labels, digits=3
+            )
 
     except Exception as e:
         await ctx.warning(f"Could not get confidence scores: {e}")
@@ -1615,9 +1639,9 @@ async def _annotate_with_cellassign(
                 + ", ".join(unknown_labels)
             )
         adata.obs[output_key] = predicted_labels
-
-        for i, label in enumerate(predicted_labels):
-            per_cell_confidence[i] = round(float(predictions.iloc[i][label]), 3)
+        per_cell_confidence = _predicted_class_confidence(
+            predictions, predicted_labels, digits=3
+        )
 
     else:
         # Other models return indices directly — no probability data

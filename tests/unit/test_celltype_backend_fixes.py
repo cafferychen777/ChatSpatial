@@ -237,3 +237,29 @@ async def test_cellassign_models_counts_layer_not_normalized_x(monkeypatch):
 
     assert seen["genes"] == ["gene_3", "gene_1", "gene_7"]
     np.testing.assert_array_equal(np.asarray(seen["X"]), counts[:, [3, 1, 7]])
+
+
+def test_predicted_class_confidence_equals_per_cell_loop():
+    from chatspatial.tools.annotation import _predicted_class_confidence
+
+    rng = np.random.default_rng(3)
+    types = ["B cell", "T/NK", "Mono"]
+    probs = pd.DataFrame(rng.dirichlet(np.ones(3), size=400), columns=types)
+    probs.iloc[0] = [0.0005, 0.4995, 0.5]  # rounding boundary
+    labels = probs.idxmax(axis=1).to_numpy(dtype=object)
+    labels[::7] = "absent"
+
+    expected = np.full(len(labels), np.nan)
+    for i, label in enumerate(labels):
+        if label in probs.columns:
+            expected[i] = round(float(probs.iloc[i][label]), 3)
+    got = _predicted_class_confidence(probs, pd.Categorical(labels), digits=3)
+    np.testing.assert_array_equal(got, expected)
+
+    array = probs.to_numpy()
+    expected_array = np.array(
+        [round(float(row[row.argmax()]), 3) for row in array], dtype=float
+    )
+    np.testing.assert_array_equal(
+        _predicted_class_confidence(array, None, digits=3), expected_array
+    )
