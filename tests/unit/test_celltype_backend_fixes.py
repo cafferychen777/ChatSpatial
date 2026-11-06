@@ -1,0 +1,92 @@
+"""Regression tests for annotation, deconvolution and integration backend fixes."""
+
+from __future__ import annotations
+
+import anndata as ad
+import numpy as np
+import pandas as pd
+import pytest
+
+from chatspatial.tools.deconvolution.base import prepare_deconvolution
+
+
+class RecordingCtx:
+    def __init__(self) -> None:
+        self.warnings: list[str] = []
+
+    async def warning(self, msg: str) -> None:
+        self.warnings.append(msg)
+
+    async def info(self, msg: str) -> None:
+        return None
+
+
+def _counts_pair(n_ref: int = 90, n_spots: int = 30, n_genes: int = 40):
+    rng = np.random.default_rng(0)
+    genes = [f"g{i}" for i in range(n_genes)]
+    reference = ad.AnnData(rng.poisson(3, (n_ref, n_genes)).astype(np.float32))
+    reference.var_names = genes
+    reference.obs_names = [f"cell_{i}" for i in range(n_ref)]
+    spatial = ad.AnnData(rng.poisson(6, (n_spots, n_genes)).astype(np.float32))
+    spatial.var_names = genes
+    spatial.obs_names = [f"spot_{i}" for i in range(n_spots)]
+    spatial.obsm["spatial"] = rng.uniform(0, 100, (n_spots, 2))
+    return spatial, reference
+
+
+# ---------------------------------------------------------------------------
+# Deconvolution: unlabeled reference cells
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_prepare_deconvolution_excludes_unlabeled_reference_cells():
+    spatial, reference = _counts_pair()
+    labels = np.array(["A"] * 30 + ["B"] * 30 + ["C"] * 30, dtype=object)
+    labels[:5] = None
+    reference.obs["ct"] = pd.Categorical(labels)
+    ctx = RecordingCtx()
+
+    data = await prepare_deconvolution(
+        spatial, reference, "ct", ctx, min_common_genes=5
+    )
+
+    assert sorted(data.cell_types) == ["A", "B", "C"]
+    assert data.reference.n_obs == 85
+    assert not data.reference.obs["ct"].isna().any()
+    assert any("5 of 90 reference cells" in w for w in ctx.warnings)
+    # The managed reference is untouched.
+    assert reference.n_obs == 90
+
+
+@pytest.mark.asyncio
+async def test_prepare_deconvolution_counts_only_labeled_types_for_minimum():
+    from chatspatial.utils.exceptions import DataError
+
+    spatial, reference = _counts_pair()
+    labels = np.array(["A"] * 90, dtype=object)
+    labels[:10] = None
+    reference.obs["ct"] = labels
+
+    with pytest.raises(DataError, match="at least 2 cell types, found 1"):
+        await prepare_deconvolution(
+            spatial, reference, "ct", RecordingCtx(), min_common_genes=5
+        )
+
+
+@pytest.mark.asyncio
+async def test_tangram_deconvolution_has_no_nan_cell_type():
+    pytest.importorskip("tangram")
+    from chatspatial.tools.deconvolution import tangram as tangram_backend
+
+    spatial, reference = _counts_pair()
+    labels = np.array(["A"] * 30 + ["B"] * 30 + ["C"] * 30, dtype=object)
+    labels[:5] = None
+    reference.obs["ct"] = labels
+    data = await prepare_deconvolution(
+        spatial, reference, "ct", RecordingCtx(), min_common_genes=5
+    )
+
+    proportions, _stats = tangram_backend.deconvolve(data, n_epochs=5)
+
+    assert sorted(proportions.columns) == ["A", "B", "C"]
