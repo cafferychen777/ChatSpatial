@@ -760,7 +760,21 @@ def _integrate_autocrine_detection(storage: CCCStorage, n_top: int) -> None:
             # significance -- not "strength > 0" -- decides what is a loop.
             pvalues = storage.pvalues
             pvalue_cols = _cell_pair_columns(pvalues, self_only=True)
-            if pvalues is not None and pvalue_cols and len(pvalues) == len(results):
+            pair_calls = storage.method_data.get("significant_pair_mask")
+            self_calls = (
+                [
+                    column
+                    for column in pair_calls.columns
+                    if str(column).partition("|")[0] == str(column).partition("|")[2]
+                ]
+                if isinstance(pair_calls, pd.DataFrame)
+                else []
+            )
+            if self_calls and len(pair_calls) == len(results):
+                # The backend's own call on the autocrine entry itself: same
+                # threshold and multiple-testing correction as n_significant.
+                mask = pair_calls[self_calls].to_numpy(dtype=bool).any(axis=1).copy()
+            elif pvalues is not None and pvalue_cols and len(pvalues) == len(results):
                 threshold = float(storage.statistics.get("pvalue_threshold", 0.05))
                 significant = (pvalues[pvalue_cols] <= threshold).any(axis=1)
                 # Pandas 3 may expose a read-only NumPy view under copy-on-write.
@@ -1607,10 +1621,17 @@ async def _analyze_communication_cellphonedb(
         n_cell_type_pairs = pval_array.shape[1]
         n_lr_pairs_total = pval_array.shape[0]
 
+        # Which (L-R pair, cell-type pair) entries are called significant; an
+        # L-R pair is significant when any of its entries is. Autocrine loops
+        # read the sender == receiver entries of this same call.
+        significant_entries = np.zeros(pval_array.shape, dtype=bool)
+
         if correction_method == "none":
             # No correction: use minimum p-value (not recommended)
             min_pvals = np.nanmin(pval_array, axis=1)
             mask = min_pvals < threshold
+            with np.errstate(invalid="ignore"):
+                significant_entries = pval_array < threshold
 
             await ctx.warning(
                 f"Multiple testing correction disabled. With {n_cell_type_pairs} cell type pairs, consider using 'fdr_bh' or 'bonferroni'."
@@ -1659,6 +1680,8 @@ async def _analyze_communication_cellphonedb(
                         ctx=ctx,
                         feature="CellPhoneDB interaction p-value correction",
                     )
+
+                significant_entries[i, valid_mask_lr] = reject_this_lr
 
                 # This L-R pair is significant if ANY cell type pair
                 # is significant after correction
@@ -1757,6 +1780,16 @@ async def _analyze_communication_cellphonedb(
                 # Row-aligned with `results`; lets autocrine detection reuse the
                 # correction applied here instead of re-deriving it.
                 "significant_lr_mask": np.asarray(mask, dtype=bool),
+                # The same call per cell-type pair (columns of `pvalues`).
+                "significant_pair_mask": (
+                    pd.DataFrame(
+                        significant_entries,
+                        index=pvalues.index,
+                        columns=ct_pair_cols,
+                    )
+                    if ct_pair_cols
+                    else None
+                ),
             },
         )
 
