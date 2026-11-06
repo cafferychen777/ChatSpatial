@@ -273,3 +273,44 @@ async def test_batch_highlight_raises_on_all_nan_batch(minimal_spatial_adata):
             ),
             context=DummyCtx(),
         )
+
+
+@pytest.mark.asyncio
+async def test_integration_colors_match_the_spatial_feature_map(minimal_spatial_adata):
+    import matplotlib.pyplot as plt
+    from matplotlib.colors import to_hex
+
+    from chatspatial.tools.visualization.core import plot_spatial_feature
+
+    adata = minimal_spatial_adata.copy()
+    adata.obsm["X_umap"] = np.random.default_rng(0).random((adata.n_obs, 2))
+    # First appearance s3, s1, s2 differs from category order s1, s2, s3.
+    order = np.array(["s3", "s1", "s2"])[np.arange(adata.n_obs) % 3]
+    adata.obs["batch"] = pd.Categorical(order, categories=["s1", "s2", "s3"])
+
+    fig = await viz_integ.create_batch_integration_visualization(
+        adata,
+        VisualizationParameters(
+            plot_type="integration", subtype="batch", batch_key="batch"
+        ),
+    )
+    fig2, ax2 = plt.subplots()
+    try:
+        umap = {
+            text.get_text(): to_hex(handle.get_facecolor()[0])
+            for text, handle in zip(
+                fig.axes[0].get_legend().get_texts(),
+                fig.axes[0].get_legend().legend_handles,
+            )
+        }
+        assert list(umap) == ["s1", "s2", "s3"]
+        plot_spatial_feature(
+            adata, ax2, feature="batch", params=VisualizationParameters(alpha=1.0)
+        )
+        faces = ax2.collections[0].get_facecolors()
+        for label in ["s1", "s2", "s3"]:
+            first = int(np.flatnonzero(order == label)[0])
+            assert to_hex(faces[first]) == umap[label]
+    finally:
+        plt.close(fig)
+        plt.close(fig2)

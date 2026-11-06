@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Optional
 
 import matplotlib.pyplot as plt
 import numpy as np
+import pandas as pd
 
 from ...models.data import VisualizationParameters
 from ...utils.adata_utils import validate_obs_column
@@ -26,6 +27,26 @@ if TYPE_CHECKING:
 # =============================================================================
 # Main Entry Point
 # =============================================================================
+
+
+def _levels_and_colors(values: pd.Series, cmap: Optional[str]) -> tuple[list, list]:
+    """Present levels in category order and their colors.
+
+    Colors are indexed by the full category list, exactly as
+    ``plot_spatial_feature`` indexes them, so a batch or cluster has the same
+    color here as on the spatial map and the feature UMAP. ``unique()`` order
+    (first appearance) gave the same label a different color in each view.
+    """
+    categorical = pd.Categorical(values)
+    palette = get_category_colors(max(len(categorical.categories), 1), cmap)
+    present = set(categorical.codes[categorical.codes >= 0].tolist())
+    levels = [
+        category
+        for code, category in enumerate(categorical.categories)
+        if code in present
+    ]
+    colors = [palette[categorical.categories.get_loc(level)] for level in levels]
+    return levels, colors
 
 
 async def create_batch_integration_visualization(
@@ -96,10 +117,7 @@ async def _create_umap_by_batch(
 
     umap_coords = adata.obsm["X_umap"]
     batch_values = adata.obs[batch_key]
-    unique_batches = batch_values.dropna().unique()
-
-    # Get colors
-    colors = get_category_colors(len(unique_batches), params.colormap)
+    unique_batches, colors = _levels_and_colors(batch_values, params.colormap)
 
     # Plot each batch
     for i, batch in enumerate(unique_batches):
@@ -177,10 +195,7 @@ async def _create_umap_by_cluster(
 
     umap_coords = adata.obsm["X_umap"]
     cluster_values = adata.obs[cluster_key]
-    unique_clusters = cluster_values.dropna().unique()
-
-    # Get colors
-    colors = get_category_colors(len(unique_clusters), params.colormap)
+    unique_clusters, colors = _levels_and_colors(cluster_values, params.colormap)
 
     # Plot each cluster
     for i, cluster in enumerate(unique_clusters):
@@ -247,7 +262,7 @@ async def _create_batch_highlight(
 
     umap_coords = adata.obsm["X_umap"]
     batch_values = adata.obs[batch_key]
-    unique_batches = batch_values.dropna().unique()
+    unique_batches, colors = _levels_and_colors(batch_values, params.colormap)
     n_batches = len(unique_batches)
 
     if n_batches == 0:
@@ -270,9 +285,6 @@ async def _create_batch_highlight(
 
     fig, axes = plt.subplots(n_rows, n_cols, figsize=figsize, dpi=params.dpi)
     axes = np.atleast_2d(axes).flatten()
-
-    # Get colors
-    colors = get_category_colors(n_batches, params.colormap)
 
     # Plot each batch
     for i, batch in enumerate(unique_batches):
