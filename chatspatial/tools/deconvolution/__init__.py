@@ -32,6 +32,7 @@ if TYPE_CHECKING:
 from ...models.analysis import DeconvolutionResult
 from ...models.data import DeconvolutionParameters
 from ...utils.adata_utils import (
+    annotation_candidate,
     ensure_unique_var_names,
     store_analysis_metadata,
     validate_obs_column,
@@ -297,7 +298,9 @@ async def deconvolve_spatial_data(
     # Publish onto a fresh copy only after the backend has completed. This keeps
     # preparation, backend, metadata, and export failures from contaminating the
     # managed dataset while avoiding another full copy during model execution.
-    result_adata = await run_sync(spatial_adata.copy)
+    # Only obs columns and obsm/uns entries are added (and gene names made
+    # unique), so the candidate shares the source matrices.
+    result_adata = annotation_candidate(spatial_adata)
     ensure_unique_var_names(result_adata, "spatial data")
 
     # Store results in AnnData
