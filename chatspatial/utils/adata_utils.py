@@ -1370,6 +1370,9 @@ async def ensure_unique_var_names_async(
 # =============================================================================
 
 
+_INTEGER_CHECK_BLOCK = 1 << 18
+
+
 def check_is_integer_counts(X: Any, sample_size: int = 1000) -> tuple[bool, bool, bool]:
     """Check if a matrix contains integer counts.
 
@@ -1413,11 +1416,23 @@ def check_is_integer_counts(X: Any, sample_size: int = 1000) -> tuple[bool, bool
             idx = rng.integers(0, total, size=effective_size)
             sample = flat[idx]
 
-    has_negatives = bool(np.any(sample < 0))
-    has_decimals = not np.allclose(sample, np.round(sample), atol=1e-6, rtol=0)
+    # Scan in fixed-size blocks: rounding the whole array at once allocates
+    # several temporaries of its size, which for a large count matrix costs
+    # gigabytes. The decimal test stops at the first block that fails.
+    has_negatives = False
+    has_decimals = False
+    sample = np.ravel(sample)
+    for start in range(0, sample.size, _INTEGER_CHECK_BLOCK):
+        block = sample[start : start + _INTEGER_CHECK_BLOCK]
+        if not has_negatives:
+            has_negatives = bool(np.any(block < 0))
+        if not has_decimals:
+            has_decimals = not np.allclose(block, np.round(block), atol=1e-6, rtol=0)
+        if has_negatives and has_decimals:
+            break
     is_integer = not has_negatives and not has_decimals
 
-    return is_integer, has_negatives, bool(has_decimals)
+    return is_integer, has_negatives, has_decimals
 
 
 def ensure_counts_layer(

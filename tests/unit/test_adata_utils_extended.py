@@ -1079,3 +1079,54 @@ class TestLogNormalizedView:
 
         assert complete.n_vars == 3
         assert current.n_vars == 2
+
+
+def _integer_check_reference(values: np.ndarray) -> tuple[bool, bool, bool]:
+    has_negatives = bool(np.any(values < 0))
+    has_decimals = not np.allclose(values, np.round(values), atol=1e-6, rtol=0)
+    return (not has_negatives and not has_decimals, has_negatives, has_decimals)
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0],
+        [1.0, 2.5, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, -1.0],
+        [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 0.5],
+        [1.0, 2.0, 3.0, -4.0, 5.0, 6.0, 7.0, 8.0, 9.0],
+        [1.0, np.nan, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0],
+        [1.0, np.inf, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0],
+        [1.0, 2.0000001, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0],
+    ],
+)
+def test_check_is_integer_counts_blocks_match_whole_array_scan(
+    monkeypatch: pytest.MonkeyPatch, values
+):
+    monkeypatch.setattr(au, "_INTEGER_CHECK_BLOCK", 4)
+    data = np.asarray(values, dtype=np.float64)
+    matrix = sparse.csr_matrix(data.reshape(3, 3))
+    matrix.data = data  # keep explicit entries, including NaN and inf
+    assert au.check_is_integer_counts(matrix) == _integer_check_reference(data)
+    assert au.check_is_integer_counts(data.reshape(3, 3)) == (
+        _integer_check_reference(data)
+    )
+
+
+def test_check_is_integer_counts_memory_does_not_scale_with_matrix():
+    import tracemalloc
+
+    n_values = 1 << 22
+    data = np.full(n_values, 3.0, dtype=np.float32)
+    indptr = np.linspace(0, n_values, 1025).astype(np.int64)
+    indices = np.tile(np.arange(n_values // 1024, dtype=np.int32), 1024)
+    matrix = sparse.csr_matrix((data, indices, indptr), shape=(1024, n_values // 1024))
+
+    tracemalloc.start()
+    try:
+        result = au.check_is_integer_counts(matrix)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert result == (True, False, False)
+    assert peak < data.nbytes // 2
