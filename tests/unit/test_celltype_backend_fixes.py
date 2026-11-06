@@ -436,3 +436,66 @@ def test_scanorama_handles_interleaved_batches():
     np.testing.assert_allclose(
         interleaved.obsm["X_scanorama"], expected, rtol=1e-6, atol=1e-7
     )
+
+
+# ---------------------------------------------------------------------------
+# annotate_cell_types: the reference is shared read-only, not deep-copied
+# ---------------------------------------------------------------------------
+
+
+class _DatasetCtx(RecordingCtx):
+    def __init__(self, datasets):
+        super().__init__()
+        self.datasets = datasets
+
+    async def get_adata(self, data_id):
+        return self.datasets[data_id]
+
+    async def set_adata(self, data_id, adata):
+        self.datasets[data_id] = adata
+
+
+@pytest.mark.asyncio
+async def test_annotation_shares_reference_matrices_but_isolates_metadata(
+    monkeypatch,
+):
+    from chatspatial.models.data import AnnotationParameters
+    from chatspatial.tools import annotation as ann
+    from chatspatial.utils.adata_utils import ensure_unique_var_names
+
+    spatial, reference = _counts_pair()
+    reference.var_names = ["dup"] * 2 + list(reference.var_names[2:])
+    reference.obs["ct"] = ["A"] * 45 + ["B"] * 45
+    reference.layers["counts"] = reference.X.copy()
+    reference.raw = reference.copy()
+    seen = {}
+
+    async def _fake_tangram(adata, params, ctx, output_key, confidence_key, ref, **_):
+        seen["shares_x"] = ref.X is reference.X
+        seen["shares_counts"] = ref.layers["counts"] is reference.layers["counts"]
+        ensure_unique_var_names(ref)  # what the scANVI and SingleR paths do
+        ref.obs["_scvi_labels"] = 0
+        ref.uns["_scvi_uuid"] = "x"
+        ref.layers["new"] = ref.X
+        adata.obs[output_key] = "A"
+        return ann.AnnotationMethodOutput(["A"], {"A": adata.n_obs}, {})
+
+    monkeypatch.setattr(ann, "_annotate_with_tangram", _fake_tangram)
+    import chatspatial.utils.results_export as results_export
+
+    monkeypatch.setattr(
+        results_export, "export_analysis_result", lambda *_a, **_k: None
+    )
+    ctx = _DatasetCtx({"q": spatial, "ref": reference})
+    params = AnnotationParameters(
+        method="tangram", reference_data_id="ref", cell_type_key="ct"
+    )
+
+    await ann.annotate_cell_types("q", ctx, params)
+
+    assert seen == {"shares_x": True, "shares_counts": True}
+    assert ctx.datasets["ref"] is reference
+    assert list(reference.var_names[:2]) == ["dup", "dup"]
+    assert "_scvi_labels" not in reference.obs
+    assert "_scvi_uuid" not in reference.uns
+    assert set(reference.layers) == {"counts"}

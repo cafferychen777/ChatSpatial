@@ -1919,7 +1919,10 @@ async def annotate_cell_types(
     reference_adata = None
     if params.method in ["tangram", "scanvi", "singler"] and params.reference_data_id:
         reference_source = await ctx.get_adata(params.reference_data_id)
-        reference_adata = reference_source.copy()
+        # The reference is only read. Its matrices are shared, while obs, var
+        # and uns are copied, so name repairs and model registration stay in
+        # this workspace; a full copy duplicated X, raw and every layer.
+        reference_adata = shallow_copy_adata(reference_source)
 
     # Generate output keys in ONE place (single-point control)
     # Suffix encodes reference_data_id for reference-sensitive methods
