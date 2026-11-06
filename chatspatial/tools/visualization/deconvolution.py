@@ -483,11 +483,9 @@ async def _create_scatterpie_plot(
     base_radius = coord_range * 0.02
     pie_radius = base_radius * params.pie_scale
 
-    for (x, y), (_, prop_row) in zip(
-        coords_plot, proportions_plot.iterrows(), strict=True
+    for (x, y), prop_values in zip(
+        coords_plot, proportions_plot.to_numpy(), strict=True
     ):
-        prop_values = prop_row.values
-
         if prop_values.sum() == 0:
             continue
 
@@ -507,7 +505,10 @@ async def _create_scatterpie_plot(
                     linewidth=0.5,
                     alpha=params.scatterpie_alpha,
                 )
-                ax.add_patch(wedge)
+                # The axis limits are set explicitly below, so skip
+                # add_patch's per-wedge data-limit update, which dominated
+                # the run time with tens of thousands of wedges.
+                ax.add_artist(wedge)
                 start_angle += angle
 
     x_min, x_max = coords_plot[:, 0].min(), coords_plot[:, 0].max()

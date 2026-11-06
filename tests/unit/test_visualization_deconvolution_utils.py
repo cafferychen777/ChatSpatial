@@ -838,3 +838,26 @@ async def test_deconvolution_views_share_cell_type_colors_and_orientation(
     finally:
         for fig in figs.values():
             plt.close(fig)
+
+
+@pytest.mark.asyncio
+async def test_scatterpie_draws_one_wedge_per_visible_proportion(
+    minimal_spatial_adata, monkeypatch
+):
+    import matplotlib.pyplot as plt
+
+    adata = minimal_spatial_adata.copy()
+    data = _mock_deconv_data(adata)
+
+    async def _fake_data(*_args, **_kwargs):
+        return data
+
+    monkeypatch.setattr(viz_deconv, "get_deconvolution_data", _fake_data)
+    fig = await viz_deconv._create_scatterpie_plot(
+        adata, VisualizationParameters(plot_type="deconvolution", subtype="pie")
+    )
+    try:
+        expected = int((data.proportions.to_numpy() > 0.01).sum())
+        assert len(fig.axes[0].patches) == expected
+    finally:
+        plt.close(fig)
