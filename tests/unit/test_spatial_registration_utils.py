@@ -647,8 +647,9 @@ def test_prepare_paste_slices_copies_alt_key_to_spatial(minimal_spatial_adata):
     s = slices[0]
 
     assert "spatial" in s.obsm
-    assert "X_spatial" in s.obsm
-    np.testing.assert_array_equal(s.obsm["spatial"], s.obsm["X_spatial"])
+    np.testing.assert_array_equal(s.obsm["spatial"], coords)
+    # The slice is a PASTE workspace: counts, gene names and coordinates only.
+    assert not s.layers and s.raw is None
 
 
 def test_register_paste_pairwise_normalizes_before_align(
