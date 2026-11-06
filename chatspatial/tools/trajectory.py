@@ -43,6 +43,9 @@ from ..utils.mcp_utils import suppress_output
 # Every method resolves one starting cell, and that choice sets the direction
 # of the whole pseudotime, so it is recorded in one place regardless of method.
 TRAJECTORY_ROOT_KEY = "trajectory_root_cell"
+# How that starting cell was chosen (user-given, or which component's extreme),
+# so the result says what the origin of the pseudotime rests on.
+TRAJECTORY_ROOT_SELECTION_KEY = "trajectory_root_selection"
 # The spatial kernel weight that actually shaped the transition matrix, which
 # is not always the one asked for: it drops to zero without spatial
 # coordinates, and palantir and dpt never build a spatial kernel at all.
@@ -542,9 +545,16 @@ def infer_pseudotime_palantir(
 
     if root_cells is not None and len(root_cells) > 0:
         start_cell = root_cells[0]
+        adata.uns[TRAJECTORY_ROOT_SELECTION_KEY] = (
+            "root_cells[0], moved to the nearest diffusion-boundary cell"
+        )
     else:
         # Sign-invariant: pick cell with largest absolute value in first DC
         start_cell = ms_data.iloc[:, 0].abs().idxmax()
+        adata.uns[TRAJECTORY_ROOT_SELECTION_KEY] = (
+            "auto: max |DC1| of the multiscale diffusion space, moved to the "
+            "nearest diffusion-boundary cell"
+        )
 
     pr_res = palantir.core.run_palantir(
         ms_data, start_cell, num_waypoints=num_waypoints
@@ -605,6 +615,7 @@ def compute_dpt_trajectory(
     if root_cells is not None and len(root_cells) > 0:
         if root_cells[0] in adata.obs_names:
             adata.uns["iroot"] = np.where(adata.obs_names == root_cells[0])[0][0]
+            adata.uns[TRAJECTORY_ROOT_SELECTION_KEY] = "root_cells[0]"
         else:
             raise ParameterError(
                 f"Root cell '{root_cells[0]}' not found. "
@@ -618,8 +629,14 @@ def compute_dpt_trajectory(
         if "X_diffmap" in adata.obsm and adata.obsm["X_diffmap"].shape[1] > 1:
             dc1 = adata.obsm["X_diffmap"][:, 1]
             adata.uns["iroot"] = int(np.argmax(np.abs(dc1)))
+            adata.uns[TRAJECTORY_ROOT_SELECTION_KEY] = (
+                "auto: max |DC1| (X_diffmap[:, 1])"
+            )
         else:
             adata.uns["iroot"] = 0
+            adata.uns[TRAJECTORY_ROOT_SELECTION_KEY] = (
+                "fallback: first cell (no diffusion map)"
+            )
     adata.uns[TRAJECTORY_ROOT_KEY] = str(adata.obs_names[adata.uns["iroot"]])
 
     try:
@@ -689,6 +706,7 @@ async def analyze_trajectory(
     # read back as this run's root, spatial weight and terminal-state outcome.
     for run_key in (
         TRAJECTORY_ROOT_KEY,
+        TRAJECTORY_ROOT_SELECTION_KEY,
         TRAJECTORY_SPATIAL_WEIGHT_KEY,
         TRAJECTORY_TERMINAL_STATES_KEY,
     ):
@@ -855,8 +873,9 @@ async def analyze_trajectory(
     elif method_used == "dpt":
         results_keys_dict["uns"].append("iroot")
 
-    if TRAJECTORY_ROOT_KEY in adata.uns:
-        results_keys_dict["uns"].append(TRAJECTORY_ROOT_KEY)
+    for root_key in (TRAJECTORY_ROOT_KEY, TRAJECTORY_ROOT_SELECTION_KEY):
+        if root_key in adata.uns:
+            results_keys_dict["uns"].append(root_key)
 
     parameters_dict: dict[str, Any] = {"spatial_weight": params.spatial_weight}
     if method_used == "cellrank":
@@ -881,6 +900,12 @@ async def analyze_trajectory(
         "velocity_computed": velocity_available,
         "pseudotime_key": pseudotime_key,
     }
+    for stat_name, uns_key in (
+        ("root_cell", TRAJECTORY_ROOT_KEY),
+        ("root_selection", TRAJECTORY_ROOT_SELECTION_KEY),
+    ):
+        if uns_key in adata.uns:
+            statistics_dict[stat_name] = str(adata.uns[uns_key])
 
     analysis_key = _build_trajectory_key(params)
     store_analysis_metadata(

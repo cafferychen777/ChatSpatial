@@ -2241,3 +2241,27 @@ def test_velocity_counts_copy_is_single_and_leaves_sources_untouched():
     adata.X.data *= 2
     assert (adata.layers["counts"] != counts).nnz == 0
     assert (adata.raw.X != raw_before).nnz == 0
+
+
+@pytest.mark.asyncio
+async def test_dpt_metadata_records_root_cell_and_component(
+    minimal_spatial_adata, monkeypatch: pytest.MonkeyPatch
+):
+    import scanpy as sc
+
+    adata = minimal_spatial_adata.copy()
+    sc.pp.pca(adata, n_comps=5)
+    sc.pp.neighbors(adata, n_neighbors=5)
+    monkeypatch.setattr(
+        "chatspatial.utils.results_export.export_analysis_result",
+        lambda *_a, **_k: [],
+    )
+
+    ctx = _VelCtx(adata)
+    await traj.analyze_trajectory("d", ctx, traj.TrajectoryParameters(method="dpt"))
+
+    result = ctx._adata
+    stats = result.uns["trajectory_dpt_metadata"]["statistics"]
+    iroot = int(np.argmax(np.abs(result.obsm["X_diffmap"][:, 1])))
+    assert stats["root_cell"] == str(result.obs_names[iroot])
+    assert stats["root_selection"] == "auto: max |DC1| (X_diffmap[:, 1])"
