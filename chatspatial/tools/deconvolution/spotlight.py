@@ -134,9 +134,10 @@ def deconvolve(
 
                         mgs_df <- data.frame(
                             gene = rownames(top_markers),
-                            cluster = ct,
-                            mean.AUC = -log10(top_markers$p.value + 1e-10)
+                            cluster = ct
                         )
+                        # SPOTlight reads the marker weights from weight_id.
+                        mgs_df[[weight_id]] <- -log10(top_markers$p.value + 1e-10)
                         mgs_list[[ct]] <- mgs_df
                     }
 

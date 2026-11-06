@@ -308,3 +308,62 @@ async def test_mllmcelltype_maps_labels_containing_cluster_prefix(
     assert (
         out[:2] == ("Unknown" if with_unclustered else "type of Cluster_Cluster_1")
     ).all()
+
+
+# ---------------------------------------------------------------------------
+# SPOTlight: spotlight_weight_id names the marker weight column it reads
+# ---------------------------------------------------------------------------
+
+
+def _r_package_available(package: str) -> bool:
+    import shutil
+    import subprocess
+
+    rscript = shutil.which("Rscript")
+    if rscript is None:
+        return False
+    probe = subprocess.run(
+        [rscript, "-e", f"quit(status = !requireNamespace('{package}', quietly=TRUE))"],
+        capture_output=True,
+        check=False,
+    )
+    return probe.returncode == 0
+
+
+@pytest.mark.asyncio
+async def test_spotlight_honors_custom_weight_id():
+    pytest.importorskip("rpy2")
+    if not _r_package_available("SPOTlight"):
+        pytest.skip("R package SPOTlight is not installed")
+    from chatspatial.tools.deconvolution import spotlight as spotlight_backend
+
+    rng = np.random.default_rng(0)
+    n_genes, n_types = 120, 3
+    profiles = rng.gamma(0.5, 2.0, (n_types, n_genes))
+    for k in range(n_types):
+        profiles[k, k * 10 : (k + 1) * 10] = 20
+    labels = np.repeat([f"T{k}" for k in range(n_types)], 40)
+    reference = ad.AnnData(
+        rng.poisson(profiles[np.repeat(np.arange(n_types), 40)]).astype(np.float32)
+    )
+    reference.var_names = [f"g{i}" for i in range(n_genes)]
+    reference.obs_names = [f"c{i}" for i in range(len(labels))]
+    reference.obs["ct"] = labels
+    mix = rng.dirichlet(np.ones(n_types), 25)
+    spatial = ad.AnnData(rng.poisson(mix @ profiles * 5).astype(np.float32))
+    spatial.var_names = reference.var_names
+    spatial.obs_names = [f"s{i}" for i in range(25)]
+    spatial.obsm["spatial"] = rng.uniform(0, 100, (25, 2))
+    data = await prepare_deconvolution(
+        spatial,
+        reference,
+        "ct",
+        RecordingCtx(),
+        require_int_dtype=True,
+        require_counts=True,
+        min_common_genes=5,
+    )
+
+    proportions, _stats = spotlight_backend.deconvolve(data, weight_id="weight")
+
+    assert proportions.shape == (25, n_types)
