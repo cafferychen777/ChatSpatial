@@ -44,7 +44,7 @@ def _patch_condscvi_vamp_prior_tensors(
 
 def deconvolve(
     data: PreparedDeconvolutionData,
-    n_epochs: int = 10000,
+    n_epochs: int = 2000,
     n_hidden: int = 128,
     n_latent: int = 10,
     n_layers: int = 1,
@@ -60,8 +60,9 @@ def deconvolve(
     Args:
         data: Prepared deconvolution data (immutable)
         n_epochs: Base epoch count. CondSCVI trains for max(400, n_epochs//5),
-            DestVI trains for max(200, n_epochs//10). Default 2500 yields
-            500 CondSCVI + 250 DestVI epochs.
+            DestVI trains for max(200, n_epochs//10). The default 2000 (the
+            destvi_n_epochs schema default) gives 400 CondSCVI + 200 DestVI
+            epochs.
         n_hidden: Hidden units in neural networks
         n_latent: Latent space dimensionality
         n_layers: Number of layers

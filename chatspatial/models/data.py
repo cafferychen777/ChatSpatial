@@ -1436,7 +1436,10 @@ class DeconvolutionParameters(StrictParameters):
     # DestVI parameters
     destvi_n_epochs: Annotated[int, Field(gt=0)] = Field(
         2000,
-        description="Training epochs. DestVI only.",
+        description=(
+            "Base epochs: CondSCVI trains max(400, n/5) and DestVI max(200, n/10) "
+            "(400 + 200 at the default). DestVI only."
+        ),
     )
     destvi_n_hidden: int = Field(128, gt=0)
     destvi_n_latent: int = Field(10, gt=0)
