@@ -1536,9 +1536,9 @@ class DeconvolutionParameters(StrictParameters):
         1000,
         description="Spatial mapping epochs. Tangram only.",
     )
-    tangram_mode: Literal["cells", "clusters", "constrained"] = Field(
+    tangram_mode: Literal["cells", "clusters"] = Field(
         "cells",
-        description="'cells' for cell-level, 'clusters' requires cluster_label. Tangram only.",
+        description="'cells' maps each reference cell; 'clusters' maps cell-type means. Tangram only.",
     )
     tangram_learning_rate: Annotated[float, Field(gt=0)] = Field(
         0.1,

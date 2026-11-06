@@ -12,8 +12,12 @@ import pandas as pd
 
 from ...utils.dependency_manager import require
 from ...utils.device_utils import get_device
-from ...utils.exceptions import ChatSpatialError, ProcessingError
+from ...utils.exceptions import ChatSpatialError, ParameterError, ProcessingError
 from .base import PreparedDeconvolutionData, create_deconvolution_stats
+
+# Tangram's "constrained" mode needs a target cell count per spot, which is
+# not exposed, so only the two unconstrained modes are offered.
+_MODES = ("cells", "clusters")
 
 
 def deconvolve(
@@ -37,6 +41,10 @@ def deconvolve(
     Returns:
         Tuple of (proportions DataFrame, statistics dictionary)
     """
+    if mode not in _MODES:
+        raise ParameterError(
+            f"Invalid Tangram mode '{mode}'. Expected one of: {', '.join(_MODES)}."
+        )
     tg = require("tangram", feature="Tangram deconvolution")
 
     try:

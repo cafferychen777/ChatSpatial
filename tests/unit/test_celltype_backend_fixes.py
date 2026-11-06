@@ -118,3 +118,30 @@ def test_tangram_mapping_arguments_are_accepted_by_tangram():
 
     accepted = inspect.signature(tg.map_cells_to_space).parameters
     assert set(arguments) <= set(accepted), set(arguments) - set(accepted)
+
+
+# ---------------------------------------------------------------------------
+# Tangram deconvolution: unsupported modes are refused, not run as "cells"
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_tangram_deconvolution_refuses_constrained_mode():
+    from pydantic import ValidationError
+
+    from chatspatial.models.data import DeconvolutionParameters
+    from chatspatial.tools.deconvolution import tangram as tangram_backend
+    from chatspatial.utils.exceptions import ParameterError
+
+    with pytest.raises(ValidationError):
+        DeconvolutionParameters(
+            method="tangram", cell_type_key="ct", tangram_mode="constrained"
+        )
+
+    spatial, reference = _counts_pair()
+    reference.obs["ct"] = ["A"] * 45 + ["B"] * 45
+    data = await prepare_deconvolution(
+        spatial, reference, "ct", RecordingCtx(), min_common_genes=5
+    )
+    with pytest.raises(ParameterError, match="constrained"):
+        tangram_backend.deconvolve(data, mode="constrained", n_epochs=5)
