@@ -539,3 +539,71 @@ async def test_heatmap_scales_per_gene_unless_told_otherwise(
     plt.close("all")
 
     assert captured["standard_scale"] == expected
+
+
+class _WarnCtx(DummyCtx):
+    def __init__(self):
+        super().__init__()
+        self.warnings: list[str] = []
+
+    async def warning(self, msg: str):
+        self.warnings.append(msg)
+
+
+def _expression_adata():
+    import anndata as ad
+
+    rng = np.random.default_rng(0)
+    adata = ad.AnnData(X=rng.poisson(2, (60, 6)).astype(np.float32))
+    adata.var_names = [f"g{i}" for i in range(6)]
+    adata.obs["grp"] = np.array(list("abc"), dtype=object)[np.arange(60) % 3]
+    return adata
+
+
+@pytest.mark.asyncio
+async def test_heatmap_leaves_out_unlabelled_cells():
+    adata = _expression_adata()
+    adata.obs.loc[adata.obs_names[:4], "grp"] = np.nan
+    ctx = _WarnCtx()
+
+    fig = await expr._create_heatmap(
+        adata,
+        VisualizationParameters(
+            plot_type="expression",
+            subtype="heatmap",
+            feature=["g0", "g1"],
+            cluster_key="grp",
+        ),
+        ctx,
+    )
+    plt.close(fig)
+    assert any("4 cells without a 'grp' label" in w for w in ctx.warnings)
+
+
+@pytest.mark.asyncio
+async def test_correlation_drops_constant_genes():
+    adata = _expression_adata()
+    adata.X[:, 1] = 0
+    ctx = _WarnCtx()
+
+    fig = await expr.create_expression_visualization(
+        adata,
+        VisualizationParameters(
+            plot_type="expression", subtype="correlation", feature=["g0", "g1", "g2"]
+        ),
+        ctx,
+    )
+    plt.close(fig)
+    assert any("['g1'] are constant" in w for w in ctx.warnings)
+
+    adata.X[:, 2] = 0
+    with pytest.raises(ParameterError, match="fewer than 2 genes"):
+        await expr.create_expression_visualization(
+            adata,
+            VisualizationParameters(
+                plot_type="expression",
+                subtype="correlation",
+                feature=["g0", "g1", "g2"],
+            ),
+            ctx,
+        )

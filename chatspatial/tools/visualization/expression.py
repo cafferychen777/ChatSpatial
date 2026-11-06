@@ -136,6 +136,21 @@ async def _create_heatmap(
     if "dotplot_standard_scale" not in params.model_fields_set:
         standard_scale = "var"
 
+    # scanpy's heatmap fails with KeyError: nan on unlabelled cells, so they
+    # are left out and counted.
+    unlabelled = adata.obs[params.cluster_key].isna().to_numpy()
+    if unlabelled.all():
+        raise ParameterError(
+            f"No cell has a '{params.cluster_key}' label to group the heatmap by."
+        )
+    if unlabelled.any():
+        if context:
+            await context.warning(
+                f"{int(unlabelled.sum())} cells without a '{params.cluster_key}' "
+                "label are left out of the heatmap."
+            )
+        adata = adata[~unlabelled].copy()
+
     sc.pl.heatmap(
         adata,
         var_names=features,
@@ -326,6 +341,23 @@ async def _create_correlation(
 
     # Create DataFrame for correlation
     expr_df = pd.DataFrame(expr_matrix, columns=available_genes)
+
+    # A constant gene has no defined correlation; its NaN row would reach the
+    # clustermap linkage and abort the plot.
+    constant = [gene for gene in available_genes if expr_df[gene].nunique() <= 1]
+    if constant:
+        if len(available_genes) - len(constant) < 2:
+            raise ParameterError(
+                f"Genes {constant} are constant across all cells, leaving fewer "
+                "than 2 genes with a defined correlation."
+            )
+        if context:
+            await context.warning(
+                f"Genes {constant} are constant across all cells and have no "
+                "correlation; they are left out."
+            )
+        expr_df = expr_df.drop(columns=constant)
+        available_genes = list(expr_df.columns)
 
     # Calculate correlation
     corr_df = expr_df.corr(method=params.correlation_method)
