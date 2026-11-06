@@ -333,3 +333,35 @@ async def test_load_records_the_platform_on_the_dataset(
     result = await dl.load_spatial_data(str(path), platform)
 
     assert get_spatial_platform(result["adata"]) == platform
+
+
+def test_counts_from_raw_copy_only_the_raw_matrix():
+    import tracemalloc
+
+    import anndata as ad
+    from scipy import sparse
+
+    rng = np.random.default_rng(0)
+    n_obs = 1000
+    raw_counts = sparse.csr_matrix(rng.poisson(1.0, (n_obs, 40)).astype(np.float32))
+    adata = ad.AnnData(raw_counts.copy())
+    adata.raw = adata.copy()
+    adata.X = sparse.csr_matrix(np.log1p(raw_counts.toarray()))
+    # Whole-dataset containers far larger than the raw matrix itself.
+    adata.obsp["connectivities"] = sparse.csr_matrix(
+        rng.random((n_obs, n_obs), dtype=np.float32)
+    )
+    adata.obsm["X_pca"] = rng.random((n_obs, 500), dtype=np.float32)
+
+    tracemalloc.start()
+    try:
+        dl._ensure_raw_count_sources(adata)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert (adata.layers["counts"] != raw_counts).nnz == 0
+    raw_bytes = (
+        raw_counts.data.nbytes + raw_counts.indices.nbytes + raw_counts.indptr.nbytes
+    )
+    assert peak < 3 * raw_bytes

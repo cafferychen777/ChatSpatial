@@ -400,32 +400,32 @@ def _ensure_raw_count_sources(adata: Any) -> None:
         )
         return
 
-    raw_adata = adata.raw.to_adata()
-    same_genes = len(raw_adata.var_names) == adata.n_vars and set(
-        raw_adata.var_names
-    ) == set(adata.var_names)
+    # Work on adata.raw directly: Raw.to_adata() would deep-copy the raw
+    # matrix together with obs, obsm, obsp and uns only to read gene names.
+    raw = adata.raw
+    same_genes = len(raw.var_names) == adata.n_vars and set(raw.var_names) == set(
+        adata.var_names
+    )
     if not same_genes:
         logger.info(
             "adata.raw has different genes than current adata (%d vs %d). "
             "Skipping layers['counts'] creation.",
-            raw_adata.n_vars,
+            raw.n_vars,
             adata.n_vars,
         )
         return
 
-    is_raw_integer, raw_has_negative, _ = check_is_integer_counts(raw_adata.X)
+    is_raw_integer, raw_has_negative, _ = check_is_integer_counts(raw.X)
     if not is_raw_integer or raw_has_negative:
         logger.info(
             "Neither adata.X nor adata.raw contain raw integer counts. "
             "Skipping layers['counts'] creation."
         )
         return
-    aligned_raw = (
-        raw_adata
-        if raw_adata.var_names.equals(adata.var_names)
-        else raw_adata[:, adata.var_names]
-    )
-    adata.layers["counts"] = aligned_raw.X.copy()
+    if raw.var_names.equals(adata.var_names):
+        adata.layers["counts"] = raw.X.copy()
+    else:
+        adata.layers["counts"] = raw[:, adata.var_names].X.copy()
 
 
 def _finalize_loaded_data(
