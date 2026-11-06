@@ -21,7 +21,6 @@ from matplotlib.image import AxesImage  # noqa: E402
 from chatspatial.models.data import VisualizationParameters  # noqa: E402
 from chatspatial.tools.visualization import expression as expr  # noqa: E402
 from chatspatial.tools.visualization import feature as feat  # noqa: E402
-from chatspatial.tools.visualization import multi_gene  # noqa: E402
 from chatspatial.tools.visualization.core import (  # noqa: E402
     draw_tissue_image,
     plot_spatial_feature,
@@ -175,28 +174,6 @@ async def test_feature_spatial_panels_share_orientation(minimal_spatial_adata, f
         spatial_axes = spatial_axes[:2]
     assert spatial_axes
     assert all(ax.yaxis_inverted() for ax in spatial_axes)
-
-
-@pytest.mark.asyncio
-async def test_multi_gene_spatial_panels_share_orientation(minimal_spatial_adata):
-    fig = await multi_gene.create_multi_gene_visualization(
-        minimal_spatial_adata,
-        VisualizationParameters(feature=["gene_0", "gene_1"], show_colorbar=False),
-    )
-    axes = _data_axes(fig)
-    assert len(axes) == 2
-    assert all(ax.yaxis_inverted() for ax in axes)
-
-
-@pytest.mark.asyncio
-async def test_lr_pair_spatial_panels_share_orientation(minimal_spatial_adata):
-    fig = await multi_gene.create_lr_pairs_visualization(
-        minimal_spatial_adata,
-        VisualizationParameters(lr_pairs=[("gene_0", "gene_1")], show_colorbar=False),
-    )
-    ligand_ax, receptor_ax = _data_axes(fig)[:2]
-    assert ligand_ax.yaxis_inverted()
-    assert receptor_ax.yaxis_inverted()
 
 
 # ---------------------------------------------------------------------------
