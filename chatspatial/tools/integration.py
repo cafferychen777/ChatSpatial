@@ -777,7 +777,10 @@ def concatenate_samples_without_correction(
     for adata in adatas:
         source = get_raw_data_source(adata, prefer_complete_genes=False)
         if not source.is_integer_counts:
-            complete = get_raw_data_source(adata, prefer_complete_genes=True)
+            # Read-only: the parts are concatenated into new matrices.
+            complete = get_raw_data_source(
+                adata, prefer_complete_genes=True, copy_raw=False
+            )
             if complete.is_integer_counts:
                 source = complete
         sources.append(source)
