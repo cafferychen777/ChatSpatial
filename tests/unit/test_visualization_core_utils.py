@@ -435,3 +435,30 @@ def test_spatial_orientation_is_applied_once_per_axis(minimal_spatial_adata):
 
     assert bool(ax.yaxis_inverted()) is True
     plt.close("all")
+
+
+def test_plot_spatial_feature_colors_each_category_and_missing_value():
+    import anndata as ad
+    from matplotlib.colors import to_rgba
+
+    labels = pd.Categorical(
+        ["b", None, "a", "b", "c", None], categories=["a", "b", "c"]
+    )
+    adata = ad.AnnData(
+        obs=pd.DataFrame({"ct": labels}, index=[f"s{i}" for i in range(6)])
+    )
+    adata.obsm["spatial"] = np.arange(12, dtype=float).reshape(6, 2)
+
+    fig, ax = plt.subplots()
+    try:
+        viz_core.plot_spatial_feature(
+            adata, ax, feature="ct", params=VisualizationParameters(alpha=1.0)
+        )
+        faces = ax.collections[0].get_facecolors()
+    finally:
+        plt.close(fig)
+
+    palette = viz_core.get_category_colors(3)
+    grey = to_rgba((0.8, 0.8, 0.8), alpha=1.0)
+    expected = [palette[1], grey, palette[0], palette[1], palette[2], grey]
+    np.testing.assert_allclose(faces, [to_rgba(c, alpha=1.0) for c in expected])

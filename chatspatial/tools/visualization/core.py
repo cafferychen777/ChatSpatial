@@ -17,6 +17,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import seaborn as sns
+from matplotlib.colors import to_rgba_array
 from mpl_toolkits.axes_grid1 import make_axes_locatable
 
 from ...models.data import VisualizationParameters
@@ -854,18 +855,18 @@ def plot_spatial_feature(
         n_cats = len(categories)
         colors = get_category_colors(max(n_cats, 1), params.colormap)
 
-        cat_to_idx = {cat: i for i, cat in enumerate(categories)}
-        # NaN/missing → -1 (will be drawn transparent)
+        # Missing values (code -1) take the extra grey entry after the
+        # category colors. Indexing one RGBA table by the category codes
+        # replaces a per-point Python lookup.
         na_idx = n_cats  # sentinel beyond valid range
-        color_indices = [cat_to_idx[v] if pd.notna(v) else na_idx for v in cat_series]
-        # Build color list: known categories + transparent for NA
+        color_indices = np.where(cat_series.codes >= 0, cat_series.codes, na_idx)
         na_color = (0.8, 0.8, 0.8, 0.3)
-        color_list = list(colors[:n_cats]) + [na_color]
+        color_table = to_rgba_array(list(colors[:n_cats]) + [na_color])
 
         scatter = ax.scatter(
             coords[:, 0],
             coords[:, 1],
-            c=[color_list[i] for i in color_indices],
+            c=color_table[color_indices],
             s=spot_size,
             alpha=params.alpha,
         )
