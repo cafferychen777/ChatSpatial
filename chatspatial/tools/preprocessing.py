@@ -355,6 +355,79 @@ async def _run_scrublet(
         return adata
 
 
+# Rows of the residual matrix computed at once; bounds the dense temporaries.
+_PEARSON_BLOCK_BYTES = 64 * 2**20
+
+
+def _normalize_pearson_residuals_in_blocks(
+    adata, theta: float = 100, clip: float | None = None
+) -> None:
+    """``sc.experimental.pp.normalize_pearson_residuals``, a block of cells at a time.
+
+    Scanpy evaluates the residuals on the whole matrix at once, holding the
+    dense expected counts, differences, variance and clipped copy side by
+    side: about four dense matrices beyond the result (Xenium, 527,000 cells x
+    380 genes: 3.1 GB before, 7.1 GB peak, 4.7 GB after). The arithmetic here
+    is scanpy's (``_pearson_residuals``) applied to blocks of rows; every
+    operation is elementwise or a single product per entry, so the residuals
+    are bitwise identical, and only the result plus one block are held.
+    """
+    x = adata.X
+    if theta <= 0:
+        raise ValueError("Pearson residuals require theta > 0")
+    clip_value = np.sqrt(x.shape[0]) if clip is None else clip
+    if clip_value < 0:
+        raise ValueError("Pearson residuals require `clip>=0` or `clip=None`.")
+    try:
+        from scanpy._utils import check_nonnegative_integers
+    except ImportError:  # pragma: no cover - scanpy internals moved
+        check_nonnegative_integers = None
+    if check_nonnegative_integers is not None and not check_nonnegative_integers(x):
+        import warnings
+
+        warnings.warn(
+            "`normalize_pearson_residuals()` expects raw count data, but "
+            "non-integers were found.",
+            UserWarning,
+            stacklevel=2,
+        )
+
+    if scipy.sparse.issparse(x):
+        sums_genes = np.sum(x, axis=0)
+        sums_cells = np.sum(x, axis=1)
+        sum_total = np.sum(sums_genes).squeeze()
+    else:
+        sums_genes = np.sum(x, axis=0, keepdims=True)
+        sums_cells = np.sum(x, axis=1, keepdims=True)
+        sum_total = np.sum(sums_genes)
+
+    n_obs, n_vars = x.shape
+    step = max(1, _PEARSON_BLOCK_BYTES // (8 * max(n_vars, 1)))
+    residuals = None
+    for start in range(0, n_obs, step):
+        rows = slice(start, min(start + step, n_obs))
+        mu = np.array(sums_cells[rows] @ sums_genes / sum_total)
+        diff = np.array(x[rows] - mu)
+        block = diff / np.sqrt(mu + mu**2 / theta)
+        block = np.clip(block, a_min=-clip_value, a_max=clip_value)
+        if step >= n_obs:
+            residuals = block  # one block is the whole matrix
+            break
+        if residuals is None:
+            residuals = np.empty((n_obs, n_vars), dtype=block.dtype)
+        residuals[rows] = block
+        del mu, diff, block
+    if residuals is None:
+        residuals = np.empty((n_obs, n_vars), dtype=np.float64)
+
+    adata.X = residuals
+    adata.uns["pearson_residuals_normalization"] = {
+        "theta": theta,
+        "clip": clip,
+        "computed_on": "adata.X",
+    }
+
+
 def _zero_non_finite_residuals(adata) -> int:
     """Replace undefined residuals with zero and report how many genes had them.
 
@@ -1131,7 +1204,7 @@ async def preprocess_data(
         try:
             # Apply Pearson residuals normalization (to all genes)
             # Note: High variable gene selection happens later in the pipeline
-            sc.experimental.pp.normalize_pearson_residuals(adata)
+            _normalize_pearson_residuals_in_blocks(adata)
 
             # A gene with no counts in the analyzed cells has an expected count
             # of zero, so its residual is 0/0 and comes back NaN. The value the

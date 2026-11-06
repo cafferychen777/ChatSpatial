@@ -1141,16 +1141,9 @@ async def test_preprocess_data_pearson_residuals_memory_error_has_guidance(
 ):
     _install_lightweight_preprocess_mocks(monkeypatch)
     monkeypatch.setattr(
-        preprocessing_mod.sc,
-        "experimental",
-        SimpleNamespace(
-            pp=SimpleNamespace(
-                normalize_pearson_residuals=lambda _adata: (_ for _ in ()).throw(
-                    MemoryError("oom")
-                )
-            )
-        ),
-        raising=False,
+        preprocessing_mod,
+        "_normalize_pearson_residuals_in_blocks",
+        lambda _adata: (_ for _ in ()).throw(MemoryError("oom")),
     )
     monkeypatch.setattr(
         preprocessing_mod,
@@ -1176,16 +1169,9 @@ async def test_preprocess_data_pearson_residuals_runtime_error_is_wrapped(
 ):
     _install_lightweight_preprocess_mocks(monkeypatch)
     monkeypatch.setattr(
-        preprocessing_mod.sc,
-        "experimental",
-        SimpleNamespace(
-            pp=SimpleNamespace(
-                normalize_pearson_residuals=lambda _adata: (_ for _ in ()).throw(
-                    RuntimeError("pearson boom")
-                )
-            )
-        ),
-        raising=False,
+        preprocessing_mod,
+        "_normalize_pearson_residuals_in_blocks",
+        lambda _adata: (_ for _ in ()).throw(RuntimeError("pearson boom")),
     )
     monkeypatch.setattr(
         preprocessing_mod,
@@ -2266,3 +2252,42 @@ async def test_scrublet_keeps_the_requested_components_when_genes_suffice(
     assert seen["n_prin_comps"] == 30
     assert seen["batch_key"] == ("batch" if batched else None)
     assert not any("principal components" in w for w in ctx.warnings)
+
+
+@pytest.mark.parametrize("kind", ["csr_f32", "csr_f64", "dense_f32", "dense_i64"])
+@pytest.mark.parametrize("block_bytes", [1, 8 * 7 * 13, 64 * 2**20])
+def test_blockwise_pearson_residuals_equal_scanpys(
+    monkeypatch: pytest.MonkeyPatch, kind: str, block_bytes: int
+):
+    """Bitwise equal to sc.experimental.pp.normalize_pearson_residuals.
+
+    Scanpy holds about four dense matrices beyond the result at once; the
+    blockwise version holds one block. Blocks of 1 row, 13 rows and the
+    whole matrix, with an all-zero gene (0/0 residuals) included.
+    """
+    import scanpy as sc
+
+    rng = np.random.default_rng(2)
+    values = rng.poisson(rng.gamma(0.5, 2.0, size=(1, 7)), size=(101, 7))
+    values[:, 3] = 0
+    matrix = {
+        "csr_f32": lambda v: sp.csr_matrix(v.astype(np.float32)),
+        "csr_f64": lambda v: sp.csr_matrix(v.astype(np.float64)),
+        "dense_f32": lambda v: v.astype(np.float32),
+        "dense_i64": lambda v: v.astype(np.int64),
+    }[kind](values)
+    reference = AnnData(X=matrix.copy())
+    with np.errstate(invalid="ignore", divide="ignore"):
+        sc.experimental.pp.normalize_pearson_residuals(reference)
+    blocked = AnnData(X=matrix.copy())
+    monkeypatch.setattr(preprocessing_mod, "_PEARSON_BLOCK_BYTES", block_bytes)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        preprocessing_mod._normalize_pearson_residuals_in_blocks(blocked)
+
+    assert type(blocked.X) is type(reference.X)
+    assert blocked.X.dtype == reference.X.dtype
+    np.testing.assert_array_equal(blocked.X, reference.X)  # NaN == NaN here
+    assert (
+        blocked.uns["pearson_residuals_normalization"]
+        == reference.uns["pearson_residuals_normalization"]
+    )
