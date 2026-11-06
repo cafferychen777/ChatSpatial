@@ -1002,6 +1002,29 @@ async def _annotate_with_tangram(
     )
 
 
+def _scanvi_training_epochs(params: AnnotationParameters) -> int:
+    """Epochs of the SCANVI training step.
+
+    scanvi_scanvi_epochs sets them. n_epochs is the generic epoch count that
+    Tangram also reads, and it was silently ignored by scANVI; when a caller
+    sets it explicitly and leaves scanvi_scanvi_epochs at its default, it is
+    used. The defaults are unchanged (20 epochs).
+    """
+    explicit = params.model_fields_set
+    if "n_epochs" not in explicit:
+        return params.scanvi_scanvi_epochs
+    if (
+        "scanvi_scanvi_epochs" in explicit
+        and params.scanvi_scanvi_epochs != params.n_epochs
+    ):
+        raise ParameterError(
+            f"n_epochs={params.n_epochs} and scanvi_scanvi_epochs="
+            f"{params.scanvi_scanvi_epochs} both set the scANVI training epochs; "
+            "set only scanvi_scanvi_epochs."
+        )
+    return params.n_epochs
+
+
 async def _annotate_with_scanvi(
     adata: "ad.AnnData",
     params: AnnotationParameters,
@@ -1042,7 +1065,8 @@ async def _annotate_with_scanvi(
         Training Strategy:
             - scanvi_use_scvi_pretrain (default: True): Use SCVI pretraining
             - scanvi_scvi_epochs (default: 200): SCVI pretraining epochs
-            - n_epochs (default: 100): SCANVI training epochs
+            - scanvi_scanvi_epochs (default: 20): SCANVI training epochs; an
+              explicitly set n_epochs is used instead when this one is not set
             - scanvi_query_epochs (default: 100): Query data training epochs
 
         Advanced:
@@ -1055,7 +1079,7 @@ async def _annotate_with_scanvi(
         - scanvi_n_layers: 2
         - scanvi_n_latent: 30
         - scanvi_scvi_epochs: 300 (SCVI pretraining)
-        - n_epochs: 100 (SCANVI training)
+        - scanvi_scanvi_epochs: 100 (SCANVI training)
         - scanvi_query_epochs: 100
         - Gene selection: 1000-10000 HVGs recommended
 
@@ -1064,7 +1088,7 @@ async def _annotate_with_scanvi(
         - scanvi_n_latent: 3-5 (may prevent NaN/gradient explosion)
         - scanvi_dropout_rate: 0.2-0.3 (may improve regularization)
         - scanvi_use_scvi_pretrain: False (may reduce complexity)
-        - n_epochs: 50 (may prevent overfitting)
+        - scanvi_scanvi_epochs: 50 (may prevent overfitting)
         - scanvi_query_epochs: 50
 
     Common Issues:
@@ -1087,7 +1111,7 @@ async def _annotate_with_scanvi(
             scanvi_n_latent=5,              # For small dataset
             scanvi_dropout_rate=0.2,        # Better regularization
             scanvi_use_scvi_pretrain=False, # Simpler training
-            n_epochs=50,                    # Prevent overfitting
+            scanvi_scanvi_epochs=50,        # Prevent overfitting
         )
     """
 
@@ -1138,6 +1162,7 @@ async def _annotate_with_scanvi(
     # Get parameters
     cell_type_key = getattr(params, "cell_type_key", "cell_type")
     batch_key = getattr(params, "batch_key", None)
+    scanvi_epochs = _scanvi_training_epochs(params)
 
     # Optional SCVI Pretraining
     if params.scanvi_use_scvi_pretrain:
@@ -1183,7 +1208,7 @@ async def _annotate_with_scanvi(
         # Train SCANVI (fewer epochs needed after pretraining)
         # Use configurable epochs (default: 20, official recommendation after pretraining)
         model.train(
-            max_epochs=params.scanvi_scanvi_epochs,
+            max_epochs=scanvi_epochs,
             n_samples_per_label=params.scanvi_n_samples_per_label,
             early_stopping=True,
         )
@@ -1215,7 +1240,7 @@ async def _annotate_with_scanvi(
         )
 
         model.train(
-            max_epochs=params.scanvi_scanvi_epochs,
+            max_epochs=scanvi_epochs,
             n_samples_per_label=params.scanvi_n_samples_per_label,
             early_stopping=True,
             check_val_every_n_epoch=params.scanvi_check_val_every_n_epoch,
@@ -2128,7 +2153,7 @@ async def annotate_cell_types(
             "dropout_rate": params.scanvi_dropout_rate,
             "use_scvi_pretrain": params.scanvi_use_scvi_pretrain,
             "scvi_epochs": params.scanvi_scvi_epochs,
-            "scanvi_epochs": params.scanvi_scanvi_epochs,
+            "scanvi_epochs": _scanvi_training_epochs(params),
             "query_epochs": params.scanvi_query_epochs,
             "n_samples_per_label": params.scanvi_n_samples_per_label,
         }

@@ -931,3 +931,21 @@ async def test_mllmcelltype_single_mode_applies_cluster_cache_and_verbosity(
     )
     await ann._annotate_with_mllmcelltype(adata, consensus, RecordingCtx(), "out", "c")
     assert calls["consensus"]["clusters_to_analyze"] == ["Cluster_2"]
+
+
+def test_scanvi_training_epochs_honor_explicit_n_epochs():
+    from chatspatial.models.data import AnnotationParameters
+    from chatspatial.tools.annotation import _scanvi_training_epochs
+    from chatspatial.utils.exceptions import ParameterError
+
+    base = {"method": "scanvi", "reference_data_id": "ref", "cell_type_key": "ct"}
+    assert _scanvi_training_epochs(AnnotationParameters(**base)) == 20
+    assert _scanvi_training_epochs(AnnotationParameters(**base, n_epochs=50)) == 50
+    assert (
+        _scanvi_training_epochs(AnnotationParameters(**base, scanvi_scanvi_epochs=30))
+        == 30
+    )
+    with pytest.raises(ParameterError, match="both set"):
+        _scanvi_training_epochs(
+            AnnotationParameters(**base, n_epochs=50, scanvi_scanvi_epochs=30)
+        )

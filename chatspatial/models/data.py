@@ -709,7 +709,7 @@ class AnnotationParameters(StrictParameters):
         None  # For Tangram method - genes to use for mapping
     )
     n_epochs: int = (
-        100  # For Tangram/ScanVI methods - number of training epochs (reduced for faster training)
+        100  # Tangram mapping epochs; scANVI uses it for SCANVI training only when set explicitly (else scanvi_scanvi_epochs)
     )
     tangram_mode: Literal["cells", "clusters"] = (
         "cells"  # Tangram mapping mode: 'cells' (cell-level) or 'clusters' (cluster-level)
