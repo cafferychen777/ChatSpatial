@@ -135,62 +135,12 @@ def prepare_gam_model_for_visualization(
     return model, lineage_names
 
 
-# The exact spatial kernel has n^2 nonzeros (about 0.8 GB of float64 at 10k
-# cells, 20 GB at 50k). Up to this size it is built exactly; above it each
-# cell keeps only its SPATIAL_KERNEL_NEIGHBORS nearest cells.
-SPATIAL_KERNEL_DENSE_MAX_CELLS = 10_000
-SPATIAL_KERNEL_NEIGHBORS = 50
-# Which spatial kernel CellRank used ("dense" or "knn_truncated(k=...)").
+# Which spatial kernel CellRank used. Always the exact dense one today; see
+# _spatial_similarity_kernel.
 TRAJECTORY_SPATIAL_KERNEL_KEY = "trajectory_spatial_kernel"
 # How the macrostate fallback pseudotime was oriented ("root_cells" or
 # "arbitrary"); absent when fate probabilities ordered the cells.
 TRAJECTORY_ORIENTATION_KEY = "trajectory_pseudotime_orientation"
-
-
-def _mean_pairwise_distance(coords: np.ndarray, block: int = 1024) -> float:
-    """Mean of the full n x n distance matrix (zero diagonal included).
-
-    Computed in row blocks so no n x n array is held, for the truncated kernel
-    to use the same bandwidth as the exact one.
-    """
-    from scipy.spatial.distance import cdist
-
-    coords = np.asarray(coords, dtype=float)
-    n_cells = coords.shape[0]
-    total = 0.0
-    for start in range(0, n_cells, block):
-        total += float(cdist(coords[start : start + block], coords).sum())
-    return total / (n_cells * n_cells)
-
-
-def _knn_spatial_similarity_kernel(
-    coords: Any, n_neighbors: int = SPATIAL_KERNEL_NEIGHBORS
-) -> Any:
-    """``exp(-d / mean(d))`` restricted to each cell's nearest neighbours.
-
-    The bandwidth is the exact mean pairwise distance of the dense kernel.
-    Entries are kept where either cell is among the other's ``n_neighbors``
-    nearest (self included), so the matrix stays symmetric. Returns None for
-    degenerate coordinates, as the dense kernel does.
-    """
-    from scipy.sparse import csr_matrix
-    from scipy.spatial import cKDTree
-
-    coords = np.asarray(coords, dtype=float)
-    n_cells = coords.shape[0]
-    dist_mean = _mean_pairwise_distance(coords)
-    if dist_mean < 1e-10:
-        return None
-    k = min(n_neighbors, n_cells)
-    distances, neighbors = cKDTree(coords).query(coords, k=k)
-    distances = np.asarray(distances).reshape(n_cells, k)
-    neighbors = np.asarray(neighbors).reshape(n_cells, k)
-    rows = np.repeat(np.arange(n_cells), k)
-    kernel = csr_matrix(
-        (np.exp(-distances.ravel() / dist_mean), (rows, neighbors.ravel())),
-        shape=(n_cells, n_cells),
-    )
-    return kernel.maximum(kernel.T).tocsr()
 
 
 def _spatial_similarity_kernel(coords: Any) -> Any:
@@ -304,15 +254,9 @@ def infer_spatial_trajectory_cellrank(
     vk_weight, ck_weight = kernel_weights
 
     if has_spatial and spatial_weight > 0:
-        spatial_coords = adata.obsm[spatial_key]
-        if spatial_coords.shape[0] <= SPATIAL_KERNEL_DENSE_MAX_CELLS:
-            spatial_kernel = _spatial_similarity_kernel(spatial_coords)
-            kernel_kind = "dense"
-        else:
-            spatial_kernel = _knn_spatial_similarity_kernel(spatial_coords)
-            kernel_kind = f"knn_truncated(k={SPATIAL_KERNEL_NEIGHBORS})"
+        spatial_kernel = _spatial_similarity_kernel(adata.obsm[spatial_key])
         if spatial_kernel is not None:
-            adata.uns[TRAJECTORY_SPATIAL_KERNEL_KEY] = kernel_kind
+            adata.uns[TRAJECTORY_SPATIAL_KERNEL_KEY] = "dense"
         if spatial_kernel is None:
             logging.getLogger(__name__).warning(
                 "Spatial coordinates are nearly identical; disabling spatial kernel."
@@ -959,15 +903,6 @@ async def analyze_trajectory(
                 f"Macrostate pseudotime oriented so root '{params.root_cells[0]}' "
                 "sits at the early end."
             )
-
-    spatial_kernel_kind = adata.uns.get(TRAJECTORY_SPATIAL_KERNEL_KEY)
-    if method_used == "cellrank" and str(spatial_kernel_kind).startswith("knn"):
-        await ctx.warning(
-            f"The spatial kernel was truncated to each cell's "
-            f"{SPATIAL_KERNEL_NEIGHBORS} nearest cells ({adata.n_obs} cells > "
-            f"{SPATIAL_KERNEL_DENSE_MAX_CELLS}); the exact all-pairs kernel would "
-            "need n^2 memory. Distant cell pairs carry no spatial transition."
-        )
 
     if method_used == "palantir" and "palantir_branch_probs" not in adata.obsm:
         await ctx.warning(

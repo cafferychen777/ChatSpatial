@@ -2292,7 +2292,7 @@ def test_cellrank_macrostate_pseudotime_is_oriented_by_root(
         assert pseudotime[root_index] == pytest.approx(pseudotime.min())
 
 
-def test_cellrank_uses_truncated_spatial_kernel_above_the_size_limit(
+def test_cellrank_records_the_dense_spatial_kernel_at_every_size(
     minimal_spatial_adata, monkeypatch: pytest.MonkeyPatch
 ):
     adata = minimal_spatial_adata.copy()
@@ -2306,25 +2306,6 @@ def test_cellrank_uses_truncated_spatial_kernel_above_the_size_limit(
 
     traj.infer_spatial_trajectory_cellrank(adata, spatial_weight=0.5, n_states=3)
     assert adata.uns[traj.TRAJECTORY_SPATIAL_KERNEL_KEY] == "dense"
-
-    monkeypatch.setattr(traj, "SPATIAL_KERNEL_DENSE_MAX_CELLS", adata.n_obs - 1)
-    traj.infer_spatial_trajectory_cellrank(adata, spatial_weight=0.5, n_states=3)
-    assert adata.uns[traj.TRAJECTORY_SPATIAL_KERNEL_KEY].startswith("knn_truncated")
-
-
-def test_knn_spatial_kernel_keeps_exact_dense_values_on_neighbour_pairs():
-    coords = np.random.default_rng(0).random((200, 2)) * 300
-    dense = traj._spatial_similarity_kernel(coords).toarray()
-    knn = traj._knn_spatial_similarity_kernel(coords, n_neighbors=10)
-
-    assert (knn != knn.T).nnz == 0
-    rows, cols = knn.nonzero()
-    np.testing.assert_allclose(
-        np.asarray(knn[rows, cols]).ravel(), dense[rows, cols], rtol=1e-12
-    )
-    assert np.all(knn.getnnz(axis=1) >= 10)
-    np.testing.assert_allclose(knn.diagonal(), 1.0)
-    assert traj._knn_spatial_similarity_kernel(np.ones((5, 2))) is None
 
 
 def _fake_scvelo_for_state_tests(n_velocity_genes: int = 4):
