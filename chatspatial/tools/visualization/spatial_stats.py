@@ -607,10 +607,17 @@ async def _create_getis_ord_visualization(
             if params.show_colorbar:
                 plt.colorbar(scatter, ax=ax, label="Gi* Z-score")
 
-            # Count significant hot/cold spots using analysis-time criteria
+            # Count significant hot/cold spots with the analysis-time criteria.
+            # Under Bonferroni the analysis also raises the z threshold to the
+            # corrected alpha; the stored z_threshold is the uncorrected one.
+            gene_z_thresh = z_thresh
+            if correction == "bonferroni" and p_corr_key in adata.obs:
+                from scipy.stats import norm as _norm
+
+                gene_z_thresh = _norm.ppf(1 - sig_alpha / len(p_vals) / 2)
             significant = p_vals < sig_alpha
-            hot_spots = np.sum((z_scores > z_thresh) & significant)
-            cold_spots = np.sum((z_scores < -z_thresh) & significant)
+            hot_spots = np.sum((z_scores > gene_z_thresh) & significant)
+            cold_spots = np.sum((z_scores < -gene_z_thresh) & significant)
 
             if len(genes_to_plot) == 1:
                 ax.set_title(params.title or f"{gene} Getis-Ord Gi*")
