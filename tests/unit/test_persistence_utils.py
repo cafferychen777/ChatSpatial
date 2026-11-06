@@ -274,3 +274,50 @@ def test_export_failure_restores_anndata_setting(tmp_path, monkeypatch):
             persistence.export_adata("broken", _make_adata(), tmp_path / "out.h5ad")
         assert isinstance(caught.value.__cause__, OSError)
         assert ad.settings.allow_write_nullable_strings is False
+
+
+def _rich_adata() -> ad.AnnData:
+    import scipy.sparse as sp
+
+    rng = np.random.default_rng(0)
+    adata = _make_adata(n_obs=12, n_vars=6)
+    adata.layers["counts"] = adata.X.copy()
+    adata.obs["label"] = np.array(["a", "b", "c"], dtype=object)[rng.integers(0, 3, 12)]
+    adata.obsm["X_pca"] = rng.random((12, 3))
+    adata.obsp["connectivities"] = sp.eye(12, format="csr")
+    adata.varm["PCs"] = rng.random((6, 3))
+    adata.uns["nested"] = {"table": pd.DataFrame({"o": ["1", None]})}
+    raw = ad.AnnData(rng.random((12, 8)).astype(np.float32))
+    raw.var_names = [f"raw_{i}" for i in range(8)]
+    raw.var["kind"] = np.array(["x", "y"], dtype=object)[rng.integers(0, 2, 8)]
+    adata.raw = raw
+    return adata
+
+
+def test_export_shares_matrices_and_leaves_source_untouched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    adata = _rich_adata()
+
+    def _no_full_copy(self, *args, **kwargs):
+        raise AssertionError("export must not deep-copy the dataset")
+
+    monkeypatch.setattr(ad.AnnData, "copy", _no_full_copy)
+    out = persistence.export_adata("d1", adata, tmp_path / "rich.h5ad")
+    monkeypatch.undo()
+
+    # Writing turns string columns into categoricals; that stays on the copy.
+    assert adata.obs["label"].dtype == object
+    assert adata.raw.var["kind"].dtype == object
+    assert isinstance(adata.uns["nested"]["table"], pd.DataFrame)
+
+    loaded = ad.read_h5ad(out)
+    np.testing.assert_array_equal(loaded.X, adata.X)
+    np.testing.assert_array_equal(loaded.layers["counts"], adata.layers["counts"])
+    np.testing.assert_array_equal(loaded.obsm["X_pca"], adata.obsm["X_pca"])
+    np.testing.assert_array_equal(loaded.varm["PCs"], adata.varm["PCs"])
+    assert (loaded.obsp["connectivities"] != adata.obsp["connectivities"]).nnz == 0
+    np.testing.assert_array_equal(loaded.raw.X, adata.raw.X)
+    assert list(loaded.raw.var["kind"]) == list(adata.raw.var["kind"])
+    assert list(loaded.obs["label"]) == list(adata.obs["label"])
+    assert str(loaded.obs["label"].dtype) == "category"

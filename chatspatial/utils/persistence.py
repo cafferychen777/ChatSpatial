@@ -92,9 +92,35 @@ def _sanitize_value_for_h5ad(value: Any) -> Any:
 
 
 def _prepare_export_adata(adata: "AnnData") -> "AnnData":
-    export_adata_obj = adata.copy()
-    for key in list(export_adata_obj.uns.keys()):
-        export_adata_obj.uns[key] = _sanitize_value_for_h5ad(export_adata_obj.uns[key])
+    """Assemble the object to write without duplicating its matrices.
+
+    Writing converts string columns of ``obs``, ``var`` and ``raw.var`` to
+    categoricals in place, and ``uns`` is sanitized for HDF5, so those are
+    copied. X, layers, raw.X and the obsm/varm/obsp/varp arrays are only read
+    by the writer and are shared: a full ``adata.copy()`` doubled peak memory
+    for the length of the export.
+    """
+    import anndata as ad
+    from anndata import Raw
+
+    export_adata_obj = ad.AnnData(
+        X=adata.X,
+        obs=adata.obs.copy(),
+        var=adata.var.copy(),
+        uns={key: _sanitize_value_for_h5ad(value) for key, value in adata.uns.items()},
+        obsm=dict(adata.obsm),
+        varm=dict(adata.varm),
+        layers=dict(adata.layers),
+        obsp=dict(adata.obsp),
+        varp=dict(adata.varp),
+    )
+    if adata.raw is not None:
+        export_adata_obj._raw = Raw(
+            export_adata_obj,
+            X=adata.raw.X,
+            var=adata.raw.var.copy(),
+            varm=dict(adata.raw.varm),
+        )
     return export_adata_obj
 
 
