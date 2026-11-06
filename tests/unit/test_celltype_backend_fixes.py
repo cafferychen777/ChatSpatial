@@ -397,3 +397,42 @@ def test_spotlight_sparse_counts_reach_r_as_the_dense_integer_matrix():
     assert storage == ["integer", "integer"]
     np.testing.assert_array_equal(from_sparse, dense.T)
     np.testing.assert_array_equal(from_dense, dense.T)
+
+
+# ---------------------------------------------------------------------------
+# Scanorama: batches whose cells are interleaved
+# ---------------------------------------------------------------------------
+
+
+def _scanorama_input(batches):
+    rng = np.random.default_rng(5)
+    n = len(batches)
+    combined = ad.AnnData(rng.normal(size=(n, 20)).astype(np.float32))
+    combined.obs_names = [f"cell_{i}" for i in range(n)]
+    combined.obs["batch"] = pd.Categorical(batches)
+    shift = np.where(np.asarray(batches) == "b", 3.0, 0.0)[:, None]
+    combined.obsm["X_pca"] = (rng.normal(size=(n, 10)) + shift).astype(np.float32)
+    return combined
+
+
+def test_scanorama_handles_interleaved_batches():
+    pytest.importorskip("scanorama")
+    from chatspatial.tools.integration import _integrate_scanorama
+
+    rng = np.random.default_rng(0)
+    batches = list(rng.choice(["a", "b"], size=120))
+    interleaved = _scanorama_input(batches)
+
+    # Expected: the same cells stored batch by batch (first-appearance order).
+    codes, _ = pd.factorize(np.asarray(batches))
+    grouping = np.argsort(codes, kind="stable")
+    grouped = interleaved[grouping].copy()
+    _integrate_scanorama(grouped, "batch", 10, knn=10, sigma=15.0)
+    expected = np.empty_like(grouped.obsm["X_scanorama"])
+    expected[grouping] = grouped.obsm["X_scanorama"]
+
+    _integrate_scanorama(interleaved, "batch", 10, knn=10, sigma=15.0)
+
+    np.testing.assert_allclose(
+        interleaved.obsm["X_scanorama"], expected, rtol=1e-6, atol=1e-7
+    )

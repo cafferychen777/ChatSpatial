@@ -500,6 +500,18 @@ def _integrate_harmony(combined: ad.AnnData, batch_key: str, theta: float) -> No
         ) from exc
 
 
+def _batch_contiguous_order(batches: pd.Series) -> np.ndarray | None:
+    """Return a stable order that groups each batch's cells, or None if they are.
+
+    Codes follow the order of first appearance, so the cells are grouped
+    exactly when the codes never decrease.
+    """
+    codes, _uniques = pd.factorize(batches.to_numpy(), use_na_sentinel=False)
+    if (np.diff(codes) >= 0).all():
+        return None
+    return np.argsort(codes, kind="stable")
+
+
 def _integrate_scanorama(
     combined: ad.AnnData, batch_key: str, n_pcs: int, *, knn: int, sigma: float
 ) -> None:
@@ -509,14 +521,38 @@ def _integrate_scanorama(
         import scanpy.external as sce
 
         if hasattr(sce.pp, "scanorama_integrate"):
-            sce.pp.scanorama_integrate(
-                combined,
-                key=batch_key,
-                basis="X_pca",
-                adjusted_basis="X_scanorama",
-                knn=knn,
-                sigma=sigma,
-            )
+            order = _batch_contiguous_order(combined.obs[batch_key])
+            if order is None:
+                sce.pp.scanorama_integrate(
+                    combined,
+                    key=batch_key,
+                    basis="X_pca",
+                    adjusted_basis="X_scanorama",
+                    knn=knn,
+                    sigma=sigma,
+                )
+            else:
+                # The wrapper requires each batch's cells to be stored
+                # together; run it on the PCA rows grouped by batch and put
+                # the result back in the original cell order.
+                grouped = ad.AnnData(
+                    X=sparse.csr_matrix((combined.n_obs, 1), dtype=np.float32),
+                    obs=pd.DataFrame(
+                        {batch_key: combined.obs[batch_key].to_numpy()[order]}
+                    ),
+                    obsm={"X_pca": np.asarray(combined.obsm["X_pca"])[order]},
+                )
+                sce.pp.scanorama_integrate(
+                    grouped,
+                    key=batch_key,
+                    basis="X_pca",
+                    adjusted_basis="X_scanorama",
+                    knn=knn,
+                    sigma=sigma,
+                )
+                restored = np.empty_like(grouped.obsm["X_scanorama"])
+                restored[order] = grouped.obsm["X_scanorama"]
+                combined.obsm["X_scanorama"] = restored
         else:
             batch_indices = [
                 np.flatnonzero((combined.obs[batch_key] == batch).to_numpy())
