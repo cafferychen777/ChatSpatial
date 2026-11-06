@@ -660,6 +660,19 @@ async def _store_results(
     if method == "rctd":
         _clear_rctd_backend_outputs(spatial_adata)
 
+    # A previous run of this method (e.g. with another reference) left one obs
+    # column per cell type; those of types absent now would look like results.
+    previous_types = spatial_adata.uns.get(f"{proportions_key}_cell_types")
+    if previous_types is not None:
+        stale = [
+            f"{proportions_key}_{ct}"
+            for ct in map(str, previous_types)
+            if ct not in set(cell_types)
+        ]
+        spatial_adata.obs.drop(
+            columns=[c for c in stale if c in spatial_adata.obs], inplace=True
+        )
+
     # Store in obsm
     spatial_adata.obsm[proportions_key] = full_proportions
 

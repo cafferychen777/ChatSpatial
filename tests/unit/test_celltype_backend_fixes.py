@@ -525,3 +525,37 @@ async def test_prepare_deconvolution_workspaces_hold_only_what_backends_read():
     assert "highly_variable" in data.reference.var  # Tangram reads it
     np.testing.assert_array_equal(data.spatial.obsm["spatial"], spatial.obsm["spatial"])
     assert data.spatial.obsm["spatial"] is not spatial.obsm["spatial"]
+
+
+# ---------------------------------------------------------------------------
+# Deconvolution results: a rerun does not leave the previous run's columns
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_rerun_with_other_cell_types_drops_stale_proportion_columns(
+    monkeypatch,
+):
+    import chatspatial.tools.deconvolution as deconv
+
+    monkeypatch.setattr(deconv, "export_analysis_result", lambda *_a, **_k: None)
+
+    class _Ctx(RecordingCtx):
+        async def set_adata(self, _data_id, _adata):
+            return None
+
+    adata, _reference = _counts_pair()
+    adata.obs["deconvolution_flashdeconv_keep_me"] = 1.0  # not a cell type column
+    first = pd.DataFrame(0.5, index=adata.obs_names, columns=["A", "B"])
+    await deconv._store_results(adata, first, {}, "flashdeconv", "d", _Ctx())
+    second = pd.DataFrame(0.5, index=adata.obs_names, columns=["B", "C"])
+    await deconv._store_results(adata, second, {}, "flashdeconv", "d", _Ctx())
+
+    columns = {
+        c for c in adata.obs.columns if c.startswith("deconvolution_flashdeconv")
+    }
+    assert columns == {
+        "deconvolution_flashdeconv_B",
+        "deconvolution_flashdeconv_C",
+        "deconvolution_flashdeconv_keep_me",
+    }
