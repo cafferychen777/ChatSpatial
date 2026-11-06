@@ -1553,6 +1553,8 @@ def get_raw_data_source(
     prefer_complete_genes: bool = True,
     require_integer_counts: bool = False,
     sample_size: int = 1000,
+    *,
+    copy_raw: bool = True,
 ) -> RawDataResult:
     """
     Get raw count data from AnnData using a unified priority order.
@@ -1577,6 +1579,10 @@ def get_raw_data_source(
         require_integer_counts: If True, validate that data contains integer counts.
             Raises DataError if only normalized data is found.
         sample_size: Number of cells/genes to sample for validation.
+        copy_raw: When the source is adata.raw, return an independent copy of
+            raw.X (default). Pass False only when the caller never modifies
+            the returned matrix; the counts-layer and current sources are
+            always returned without copying.
 
     Returns:
         RawDataResult with data matrix, var_names, source name, and validation info.
@@ -1598,9 +1604,9 @@ def get_raw_data_source(
         try:
             # Only the matrix and gene names are needed. Raw.to_adata() would
             # also deep-copy obs, obsm, obsp and uns of the whole dataset on
-            # every call; the matrix is still copied, so callers keep an
-            # independent raw matrix exactly as before.
-            raw_X = adata.raw.X.copy()
+            # every call. By default the matrix is still copied, so callers
+            # keep an independent raw matrix exactly as before.
+            raw_X = adata.raw.X.copy() if copy_raw else adata.raw.X
             raw_var_names = adata.raw.var_names.copy()
             is_int, has_neg, has_dec = check_is_integer_counts(raw_X, sample_size)
 
@@ -1764,7 +1770,11 @@ def build_log_normalized_view(
     import anndata as ad_module
     import scanpy as sc_module
 
-    source = get_raw_data_source(adata, prefer_complete_genes=complete_genes)
+    # The matrix is copied exactly once here, whatever the source, because the
+    # view is normalized in place below.
+    source = get_raw_data_source(
+        adata, prefer_complete_genes=complete_genes, copy_raw=False
+    )
     # numba, which backs scanpy's rank tests, has no float16 kernels.
     matrix = source.X.copy()
     if getattr(matrix, "dtype", None) == np.float16:
@@ -1862,10 +1872,12 @@ def log_normalized_counts(
 
     for prefer_complete_genes in candidates:
         try:
+            # Read-only below: every step allocates a new matrix.
             source = get_raw_data_source(
                 adata,
                 prefer_complete_genes=prefer_complete_genes,
                 require_integer_counts=True,
+                copy_raw=False,
             )
         except DataError:
             continue

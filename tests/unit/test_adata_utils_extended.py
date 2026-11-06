@@ -1162,3 +1162,47 @@ def test_get_raw_data_source_copies_only_the_raw_matrix():
     assert result.X.data is not adata.raw.X.data
     raw_bytes = counts.data.nbytes + counts.indices.nbytes + counts.indptr.nbytes
     assert peak < 3 * raw_bytes
+
+
+def _processed_with_raw(n_obs: int = 400, n_raw_genes: int = 2000):
+    rng = np.random.default_rng(1)
+    counts = sparse.random(
+        n_obs, n_raw_genes, density=0.2, format="csr", random_state=2, dtype=np.float32
+    )
+    counts.data = np.ceil(counts.data * 10)
+    adata = ad.AnnData(counts.copy())
+    adata.var_names = [f"g{i}" for i in range(n_raw_genes)]
+    adata.raw = adata.copy()
+    processed = adata[:, :200].copy()
+    processed.X.data = np.log1p(processed.X.data)
+    processed.obs["group"] = pd.Categorical(rng.integers(0, 3, n_obs).astype(str))
+    return processed, counts
+
+
+def test_log_views_copy_the_raw_matrix_at_most_once():
+    import tracemalloc
+
+    processed, counts = _processed_with_raw()
+    raw_before = processed.raw.X.copy()
+    raw_bytes = counts.data.nbytes + counts.indices.nbytes + counts.indptr.nbytes
+    # Warm up so one-time imports and caches do not enter the measurement.
+    au.log_normalized_counts(processed)
+    au.build_log_normalized_view(processed)
+
+    tracemalloc.start()
+    try:
+        au.log_normalized_counts(processed)
+        _, counts_peak = tracemalloc.get_traced_memory()
+        tracemalloc.reset_peak()
+        view, _ = au.build_log_normalized_view(processed)
+        _, view_peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    # log_normalized_counts only reads the raw matrix (the gene subset it
+    # returns is the only large allocation); the view needs one raw copy to
+    # normalize in place, not two.
+    assert counts_peak < 2.5 * raw_bytes
+    assert view_peak < 2.5 * raw_bytes
+    assert view.X.data is not processed.raw.X.data
+    assert (processed.raw.X != raw_before).nnz == 0
