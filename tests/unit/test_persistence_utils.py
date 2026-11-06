@@ -274,3 +274,78 @@ def test_export_failure_restores_anndata_setting(tmp_path, monkeypatch):
             persistence.export_adata("broken", _make_adata(), tmp_path / "out.h5ad")
         assert isinstance(caught.value.__cause__, OSError)
         assert ad.settings.allow_write_nullable_strings is False
+
+
+def _make_rich_adata() -> ad.AnnData:
+    from scipy import sparse
+
+    rng = np.random.default_rng(0)
+    n_obs, n_vars = 12, 6
+    adata = ad.AnnData(
+        sparse.random(n_obs, n_vars, density=0.4, format="csr", random_state=1)
+    )
+    adata.obs_names = [f"cell_{i}" for i in range(n_obs)]
+    adata.var_names = [f"gene_{i}" for i in range(n_vars)]
+    adata.obs["label"] = np.array(["a", "b"] * (n_obs // 2), dtype=object)
+    adata.var["symbol"] = np.array([f"S{i}" for i in range(n_vars)], dtype=object)
+    adata.layers["counts"] = adata.X.copy()
+    adata.obsm["spatial"] = rng.random((n_obs, 2))
+    adata.varm["PCs"] = rng.random((n_vars, 2))
+    adata.obsp["connectivities"] = sparse.eye(n_obs, format="csr")
+    adata.varp["gene_graph"] = sparse.eye(n_vars, format="csr")
+    adata.uns["table"] = pd.DataFrame({"x": ["a", None, 3]})
+    raw = ad.AnnData(
+        sparse.random(n_obs, n_vars + 2, density=0.4, format="csr", random_state=2)
+    )
+    raw.obs_names = adata.obs_names
+    raw.var_names = [f"raw_gene_{i}" for i in range(n_vars + 2)]
+    raw.var["kind"] = np.array(["r"] * (n_vars + 2), dtype=object)
+    adata.raw = raw
+    return adata
+
+
+def test_prepare_export_shares_matrices_instead_of_copying():
+    adata = _make_rich_adata()
+
+    export_obj = persistence._prepare_export_adata(adata)
+
+    assert export_obj.X is adata.X
+    assert export_obj.layers["counts"] is adata.layers["counts"]
+    assert export_obj.obsm["spatial"] is adata.obsm["spatial"]
+    assert export_obj.obsp["connectivities"] is adata.obsp["connectivities"]
+    assert export_obj.varp["gene_graph"] is adata.varp["gene_graph"]
+    assert export_obj.raw.X is adata.raw.X
+    assert export_obj.obs is not adata.obs
+    assert export_obj.var is not adata.var
+    assert export_obj.raw.var is not adata.raw.var
+
+
+def test_export_roundtrip_is_complete_and_leaves_source_unchanged(tmp_path: Path):
+    from scipy import sparse
+
+    adata = _make_rich_adata()
+    obs_before = adata.obs.copy()
+    var_before = adata.var.copy()
+    raw_var_before = adata.raw.var.copy()
+
+    out = persistence.export_adata("d1", adata, tmp_path / "rich.h5ad")
+    loaded = persistence.load_adata_from_active("d1", out)
+
+    pd.testing.assert_frame_equal(adata.obs, obs_before)
+    pd.testing.assert_frame_equal(adata.var, var_before)
+    pd.testing.assert_frame_equal(adata.raw.var, raw_var_before)
+    assert (loaded.X != adata.X).nnz == 0
+    assert (loaded.layers["counts"] != adata.layers["counts"]).nnz == 0
+    assert (loaded.raw.X != adata.raw.X).nnz == 0
+    assert list(loaded.raw.var_names) == list(adata.raw.var_names)
+    assert list(loaded.raw.var["kind"]) == ["r"] * adata.raw.n_vars
+    np.testing.assert_array_equal(loaded.obsm["spatial"], adata.obsm["spatial"])
+    np.testing.assert_array_equal(loaded.varm["PCs"], adata.varm["PCs"])
+    assert sparse.issparse(loaded.obsp["connectivities"])
+    assert sparse.issparse(loaded.varp["gene_graph"])
+    assert list(loaded.obs["label"]) == list(adata.obs["label"])
+    assert list(
+        loaded.uns["table"]["x"]
+        .astype(object)
+        .where(loaded.uns["table"]["x"].notna(), None)
+    ) == ["a", None, "3"]

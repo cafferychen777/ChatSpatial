@@ -92,9 +92,45 @@ def _sanitize_value_for_h5ad(value: Any) -> Any:
 
 
 def _prepare_export_adata(adata: "AnnData") -> "AnnData":
-    export_adata_obj = adata.copy()
-    for key in list(export_adata_obj.uns.keys()):
-        export_adata_obj.uns[key] = _sanitize_value_for_h5ad(export_adata_obj.uns[key])
+    """Build the object to write without duplicating the expression matrices.
+
+    ``write_h5ad`` mutates only ``obs``, ``var`` and ``raw.var`` of the object
+    it writes (string columns become categoricals), and the uns entries are
+    replaced by sanitized copies. Those containers are therefore copied, while
+    X, layers, obsm, varm, obsp, varp and raw.X are shared read-only: a full
+    ``adata.copy()`` would double peak memory during every export.
+    """
+    import anndata as ad
+
+    if adata.is_view or adata.isbacked:
+        export_adata_obj = adata.copy()
+        for key in list(export_adata_obj.uns.keys()):
+            export_adata_obj.uns[key] = _sanitize_value_for_h5ad(
+                export_adata_obj.uns[key]
+            )
+        return export_adata_obj
+
+    export_adata_obj = ad.AnnData(
+        X=adata.X,
+        obs=adata.obs.copy(),
+        var=adata.var.copy(),
+        uns={key: _sanitize_value_for_h5ad(value) for key, value in adata.uns.items()},
+    )
+    for target, source in (
+        (export_adata_obj.layers, adata.layers),
+        (export_adata_obj.obsm, adata.obsm),
+        (export_adata_obj.varm, adata.varm),
+        (export_adata_obj.obsp, adata.obsp),
+        (export_adata_obj.varp, adata.varp),
+    ):
+        for key in source:
+            target[key] = source[key]
+    if adata.raw is not None:
+        export_adata_obj.raw = ad.AnnData(
+            X=adata.raw.X,
+            var=adata.raw.var.copy(),
+            varm={key: adata.raw.varm[key] for key in adata.raw.varm},
+        )
     return export_adata_obj
 
 
