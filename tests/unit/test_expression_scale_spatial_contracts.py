@@ -688,5 +688,8 @@ async def test_visualize_data_leaves_other_plot_types_on_the_dataset(monkeypatch
     with pytest.raises(_Captured):
         await viz_main._create_and_export_visualization("d", _Ctx(adata), params)
 
-    assert seen["adata"] is adata
+    # Non-expression plots draw the dataset's own X (on a per-plot copy that
+    # shares it), not a log-normalized replacement.
+    assert seen["adata"].X is adata.X
+    assert seen["adata"] is not adata
     assert isinstance(adata.obs, pd.DataFrame)

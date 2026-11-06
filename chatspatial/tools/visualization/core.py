@@ -80,7 +80,7 @@ def expression_view_for_plotting(
     """
     from scipy import sparse
 
-    from ...utils.adata_utils import log_normalized_counts, shallow_copy_adata
+    from ...utils.adata_utils import log_normalized_counts
 
     X = getattr(adata, "X", None)
     if X is None:  # AnnData allows X=None; there is nothing to replace.
@@ -98,15 +98,44 @@ def expression_view_for_plotting(
         )
 
     matrix, source = lent
-    view = shallow_copy_adata(adata)
+    view = plot_view(adata)
     view.X = matrix
-    for key in adata.obsp:
-        view.obsp[key] = adata.obsp[key]
     return view, (
         "Gene expression is shown as log1p-normalized counts from "
         f"{source}; adata.X holds signed residuals, which are not expression "
         "levels."
     )
+
+
+def _copy_mapping_containers(value: Any) -> Any:
+    """Copy nested dicts so writes into them stay local; share every leaf."""
+    if isinstance(value, dict):
+        return {key: _copy_mapping_containers(item) for key, item in value.items()}
+    return value
+
+
+def plot_view(adata: ad.AnnData) -> ad.AnnData:
+    """Return a working copy of ``adata`` that one plot may freely modify.
+
+    Scanpy, scVelo, CellRank, squidpy and infercnvpy plotting functions write
+    into the object they draw: they convert string ``obs`` columns to
+    categoricals, store ``uns['<key>_colors']``, cache embeddings such as
+    ``obsm['velocity_umap']`` and recompute ``uns['pca']`` or
+    ``uns['dendrogram_*']``. On the managed dataset those writes persist and
+    later analyses read them back as results (a cached velocity embedding
+    outlives a re-run of velocity). The copy owns ``obs``, ``var``, ``uns``
+    (including nested dicts) and the key sets of the axis mappings, and shares
+    every matrix, so it costs no more than the annotations.
+    """
+    from ...utils.adata_utils import shallow_copy_adata
+
+    view = shallow_copy_adata(adata)
+    view.uns = _copy_mapping_containers(dict(adata.uns))
+    for key in adata.obsp:
+        view.obsp[key] = adata.obsp[key]
+    for key in adata.varp:
+        view.varp[key] = adata.varp[key]
+    return view
 
 
 @contextmanager
