@@ -1609,13 +1609,18 @@ def get_raw_data_source(
     # Source 1: adata.raw (complete gene set)
     if prefer_complete_genes and adata.raw is not None:
         try:
-            raw_adata = adata.raw.to_adata()
-            is_int, has_neg, has_dec = check_is_integer_counts(raw_adata.X, sample_size)
+            # Only the matrix and gene names are needed. Raw.to_adata() would
+            # also deep-copy obs, obsm, obsp and uns of the whole dataset on
+            # every call; the matrix is still copied, so callers keep an
+            # independent raw matrix exactly as before.
+            raw_X = adata.raw.X.copy()
+            raw_var_names = adata.raw.var_names.copy()
+            is_int, has_neg, has_dec = check_is_integer_counts(raw_X, sample_size)
 
             if is_int or not require_integer_counts:
                 return RawDataResult(
-                    X=raw_adata.X,
-                    var_names=raw_adata.var_names,
+                    X=raw_X,
+                    var_names=raw_var_names,
                     source="raw",
                     is_integer_counts=is_int,
                     has_negatives=has_neg,
