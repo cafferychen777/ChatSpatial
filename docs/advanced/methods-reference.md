@@ -53,7 +53,7 @@ Normalize, filter, and prepare data.
 | `n_hvgs` | 2000 | Highly variable genes |
 | `filter_genes_min_cells` | 3 | Min cells per gene |
 | `filter_cells_min_genes` | 30 | Min genes per cell |
-| `filter_mito_pct` | 20.0 | Max mitochondrial % |
+| `filter_mito_pct` | None | Max mitochondrial %; None computes and reports the percentage without removing spots |
 | `scale` | False | Scale to unit variance before PCA |
 
 **Advanced options**:
@@ -67,9 +67,18 @@ Normalize, filter, and prepare data.
 
 Mitochondrial QC uses a boolean `adata.var["mt"]` annotation when supplied,
 including for Ensembl identifiers. Without annotations, gene symbols beginning
-with `MT-` or `MT.` are recognized case-insensitively. Gene identifiers are not
-renamed. The same annotations govern HVG exclusion and spatial-gene filtering;
-raw-layer annotations cover genes absent from the active matrix.
+with `MT-` or `MT.` are recognized case-insensitively. When a dataset is loaded
+with Ensembl IDs as gene names and `var` holds a gene-symbol column
+(`gene_symbols`, `gene_symbol`, `feature_name`, `gene_name`, `gene_names`,
+`symbol`), `load_data` switches the names to the symbols and keeps the IDs in
+`var["gene_ids"]`. The same annotations govern HVG exclusion and spatial-gene
+filtering; raw-layer annotations cover genes absent from the active matrix.
+
+`filter_mito_pct` has no default threshold because suitable values depend on
+the tissue (about 20 for many tissues, 30-50 for brain, neurons and muscle).
+`qc_metrics` reports `median_mito_pct`, `p90_mito_pct`, `max_mito_pct` and
+`n_spots_mito_pct_above_{10,20,30,50}`; choose a threshold from that
+distribution and rerun with it.
 
 If no mitochondrial genes are identified, mitochondrial percentages are
 unavailable, not zero. Requested mitochondrial filtering is skipped with a

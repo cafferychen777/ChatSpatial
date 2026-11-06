@@ -138,10 +138,17 @@ class PreprocessingParameters(StrictParameters):
 
     # ========== Mitochondrial and Ribosomal Gene Filtering ==========
     filter_mito_pct: Optional[float] = Field(
-        default=20.0,
+        default=None,
         ge=0.0,
         le=100.0,
-        description="Filter spots with mitochondrial percentage above threshold. Use 30-50 for muscle/neurons.",
+        description=(
+            "Remove spots whose mitochondrial percentage exceeds this threshold. "
+            "Default None: the percentage is computed and summarized in "
+            "qc_metrics (median, 90th percentile, spots above 10/20/30/50%) but "
+            "no spot is removed. Thresholds depend on the tissue (about 20 for "
+            "many tissues, 30-50 for brain, neurons and muscle); set one after "
+            "inspecting the reported distribution."
+        ),
     )
     remove_mito_genes: bool = Field(
         default=True,

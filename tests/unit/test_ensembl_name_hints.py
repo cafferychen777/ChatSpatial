@@ -33,6 +33,21 @@ async def test_mito_qc_warning_names_ensembl_ids(reset_data_manager):
     result = await server.preprocess_data(data_id, PreprocessingParameters())
 
     assert any(
+        "Mitochondrial QC is unavailable" in w and "Ensembl IDs" in w
+        for w in result.warnings
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_requested_mito_filter_warning_names_ensembl_ids(reset_data_manager):
+    data_id = await reset_data_manager.create_dataset(_ensembl_counts())
+
+    result = await server.preprocess_data(
+        data_id, PreprocessingParameters(filter_mito_pct=20.0)
+    )
+
+    assert any(
         "mitochondrial QC is unavailable" in w and "Ensembl IDs" in w
         for w in result.warnings
     )

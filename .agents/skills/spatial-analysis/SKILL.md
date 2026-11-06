@@ -63,9 +63,14 @@ Platform-specific QC thresholds:
 |--------|--------|----------------|-----------|
 | min_genes | 200 | 50 | 100 |
 | min_cells | 3 | 3 | 3 |
-| max_mito% | 20% | 10% | 15% |
+| max_mito% | tissue-dependent (≈20; 30-50 brain) | 10% | 15% |
 | HVG count | 2000-3000 | 500-1000 | 1500-2000 |
 ```
+
+`filter_mito_pct` defaults to None: preprocessing reports the mitochondrial
+percentage distribution in `qc_metrics` (median, 90th percentile, spots above
+10/20/30/50%) without removing spots. Pick a threshold from that report and
+rerun preprocessing with it.
 
 Use `preprocess_data` tool with appropriate parameters.
 
