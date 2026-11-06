@@ -739,9 +739,6 @@ class AnnotationParameters(StrictParameters):
     tangram_lambda_r: Optional[float] = (
         None  # Regularization parameter for entropy term in Tangram loss
     )
-    tangram_lambda_neighborhood: Optional[float] = (
-        None  # Neighborhood regularization parameter for spatial smoothness
-    )
 
     # General parameters for batch effect and data handling
     batch_key: Optional[str] = None  # For batch effect correction

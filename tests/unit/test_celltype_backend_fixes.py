@@ -90,3 +90,31 @@ async def test_tangram_deconvolution_has_no_nan_cell_type():
     proportions, _stats = tangram_backend.deconvolve(data, n_epochs=5)
 
     assert sorted(proportions.columns) == ["A", "B", "C"]
+
+
+# ---------------------------------------------------------------------------
+# Tangram annotation: every mapping argument must exist in tangram-sc
+# ---------------------------------------------------------------------------
+
+
+def test_tangram_mapping_arguments_are_accepted_by_tangram():
+    import inspect
+
+    tg = pytest.importorskip("tangram")
+    from chatspatial.models.data import AnnotationParameters
+    from chatspatial.tools.annotation import _tangram_mapping_arguments
+
+    fields = AnnotationParameters.model_fields
+    optional = {"tangram_lambda_r": 0.4}
+    if "tangram_lambda_neighborhood" in fields:
+        optional["tangram_lambda_neighborhood"] = 0.2
+    params = AnnotationParameters(
+        method="tangram",
+        tangram_mode="clusters",
+        cluster_label="ct",
+        **optional,
+    )
+    arguments = _tangram_mapping_arguments(params, device="cpu", cluster_label="ct")
+
+    accepted = inspect.signature(tg.map_cells_to_space).parameters
+    assert set(arguments) <= set(accepted), set(arguments) - set(accepted)

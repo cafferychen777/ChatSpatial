@@ -630,13 +630,8 @@ def _tangram_mapping_arguments(
         "density_prior": params.tangram_density_prior,
         "learning_rate": params.tangram_learning_rate,
     }
-    optional = {
-        "lambda_r": params.tangram_lambda_r,
-        "lambda_neighborhood": params.tangram_lambda_neighborhood,
-    }
-    arguments.update(
-        {key: value for key, value in optional.items() if value is not None}
-    )
+    if params.tangram_lambda_r is not None:
+        arguments["lambda_r"] = params.tangram_lambda_r
     if params.tangram_mode == "clusters":
         arguments["cluster_label"] = cluster_label
     return arguments

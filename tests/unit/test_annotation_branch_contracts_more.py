@@ -423,7 +423,6 @@ async def test_tangram_optional_mapping_args_validation_warnings_and_low_score_w
                 cluster_label="ctype",
                 tangram_use_gpu=True,
                 tangram_lambda_r=0.4,
-                tangram_lambda_neighborhood=0.2,
                 tangram_compute_validation=True,
                 tangram_project_genes=True,
                 training_genes=["gene_0", "gene_1"],
@@ -435,7 +434,7 @@ async def test_tangram_optional_mapping_args_validation_warnings_and_low_score_w
         )
 
     assert captured["kwargs"]["lambda_r"] == 0.4
-    assert captured["kwargs"]["lambda_neighborhood"] == 0.2
+    assert "lambda_neighborhood" not in captured["kwargs"]
     assert captured["kwargs"]["cluster_label"] == "ctype"
     assert captured["annotation"] == "ctype"
     assert out.tangram_mapping_score == 0.0
