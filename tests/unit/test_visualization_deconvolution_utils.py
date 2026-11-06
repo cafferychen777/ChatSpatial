@@ -773,3 +773,68 @@ def test_cell_types_survive_an_h5ad_round_trip(minimal_spatial_adata, tmp_path):
 
     assert list(data.cell_types) == ["A", "B", "C"]
     assert data.proportions.shape == (adata.n_obs, n_types)
+
+
+def _legend_colors(ax) -> dict:
+    from matplotlib.colors import to_hex
+
+    legend = ax.get_legend()
+    handles = legend.legend_handles
+    out = {}
+    for text, handle in zip(legend.get_texts(), handles):
+        face = (
+            handle.get_facecolor()
+            if hasattr(handle, "get_facecolor")
+            else handle.get_markerfacecolor()
+        )
+        face = np.asarray(face).reshape(-1, 4)[0] if np.ndim(face) else face
+        out[text.get_text()] = to_hex(face)
+    return out
+
+
+@pytest.mark.asyncio
+async def test_deconvolution_views_share_cell_type_colors_and_orientation(
+    minimal_spatial_adata, monkeypatch
+):
+    import matplotlib.pyplot as plt
+
+    adata = minimal_spatial_adata.copy()
+    data = _mock_deconv_data(adata)
+
+    async def _fake_data(*_args, **_kwargs):
+        return data
+
+    monkeypatch.setattr(viz_deconv, "get_deconvolution_data", _fake_data)
+
+    figs = {}
+    try:
+        for subtype in ("dominant", "pie", "diversity"):
+            figs[subtype] = await getattr(
+                viz_deconv,
+                {
+                    "dominant": "_create_dominant_celltype_map",
+                    "pie": "_create_scatterpie_plot",
+                    "diversity": "_create_diversity_map",
+                }[subtype],
+            )(
+                adata,
+                VisualizationParameters(
+                    plot_type="deconvolution",
+                    subtype=subtype,
+                    show_mixed_spots=False,
+                ),
+            )
+        dominant = _legend_colors(figs["dominant"].axes[0])
+        pie = _legend_colors(figs["pie"].axes[0])
+        # B is dominant somewhere, so it appears on both maps in one color.
+        assert dominant["B"] == pie["B"]
+        assert dominant["T"] == pie["T"]
+        # Legend follows the proportion-column order.
+        assert [k for k in dominant] == [
+            k for k in ["T", "B", "Myeloid"] if k in dominant
+        ]
+        for fig in figs.values():
+            assert fig.axes[0].yaxis_inverted()
+    finally:
+        for fig in figs.values():
+            plt.close(fig)
