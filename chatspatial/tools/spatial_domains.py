@@ -11,7 +11,6 @@ function, which handles data preparation and dispatches to the selected method.
 import logging
 import sys
 import tempfile
-from collections import Counter
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -845,6 +844,44 @@ async def _identify_domains_clustering(
         raise ProcessingError(f"{params.method} clustering failed: {e}") from e
 
 
+def _majority_relabel(
+    labels: np.ndarray, indices: np.ndarray, k: int, threshold: float
+) -> list:
+    """Relabel each spot to its neighbours' majority label when enough differ.
+
+    ``indices`` is the ``kneighbors`` output with ``k + 1`` columns. A spot's
+    neighbours are its row without the spot itself, truncated to ``k`` (the
+    first ``k`` entries when duplicate coordinates push the spot out of its
+    own row). A tie for the majority goes to the label that occurs first in
+    neighbour order, the choice ``Counter.most_common(1)`` makes.
+
+    Returns:
+        The refined labels, one per spot, as a list of the input label values.
+    """
+    n_spots = indices.shape[0]
+    codes, uniques = pd.factorize(labels)
+
+    drop = indices == np.arange(n_spots)[:, None]
+    drop[~drop.any(axis=1), -1] = True
+    neighbor_codes = codes[indices[~drop].reshape(n_spots, k)]
+
+    different_ratio = np.sum(neighbor_codes != codes[:, None], axis=1) / k
+    relabel = different_ratio >= threshold
+
+    # occurrences[i, j]: how often neighbour j's label occurs among spot i's
+    # neighbours; the first position holding the maximum names the majority.
+    occurrences = np.sum(
+        neighbor_codes[:, :, None] == neighbor_codes[:, None, :], axis=2
+    )
+    first_majority = np.argmax(
+        occurrences == occurrences.max(axis=1, keepdims=True), axis=1
+    )
+    majority = neighbor_codes[np.arange(n_spots), first_majority]
+
+    refined_codes = np.where(relabel, majority, codes)
+    return np.asarray(uniques, dtype=object)[refined_codes].tolist()
+
+
 def _refine_spatial_domains(
     adata: Any, domain_key: str, threshold: float = 0.5
 ) -> pd.Series:
@@ -899,31 +936,9 @@ def _refine_spatial_domains(
                 f"Nearest neighbors computation failed: {nn_error}"
             ) from nn_error
 
-        # Optimized: Pre-extract values and use Counter instead of pandas mode()
-        # Counter.most_common() is ~6x faster than pandas Series.mode()
-        labels_values = labels.values
-        refined_labels = []
-
-        for i, neighbors in enumerate(indices):
-            original_label = labels_values[i]
-            # Exclude self from neighbor list (first entry is self with dist=0)
-            true_neighbors = neighbors[neighbors != i][:k]
-            neighbor_labels = labels_values[true_neighbors]
-
-            # Calculate proportion of neighbors that differ from current label
-            different_count = np.sum(neighbor_labels != original_label)
-            different_ratio = different_count / len(neighbor_labels)
-
-            # Only relabel if sufficient proportion of neighbors differ (SpaGCN approach)
-            if different_ratio >= threshold:
-                # Get most common label using Counter (6x faster than pandas mode)
-                counter = Counter(neighbor_labels)
-                most_common = counter.most_common(1)[0][0]
-                refined_labels.append(most_common)
-            else:
-                # Keep original label if not enough neighbors differ
-                refined_labels.append(original_label)
-
+        refined_labels = _majority_relabel(
+            np.asarray(labels.values, dtype=object), indices, k, threshold
+        )
         return pd.Series(refined_labels, index=labels.index)
 
     except ChatSpatialError:

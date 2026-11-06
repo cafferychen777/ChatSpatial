@@ -2462,3 +2462,57 @@ async def test_no_ignored_parameter_warning_when_n_domains_is_untouched(
     )
 
     assert not [w for w in ctx.warnings if "is ignored" in w]
+
+
+def _loop_refine_reference(coords: np.ndarray, labels: np.ndarray, threshold: float):
+    """The per-spot loop _refine_spatial_domains replaced, kept as the oracle."""
+    from collections import Counter
+
+    from sklearn.neighbors import NearestNeighbors
+
+    k = min(10, len(labels) - 1)
+    _, indices = NearestNeighbors(n_neighbors=k + 1).fit(coords).kneighbors(coords)
+    refined = []
+    for i, neighbors in enumerate(indices):
+        neighbor_labels = labels[neighbors[neighbors != i][:k]]
+        if np.sum(neighbor_labels != labels[i]) / len(neighbor_labels) >= threshold:
+            refined.append(Counter(neighbor_labels).most_common(1)[0][0])
+        else:
+            refined.append(labels[i])
+    return refined
+
+
+@pytest.mark.parametrize("threshold", [0.0, 0.3, 0.5, 1.0])
+@pytest.mark.parametrize("layout", ["lattice", "duplicates", "tiny"])
+def test_refinement_matches_the_per_spot_majority_rule(layout: str, threshold: float):
+    """Same labels as the per-spot loop, including majority ties and duplicates.
+
+    A hexagonal lattice ties neighbour distances, two-label noise ties the
+    majority, and repeated coordinates can push a spot out of its own
+    neighbour row.
+    """
+    import anndata as ad
+    import pandas as pd
+
+    rng = np.random.default_rng(5)
+    if layout == "lattice":
+        grid = np.array(
+            [(c, r) for r in range(20) for c in range(40) if (r + c) % 2 == 0],
+            dtype=float,
+        )
+        coords = np.column_stack([grid[:, 0] * 69.0, grid[:, 1] * 119.5])
+    elif layout == "duplicates":
+        coords = np.repeat(rng.uniform(0, 100, size=(60, 2)), 4, axis=0)
+    else:
+        coords = rng.uniform(0, 10, size=(3, 2))
+    labels = rng.integers(0, 2, size=len(coords)).astype(str)
+
+    adata = ad.AnnData(np.zeros((len(coords), 1), dtype=np.float32))
+    adata.obsm["spatial"] = coords
+    adata.obs["domain"] = pd.Categorical(labels)
+
+    refined = _refine_spatial_domains(adata, "domain", threshold=threshold)
+
+    expected = _loop_refine_reference(coords, labels.astype(object), threshold)
+    assert refined.tolist() == expected
+    assert list(refined.index) == list(adata.obs_names)
