@@ -275,13 +275,23 @@ def infer_spatial_trajectory_cellrank(
         adata_for_cellrank = reconstruct_velovi_adata(adata)
         vk = cr.kernels.VelocityKernel(adata_for_cellrank)
         vk.compute_transition_matrix()
+        conn_kwargs: dict[str, str] = {}
     else:
         adata_for_cellrank = adata
-        vk = cr.kernels.VelocityKernel(adata_for_cellrank)
+        # scVelo's moments and velocity graph were built on its own neighbour
+        # graph, which the velocity step keeps under velocity_connectivities
+        # (the dataset's graph is left as it was). The kernels use it, as they
+        # did when scVelo overwrote the dataset's graph.
+        conn_kwargs = (
+            {"conn_key": "velocity_connectivities"}
+            if "velocity_connectivities" in adata.obsp
+            else {}
+        )
+        vk = cr.kernels.VelocityKernel(adata_for_cellrank, **conn_kwargs)
         vk.compute_transition_matrix()
 
     # Create connectivity kernel
-    ck = cr.kernels.ConnectivityKernel(adata_for_cellrank)
+    ck = cr.kernels.ConnectivityKernel(adata_for_cellrank, **conn_kwargs)
     ck.compute_transition_matrix()
 
     # Combine kernels

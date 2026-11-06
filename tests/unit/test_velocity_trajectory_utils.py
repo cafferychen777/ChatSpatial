@@ -2325,3 +2325,126 @@ def test_knn_spatial_kernel_keeps_exact_dense_values_on_neighbour_pairs():
     assert np.all(knn.getnnz(axis=1) >= 10)
     np.testing.assert_allclose(knn.diagonal(), 1.0)
     assert traj._knn_spatial_similarity_kernel(np.ones((5, 2))) is None
+
+
+def _fake_scvelo_for_state_tests(n_velocity_genes: int = 4):
+    """Minimal scVelo stand-in that rewrites its input the way scVelo does."""
+    import scipy.sparse as sp
+
+    def filter_genes(adata, min_shared_counts=None):
+        keep = np.asarray(adata.layers["spliced"].sum(axis=0)).ravel() > 0
+        adata._inplace_subset_var(keep)
+
+    def normalize_per_cell(adata, enforce=None):
+        for key in ("spliced", "unspliced"):
+            layer = adata.layers[key]
+            layer.data /= 2.0 if sp.issparse(layer) else 1.0
+        adata.X = adata.X * 0.5
+
+    def moments(adata, n_pcs=None, n_neighbors=None):
+        adata.layers["Ms"] = np.asarray(adata.layers["spliced"].todense())
+        adata.layers["Mu"] = np.asarray(adata.layers["unspliced"].todense())
+
+    def velocity(adata, mode=None):
+        adata.layers["velocity"] = adata.layers["Mu"] - 0.3 * adata.layers["Ms"]
+        flags = np.zeros(adata.n_vars, dtype=bool)
+        flags[:n_velocity_genes] = True
+        adata.var["velocity_genes"] = flags
+        adata.var["velocity_gamma"] = np.full(adata.n_vars, 0.3)
+
+    def velocity_graph(adata, show_progress_bar=False):
+        adata.uns["velocity_graph"] = sp.eye(adata.n_obs, format="csr")
+        adata.uns["velocity_graph_neg"] = sp.csr_matrix((adata.n_obs, adata.n_obs))
+        adata.obs["velocity_self_transition"] = np.ones(adata.n_obs)
+
+    fake = ModuleType("scvelo")
+    fake.pp = SimpleNamespace(
+        filter_genes=filter_genes,
+        normalize_per_cell=normalize_per_cell,
+        moments=moments,
+    )
+    fake.tl = SimpleNamespace(velocity=velocity, velocity_graph=velocity_graph)
+    return fake
+
+
+def _velocity_state_adata():
+    import anndata as ad
+    import scanpy as sc
+    import scipy.sparse as sp
+
+    rng = np.random.default_rng(0)
+    n_obs, n_vars = 80, 30
+    counts = rng.poisson(3, (n_obs, n_vars)).astype(np.float32)
+    adata = ad.AnnData(X=np.log1p(counts))
+    adata.var_names = [f"g{i}" for i in range(n_vars)]
+    adata.layers["counts"] = sp.csr_matrix(counts)
+    adata.layers["spliced"] = sp.csr_matrix(counts)
+    adata.layers["unspliced"] = sp.csr_matrix(
+        rng.poisson(1, (n_obs, n_vars)).astype(np.float32)
+    )
+    sc.pp.pca(adata, n_comps=5)
+    sc.pp.neighbors(adata, n_neighbors=8)
+    return adata
+
+
+class _StateCtx(_VelCtx):
+    async def info(self, _message: str) -> None:
+        return None
+
+
+@pytest.mark.asyncio
+async def test_scvelo_leaves_dataset_genes_x_and_neighbors_untouched(monkeypatch):
+    adata = _velocity_state_adata()
+    before = {
+        "var_names": list(adata.var_names),
+        "X": adata.X.copy(),
+        "spliced": adata.layers["spliced"].copy(),
+        "conn": adata.obsp["connectivities"].copy(),
+        "pca": adata.obsm["X_pca"].copy(),
+        "neighbors": dict(adata.uns["neighbors"]),
+    }
+    fake = _fake_scvelo_for_state_tests()
+    monkeypatch.setattr(vel, "require", lambda *_a, **_k: fake)
+    monkeypatch.setattr(vel, "export_analysis_result", lambda *_a, **_k: [])
+
+    ctx = _StateCtx(adata)
+    await vel.analyze_rna_velocity(
+        "d", ctx, vel.RNAVelocityParameters(method="scvelo", n_top_genes=10)
+    )
+    out = ctx._adata
+
+    assert list(out.var_names) == before["var_names"]
+    np.testing.assert_array_equal(out.X, before["X"])
+    assert (out.layers["spliced"] != before["spliced"]).nnz == 0
+    assert (out.obsp["connectivities"] != before["conn"]).nnz == 0
+    np.testing.assert_array_equal(out.obsm["X_pca"], before["pca"])
+    assert out.uns["neighbors"]["params"] == before["neighbors"]["params"]
+
+    moment_genes = out.var[vel.VELOCITY_MOMENT_GENES_KEY].to_numpy()
+    assert moment_genes.sum() == 10
+    velocity = out.layers["velocity"]
+    assert velocity.shape == out.shape
+    assert np.isnan(velocity[:, ~moment_genes]).all()
+    assert np.isfinite(velocity[:, moment_genes]).all()
+    # Values on the kept genes are exactly the workspace's: Mu - 0.3 Ms of
+    # the normalized (halved) spliced/unspliced counts.
+    expected = (
+        out.layers["unspliced"].toarray()[:, moment_genes] / 2
+        - 0.3 * out.layers["spliced"].toarray()[:, moment_genes] / 2
+    )
+    np.testing.assert_allclose(velocity[:, moment_genes], expected, rtol=1e-6)
+    assert out.var["velocity_genes"].dtype == bool
+    assert out.var["velocity_genes"].sum() == 4
+    assert "velocity_graph" in out.uns
+    assert vel.VELOCITY_CONNECTIVITIES_KEY in out.obsp
+
+    # A second run reuses the moments on exactly the genes that carry them.
+    ctx2 = _StateCtx(out)
+    await vel.analyze_rna_velocity(
+        "d", ctx2, vel.RNAVelocityParameters(method="scvelo")
+    )
+    again = ctx2._adata
+    np.testing.assert_array_equal(
+        again.layers["velocity"][:, moment_genes], velocity[:, moment_genes]
+    )
+    assert list(again.var_names) == before["var_names"]

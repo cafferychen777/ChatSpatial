@@ -93,6 +93,140 @@ def _copy_matrix_data(data: Any) -> Any:
     return np.array(data, copy=True)
 
 
+# scVelo outputs copied back to the managed dataset. Everything else scVelo
+# touches (X, var subset, neighbors, PCA, normalized spliced/unspliced) stays
+# on the working copy.
+_VELOCITY_RESULT_LAYERS = (
+    "velocity",
+    "variance_velocity",
+    "velocity_u",
+    "Ms",
+    "Mu",
+    "fit_t",
+    "fit_tau",
+    "fit_tau_",
+)
+_VELOCITY_RESULT_UNS = (
+    "velocity_graph",
+    "velocity_graph_neg",
+    "velocity_params",
+    "recover_dynamics",
+)
+# Genes that carry scVelo moments (the filtered, variable genes the workspace
+# kept). Moment layers are NaN on every other gene.
+VELOCITY_MOMENT_GENES_KEY = "velocity_moment_genes"
+# The neighbour graph scVelo averaged moments over, kept apart from the
+# dataset's own graph so CellRank can reuse it without replacing that graph.
+VELOCITY_NEIGHBORS_KEY = "velocity_neighbors"
+VELOCITY_CONNECTIVITIES_KEY = "velocity_connectivities"
+VELOCITY_DISTANCES_KEY = "velocity_distances"
+
+
+def _velocity_workspace(adata: "ad.AnnData") -> "ad.AnnData":
+    """Working copy that scVelo may filter, normalize and re-graph freely.
+
+    It owns obs, var and uns, and its own spliced/unspliced when moments must
+    be computed (scVelo normalizes them in place; X is replaced by a copy of
+    the counts before normalizing). Every other matrix is shared.
+    When ``adata`` holds moments from an earlier run, the workspace is
+    restricted to the genes that carry them and uses that run's neighbour
+    graph, exactly the state the earlier run left scVelo in.
+    """
+    from ..utils.adata_utils import shallow_copy_adata
+
+    work = shallow_copy_adata(adata)
+    for key in adata.obsp:
+        work.obsp[key] = adata.obsp[key]
+    if not ("Ms" in adata.layers and "Mu" in adata.layers):
+        # Preprocessing will normalize these in place.
+        for key in ("spliced", "unspliced"):
+            work.layers[key] = _copy_matrix_data(adata.layers[key])
+
+    if VELOCITY_MOMENT_GENES_KEY in adata.var.columns:
+        moment_genes = adata.var[VELOCITY_MOMENT_GENES_KEY].fillna(False)
+        moment_genes = moment_genes.astype(bool).to_numpy()
+        if moment_genes.any() and not moment_genes.all():
+            work._inplace_subset_var(moment_genes)
+        neighbors = adata.uns.get(VELOCITY_NEIGHBORS_KEY)
+        if (
+            isinstance(neighbors, dict)
+            and VELOCITY_CONNECTIVITIES_KEY in adata.obsp
+            and VELOCITY_DISTANCES_KEY in adata.obsp
+        ):
+            work.obsp["connectivities"] = adata.obsp[VELOCITY_CONNECTIVITIES_KEY]
+            work.obsp["distances"] = adata.obsp[VELOCITY_DISTANCES_KEY]
+            work.uns["neighbors"] = {
+                **neighbors,
+                "connectivities_key": "connectivities",
+                "distances_key": "distances",
+            }
+    return work
+
+
+def _transfer_velocity_results(
+    target: "ad.AnnData", work: "ad.AnnData", *, moments_recomputed: bool
+) -> None:
+    """Copy scVelo's outputs from the workspace onto the managed dataset.
+
+    Layers are aligned to the dataset's genes: genes outside the workspace
+    (filtered out or not variable) get NaN, never a value scVelo did not
+    compute. var columns are reindexed the same way, with velocity gene flags
+    False outside the workspace.
+    """
+    from ..utils.adata_utils import to_dense
+
+    positions = target.var_names.get_indexer(work.var_names)
+    if np.any(positions < 0):
+        raise ProcessingError("scVelo returned genes that are not in the dataset.")
+    same_genes = len(positions) == target.n_vars and np.array_equal(
+        positions, np.arange(target.n_vars)
+    )
+
+    for key in _VELOCITY_RESULT_LAYERS:
+        if key not in work.layers:
+            continue
+        values = work.layers[key]
+        if same_genes:
+            target.layers[key] = values
+            continue
+        dense = to_dense(values)
+        dtype = dense.dtype if np.issubdtype(dense.dtype, np.floating) else np.float32
+        full = np.full((target.n_obs, target.n_vars), np.nan, dtype=dtype)
+        full[:, positions] = dense
+        target.layers[key] = full
+
+    for column in work.var.columns:
+        if not (column.startswith("velocity") or column.startswith("fit_")):
+            continue
+        series = work.var[column].reindex(target.var_names)
+        if pd.api.types.is_bool_dtype(work.var[column].dtype):
+            series = series.fillna(False).astype(bool)
+        target.var[column] = series
+    target.var[VELOCITY_MOMENT_GENES_KEY] = target.var_names.isin(work.var_names)
+
+    for key in _VELOCITY_RESULT_UNS:
+        if key in work.uns:
+            target.uns[key] = work.uns[key]
+    for key in work.obsp:
+        if key.startswith("velocity_graph"):
+            target.obsp[key] = work.obsp[key]
+    for key in work.obsm:
+        if key.startswith("velocity_"):
+            target.obsm[key] = work.obsm[key]
+    for column in work.obs.columns:
+        if column.startswith("velocity") or column == "latent_time":
+            target.obs[column] = work.obs[column].to_numpy()
+
+    if moments_recomputed and "neighbors" in work.uns:
+        target.obsp[VELOCITY_CONNECTIVITIES_KEY] = work.obsp["connectivities"]
+        target.obsp[VELOCITY_DISTANCES_KEY] = work.obsp["distances"]
+        target.uns[VELOCITY_NEIGHBORS_KEY] = {
+            **work.uns["neighbors"],
+            "connectivities_key": VELOCITY_CONNECTIVITIES_KEY,
+            "distances_key": VELOCITY_DISTANCES_KEY,
+        }
+
+
 def _filter_and_normalize_for_velocity(
     adata: "ad.AnnData",
     *,
@@ -152,6 +286,9 @@ def _use_counts_as_velocity_x(adata: "ad.AnnData") -> str:
 
     if source is not None:
         if source.source == "current":
+            # Normalized in place next; never on a matrix shared with the
+            # managed dataset.
+            adata.X = _copy_matrix_data(adata.X)
             return "X"
         adata.X = _copy_matrix_data(source.X)
         return source.source
@@ -766,12 +903,21 @@ async def analyze_rna_velocity(
             )
         with suppress_output():
             try:
-                adata = compute_rna_velocity(
-                    adata,
+                # scVelo filters genes, rewrites X, normalizes spliced and
+                # unspliced and rebuilds the neighbour graph and PCA. That
+                # happens on a workspace; only its velocity outputs come back.
+                work = _velocity_workspace(adata)
+                moments_recomputed = not ("Ms" in work.layers and "Mu" in work.layers)
+                work = compute_rna_velocity(
+                    work,
                     mode=params.scvelo_mode,
                     params=params,
                     scv=scv,
                 )
+                _transfer_velocity_results(
+                    adata, work, moments_recomputed=moments_recomputed
+                )
+                del work
                 velocity_computed = True
                 adata.uns["velocity_method"] = f"scvelo_{params.scvelo_mode}"
             except ChatSpatialError:
