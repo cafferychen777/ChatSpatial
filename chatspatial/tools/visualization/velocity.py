@@ -31,6 +31,7 @@ from .core import (
     create_figure_from_params,
     get_categorical_columns,
     infer_basis,
+    plot_view,
     resolve_figure_size,
 )
 
@@ -399,6 +400,7 @@ async def _create_velocity_paga_plot(
         - adata.obs[cluster_key]: Cluster labels used for PAGA
     """
     import scanpy as sc
+    import scipy.sparse
 
     cluster_key = params.cluster_key
     if not cluster_key:
@@ -415,21 +417,36 @@ async def _create_velocity_paga_plot(
             f"Available columns: {list(adata.obs.columns)[:10]}"
         )
 
-    # Compute PAGA on a copy if needed — visualization must not mutate the object
+    # PAGA writes into uns['paga'] (and, through sanitize_anndata, into obs),
+    # so it runs on a plot copy. The copy must keep the neighbor graph in obsp:
+    # without it scanpy's PAGA has no distances to aggregate.
     paga_needs_recompute = (
         "paga" not in adata.uns
         or adata.uns.get("paga", {}).get("groups") != cluster_key
     )
-
+    adata_plot = plot_view(adata)
     if paga_needs_recompute:
-        from ...utils.adata_utils import shallow_copy_adata
-
         if context:
             await context.info(f"Computing PAGA for cluster_key='{cluster_key}'")
-        adata_plot = shallow_copy_adata(adata)
+        adata_plot.uns.pop("paga", None)
         sc.tl.paga(adata_plot, groups=cluster_key)
-    else:
-        adata_plot = adata
+
+    # With a velocity graph, PAGA's directed transitions are what this plot is
+    # for; without them it only shows undirected cluster connectivity.
+    vg = adata.uns.get("velocity_graph")
+    has_velocity_graph = (
+        scipy.sparse.issparse(vg) or isinstance(vg, np.ndarray)
+    ) and vg.shape == (adata.n_obs, adata.n_obs)
+    transitions = None
+    if has_velocity_graph:
+        if "transitions_confidence" not in adata_plot.uns["paga"]:
+            sc.tl.paga(adata_plot, groups=cluster_key, use_rna_velocity=True)
+        transitions = "transitions_confidence"
+    elif context:
+        await context.info(
+            "No velocity graph found, so PAGA shows undirected cluster "
+            "connectivity without velocity arrows."
+        )
 
     if context:
         await context.info(f"Creating PAGA plot for '{cluster_key}'")
@@ -441,6 +458,7 @@ async def _create_velocity_paga_plot(
     sc.pl.paga(
         adata_plot,
         color=cluster_key,
+        transitions=transitions,
         edge_width_scale=0.5,
         ax=ax,
         show=False,
