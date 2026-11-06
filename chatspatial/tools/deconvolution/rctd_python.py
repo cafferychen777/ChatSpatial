@@ -304,12 +304,15 @@ def deconvolve(
         type_counts = cell_types.value_counts()
         rare_types = type_counts[type_counts < _MIN_CELLS_PER_TYPE].index.tolist()
 
+        ctx_warnings: list[str] = []
         if rare_types:
-            warnings.warn(
+            message = (
                 f"RCTD requires ≥{_MIN_CELLS_PER_TYPE} cells per cell type. "
-                f"Filtering {len(rare_types)} rare types: {rare_types}",
-                UserWarning,
-                stacklevel=2,
+                f"Filtering {len(rare_types)} rare types: {rare_types}"
+            )
+            warnings.warn(message, UserWarning, stacklevel=2)
+            ctx_warnings.append(
+                f"{message}. They have no proportion column in the result."
             )
             keep_mask = ~cell_types.isin(rare_types)
             reference_data = reference_data[keep_mask].copy()
@@ -423,6 +426,8 @@ def deconvolve(
             weights_normalization=normalization,
             _backend_outputs=backend_outputs,
         )
+        if ctx_warnings:
+            stats["_ctx_warnings"] = ctx_warnings
         return proportions, stats
 
     except ChatSpatialError:

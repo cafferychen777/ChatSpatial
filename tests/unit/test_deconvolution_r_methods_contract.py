@@ -829,3 +829,27 @@ def test_rctd_doublet_extraction_fills_reject_spots_from_full_fit():
     assert calls[0] == rctd_module._RCTD_DOUBLET_EXTRACTION_CODE
     assert "full_weights <- as.matrix(results$weights)" in calls[0]
     assert "weights_matrix[full_rows, ] <- full_weights[" in calls[0]
+
+
+def test_rctd_reports_filtered_rare_types_to_the_client(
+    minimal_spatial_adata, monkeypatch: pytest.MonkeyPatch
+):
+    # warnings.warn never reaches the MCP client, so the dropped cell types
+    # must travel in the statistics that _store_results forwards to ctx.
+    data = _prepared_data(minimal_spatial_adata)
+    data.reference.obs["cell_type"] = ["A"] * 28 + ["B"] * 27 + ["C"] * 5
+    _install_fake_r_modules(monkeypatch, ro_r=lambda _code: None)
+    monkeypatch.setattr(
+        rctd_module,
+        "_extract_rctd_results",
+        lambda _mode, _robjects: pd.DataFrame(
+            np.tile([0.6, 0.4], (data.spatial.n_obs, 1)),
+            index=data.spatial.obs_names,
+            columns=["A", "B"],
+        ),
+    )
+
+    with pytest.warns(UserWarning, match="Filtering 1 rare types"):
+        _proportions, stats = rctd_module.deconvolve(data, mode="full")
+
+    assert any("['C']" in message for message in stats["_ctx_warnings"])

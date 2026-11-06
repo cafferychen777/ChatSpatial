@@ -359,12 +359,15 @@ def _deconvolve_r(
             cell_type_counts < MIN_CELLS_PER_TYPE
         ].index.tolist()
 
+        ctx_warnings: list[str] = []
         if rare_types:
-            warnings.warn(
+            message = (
                 f"RCTD requires ≥{MIN_CELLS_PER_TYPE} cells per cell type. "
-                f"Filtering {len(rare_types)} rare types: {rare_types}",
-                UserWarning,
-                stacklevel=2,
+                f"Filtering {len(rare_types)} rare types: {rare_types}"
+            )
+            warnings.warn(message, UserWarning, stacklevel=2)
+            ctx_warnings.append(
+                f"{message}. They have no proportion column in the result."
             )
             keep_mask = ~cell_types.isin(rare_types)
             reference_data = reference_data[keep_mask].copy()
@@ -551,6 +554,8 @@ def _deconvolve_r(
         )
         if renamed_cell_types:
             stats["cell_types_renamed_for_spacexr"] = renamed_cell_types
+        if ctx_warnings:
+            stats["_ctx_warnings"] = ctx_warnings
 
         return proportions, stats
 
