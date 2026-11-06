@@ -246,8 +246,13 @@ async def _prepare_domain_input(
 
     if representation == "counts":
         try:
+            # SpaGCN normalizes its input in place, so the workspace below
+            # takes the one copy of the counts; the source lends its matrix.
             source = get_raw_data_source(
-                adata, prefer_complete_genes=True, require_integer_counts=True
+                adata,
+                prefer_complete_genes=True,
+                require_integer_counts=True,
+                copy_raw=False,
             )
         except DataError as exc:
             raise DataError(

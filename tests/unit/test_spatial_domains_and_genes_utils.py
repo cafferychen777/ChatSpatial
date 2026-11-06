@@ -2754,3 +2754,38 @@ async def test_domain_result_equals_the_deep_copy_result(
     for key in a.obsm:
         np.testing.assert_array_equal(a.obsm[key], b.obsm[key])
     assert set(a.uns) == set(b.uns)
+
+
+@pytest.mark.asyncio
+async def test_spagcn_input_copies_the_raw_counts_once():
+    """SpaGCN normalizes in place, so it needs its own counts, but one copy.
+
+    get_raw_data_source copied raw.X and the workspace copied it again.
+    """
+    import tracemalloc
+
+    import anndata as ad
+
+    rng = np.random.default_rng(0)
+    counts = sp.csr_matrix(rng.poisson(1.0, size=(2000, 300)).astype(np.float32))
+    adata = ad.AnnData(counts.copy())
+    adata.obsm["spatial"] = rng.uniform(0, 100, size=(2000, 2))
+    adata.raw = adata.copy()
+    adata.X = np.log1p(adata.X)
+    raw_bytes = counts.data.nbytes + counts.indices.nbytes + counts.indptr.nbytes
+
+    tracemalloc.start()
+    try:
+        workspace, label = await sd._prepare_domain_input(
+            adata, "spagcn", None, DummyCtx(adata)
+        )
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert label.startswith("counts (raw")
+    assert not np.shares_memory(workspace.X.data, adata.raw.X.data)
+    assert (workspace.X != adata.raw.X).nnz == 0
+    # One raw-sized copy for the workspace plus the integer-counts check's
+    # temporaries (about one more); two copies peaked at 3x raw.
+    assert peak < 2.5 * raw_bytes
