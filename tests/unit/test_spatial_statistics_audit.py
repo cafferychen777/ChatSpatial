@@ -94,6 +94,52 @@ def test_join_count_excludes_unlabelled_spots():
     assert result["warnings"]
 
 
+def test_join_count_reports_positive_autocorrelation_p_value():
+    """A segregated grid: like-with-like joins far above every permutation."""
+    coords = _grid(20)
+    labels = np.where(coords[:, 0] < 10, "left", "right")
+    adata = ad.AnnData(np.zeros((len(coords), 1), dtype=np.float32))
+    adata.obsm["spatial"] = coords
+    adata.obs["cl"] = pd.Categorical(labels)
+    params = SpatialStatisticsParameters(
+        analysis_type="join_count", cluster_key="cl", n_neighbors=4
+    )
+
+    result = ss._analyze_join_count(adata, params, _Ctx())
+
+    reference = _esda_join_counts((labels == "right").astype(int), coords, k=4)
+    assert result["p_value"] == pytest.approx(reference.p_sim_autocorr_pos)
+    assert result["p_value_bb"] == pytest.approx(reference.p_sim_bb)
+    assert result["p_value_bw"] == pytest.approx(reference.p_sim_bw)
+    assert result["p_value"] <= 0.01
+    # Unlike joins are scarce, so the dispersion tail is not significant.
+    assert result["p_value_bw"] > 0.5
+    summary = ss._extract_result_summary(result, "join_count")
+    assert summary["n_significant"] >= 1
+    assert summary["summary_metrics"]["p_value"] == result["p_value"]
+
+
+def test_join_count_p_value_does_not_depend_on_label_coding():
+    coords = _grid(12)
+    rng = np.random.default_rng(4)
+    labels = np.where(rng.random(len(coords)) < 0.3, "x", "y")
+    results = []
+    for categories in (["x", "y"], ["y", "x"]):
+        adata = ad.AnnData(np.zeros((len(coords), 1), dtype=np.float32))
+        adata.obsm["spatial"] = coords
+        adata.obs["cl"] = pd.Categorical(labels, categories=categories)
+        results.append(
+            ss._analyze_join_count(
+                adata,
+                SpatialStatisticsParameters(
+                    analysis_type="join_count", cluster_key="cl", n_neighbors=4
+                ),
+                _Ctx(),
+            )
+        )
+    assert results[0]["p_value"] == results[1]["p_value"]
+
+
 # ---------------------------------------------------------------------------
 # Getis-Ord: not keeping the simulations leaves Zs and p_sim unchanged
 # ---------------------------------------------------------------------------

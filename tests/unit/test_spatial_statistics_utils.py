@@ -1588,7 +1588,10 @@ def test_analyze_join_count_success_and_wraps_runtime_error(
             self.ww = 7.0
             self.bw = 5.0
             self.J = 23.0
-            self.p_sim = 0.04
+            # esda's attribute names; Join_Counts has no plain p_sim.
+            self.p_sim_autocorr_pos = 0.04
+            self.p_sim_bb = 0.03
+            self.p_sim_bw = 0.97
 
     fake_esda_join_counts = ModuleType("esda.join_counts")
     fake_esda_join_counts.Join_Counts = _FakeJoinCounts
@@ -1608,7 +1611,15 @@ def test_analyze_join_count_success_and_wraps_runtime_error(
         analysis_type="join_count", cluster_key="binary", n_neighbors=4
     )
     out = ss._analyze_join_count(adata, jc_params, DummyCtx(adata))
-    assert out == {"bb": 11.0, "ww": 7.0, "bw": 5.0, "J": 23.0, "p_value": 0.04}
+    assert out == {
+        "bb": 11.0,
+        "ww": 7.0,
+        "bw": 5.0,
+        "J": 23.0,
+        "p_value": 0.04,
+        "p_value_bb": 0.03,
+        "p_value_bw": 0.97,
+    }
 
     class _BrokenJoinCounts:
         def __init__(self, *_args, **_kwargs):

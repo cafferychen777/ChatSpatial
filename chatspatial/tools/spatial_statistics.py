@@ -1759,7 +1759,14 @@ def _analyze_join_count(
             - ww: Number of White-White joins
             - bw: Number of Black-White joins
             - J: Total number of joins
-            - p_value: Significance level from permutation test
+            - p_value: One-sided permutation p-value for positive spatial
+              autocorrelation, esda's ``p_sim_autocorr_pos``: the share of
+              permutations with at least as many like-with-like joins
+              (BB + WW) as observed, (count + 1) / (permutations + 1). It does
+              not depend on which label is coded 1.
+            - p_value_bb: esda's ``p_sim_bb``, upper tail of the BB joins alone
+            - p_value_bw: esda's ``p_sim_bw``, upper tail of the BW joins, a
+              test of negative autocorrelation (dispersion)
 
     Raises:
         ParameterError: If cluster_key has more or less than 2 categories.
@@ -1815,7 +1822,12 @@ def _analyze_join_count(
             "ww": float(jc.ww),  # White-White joins
             "bw": float(jc.bw),  # Black-White joins
             "J": float(jc.J),  # Total joins
-            "p_value": float(jc.p_sim) if hasattr(jc, "p_sim") else None,
+            # esda names its permutation p-values per statistic; it has no
+            # p_sim, so this field used to be None. Clustering of like labels
+            # is the upper tail of BB + WW joins (p_sim_autocorr_pos).
+            "p_value": float(jc.p_sim_autocorr_pos),
+            "p_value_bb": float(jc.p_sim_bb),
+            "p_value_bw": float(jc.p_sim_bw),
         }
         n_unlabelled = int((~labelled).sum())
         if n_unlabelled:
