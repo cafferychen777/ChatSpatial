@@ -21,6 +21,7 @@ import scanpy as sc
 from ..models.analysis import SpatialDomainResult
 from ..models.data import SpatialDomainParameters
 from ..utils.adata_utils import (
+    annotation_candidate,
     check_is_integer_counts,
     ensure_categorical,
     get_raw_data_source,
@@ -463,11 +464,20 @@ async def identify_spatial_domains(
                 f"Unsupported method: {params.method}. Available methods: spagcn, leiden, louvain, stagate, graphst, banksy, aestetik"
             )
 
-        # Build the published result on a fresh source copy. Backend workspaces
-        # are intentionally isolated above; this second boundary also prevents
-        # late metadata, refinement, or export failures from mutating the
-        # managed dataset before the complete result is ready.
-        adata = adata.copy()
+        embedding = (
+            adata_subset.obsm[embeddings_key]
+            if embeddings_key and embeddings_key in adata_subset.obsm
+            else None
+        )
+        del adata_subset
+
+        # Build the published result on a candidate of the source. Backend
+        # workspaces are intentionally isolated above; this second boundary
+        # also prevents late metadata, refinement, or export failures from
+        # mutating the managed dataset before the complete result is ready.
+        # Only annotations are added from here on, so the candidate shares the
+        # source matrices instead of copying them.
+        adata = annotation_candidate(adata)
         statistics["input_representation"] = input_representation
 
         # Store domain labels in the result candidate
@@ -478,8 +488,8 @@ async def identify_spatial_domains(
         ensure_categorical(adata, domain_key)
 
         # Store embeddings if available
-        if embeddings_key and embeddings_key in adata_subset.obsm:
-            adata.obsm[embeddings_key] = adata_subset.obsm[embeddings_key]
+        if embedding is not None:
+            adata.obsm[embeddings_key] = embedding
 
         # Refine domains if requested
         refined_domain_key = None

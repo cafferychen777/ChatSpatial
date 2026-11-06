@@ -13,7 +13,11 @@ from pydantic import Field
 from ..models.analysis import EmbeddingResult
 from ..models.base import StrictParameters
 from ..spatial_mcp_adapter import ToolContext
-from ..utils.adata_utils import get_spatial_key, store_analysis_metadata
+from ..utils.adata_utils import (
+    annotation_candidate,
+    get_spatial_key,
+    store_analysis_metadata,
+)
 from ..utils.compute import (
     ensure_diffmap,
     ensure_leiden,
@@ -326,7 +330,9 @@ async def compute_embeddings(
         params = params.model_copy(update={"clustering_key": params.clustering_method})
 
     source_adata = await ctx.get_adata(data_id)
-    adata = source_adata.copy()
+    # Embeddings, graphs and labels are added beside the expression, which
+    # nothing here writes into, so the candidate shares the source matrices.
+    adata = annotation_candidate(source_adata)
     computed = []
     skipped = []
 

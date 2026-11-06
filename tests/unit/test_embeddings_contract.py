@@ -512,3 +512,35 @@ async def test_dependency_pca_follows_use_highly_variable(minimal_spatial_adata)
     assert "PCA (dependency)" in out.computed
     expected = sc.pp.pca(adata.X.copy(), n_comps=5, random_state=0)
     np.testing.assert_array_equal(ctx._adata.obsm["X_pca"], expected)
+
+
+@pytest.mark.asyncio
+async def test_compute_embeddings_publishes_without_copying_the_expression(
+    minimal_spatial_adata, monkeypatch: pytest.MonkeyPatch
+):
+    """The published object shares X, layers and raw with the source.
+
+    compute_embeddings only adds embeddings, graphs and labels, yet it
+    deep-copied the whole dataset; the source must still stay unchanged.
+    """
+    import anndata as ad
+
+    monkeypatch.setattr(emb, "export_analysis_result", lambda *_a, **_k: [])
+    adata = minimal_spatial_adata.copy()
+    adata.layers["counts"] = adata.X.copy()
+    adata.raw = ad.AnnData(adata.X.copy(), var=adata.var.copy())
+    before_obsm = set(adata.obsm)
+    ctx = DummyCtx(adata)
+
+    await emb.compute_embeddings(
+        "d9", ctx, emb.EmbeddingParameters(compute_spatial_neighbors=False)
+    )
+
+    published = ctx._adata
+    assert published is not adata
+    assert np.shares_memory(published.X, adata.X)
+    assert np.shares_memory(published.layers["counts"], adata.layers["counts"])
+    assert np.shares_memory(published.raw.X, adata.raw.X)
+    assert {"X_pca", "X_umap"} <= set(published.obsm)
+    assert set(adata.obsm) == before_obsm
+    assert "leiden" not in adata.obs and "neighbors" not in adata.uns

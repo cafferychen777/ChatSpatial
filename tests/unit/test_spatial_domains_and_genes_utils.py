@@ -2563,3 +2563,65 @@ def test_expression_copy_matches_anndata_copy_without_raw_or_layers(
     workspace.uns["spatial"]["library_id"]["scalefactors"]["x"] = 1
     assert adata.obsm["X_pca"].min() == 1
     assert "x" not in adata.uns["spatial"]["library_id"]["scalefactors"]
+
+
+@pytest.mark.asyncio
+async def test_domain_result_shares_the_source_expression(
+    minimal_spatial_adata, monkeypatch: pytest.MonkeyPatch
+):
+    """Publishing domain labels must not deep-copy X, layers and raw."""
+    import anndata as ad
+
+    monkeypatch.setattr(sd, "export_analysis_result", lambda *_a, **_k: [])
+
+    async def _backend(adata_subset, _params, _ctx):
+        adata_subset.obsm["X_fake"] = np.ones((adata_subset.n_obs, 2))
+        return ["0"] * adata_subset.n_obs, "X_fake", {}
+
+    monkeypatch.setattr(sd, "_identify_domains_clustering", _backend)
+    adata = minimal_spatial_adata.copy()
+    adata.layers["counts"] = adata.X.copy()
+    adata.raw = ad.AnnData(adata.X.copy(), var=adata.var.copy())
+    ctx = DummyCtx(adata)
+
+    out = await sd.identify_spatial_domains(
+        "d1", ctx, SpatialDomainParameters(method="leiden")
+    )
+
+    published = ctx.adata
+    assert published is not adata
+    assert np.shares_memory(published.X, adata.X)
+    assert np.shares_memory(published.layers["counts"], adata.layers["counts"])
+    assert np.shares_memory(published.raw.X, adata.raw.X)
+    assert out.domain_key in published.obs and out.domain_key not in adata.obs
+    assert "X_fake" in published.obsm and "X_fake" not in adata.obsm
+    assert not any(key.endswith("_metadata") for key in adata.uns)
+
+
+def test_annotation_candidate_isolates_containers_and_shares_matrices():
+    import anndata as ad
+
+    rng = np.random.default_rng(0)
+    adata = ad.AnnData(sp.random(30, 12, density=0.3, format="csr", random_state=0))
+    adata.layers["counts"] = adata.X.copy()
+    adata.raw = ad.AnnData(sp.random(30, 20, density=0.3, format="csr"))
+    adata.obsm["X_pca"] = rng.normal(size=(30, 3))
+    adata.obsp["g"] = sp.identity(30, format="csr")
+    adata.uns["nested"] = {"a": {"b": 1}}
+
+    candidate = au.annotation_candidate(adata)
+    candidate.obs["label"] = "x"
+    candidate.var["flag"] = True
+    candidate.obsm["X_new"] = np.zeros((30, 1))
+    del candidate.obsm["X_pca"]
+    candidate.obsp["h"] = sp.identity(30, format="csr")
+    candidate.uns["nested"]["a"]["b"] = 2
+    candidate.raw.var["flag"] = True
+
+    assert "label" not in adata.obs and "flag" not in adata.var
+    assert set(adata.obsm) == {"X_pca"} and set(adata.obsp) == {"g"}
+    assert adata.uns["nested"]["a"]["b"] == 1
+    assert "flag" not in adata.raw.var
+    assert np.shares_memory(candidate.X.data, adata.X.data)
+    assert np.shares_memory(candidate.raw.X.data, adata.raw.X.data)
+    assert candidate.raw.shape == adata.raw.shape
