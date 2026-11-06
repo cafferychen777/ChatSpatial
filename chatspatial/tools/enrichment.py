@@ -1118,6 +1118,7 @@ def perform_ora(
     # title case, so a literal intersection is empty).
     matcher = _GeneNameMatcher(background_genes, species or "unknown")
     query_genes = set(matcher.match(list(gene_list)))
+    n_background = len(background_genes)
 
     # Perform hypergeometric test for each gene set
     enrichment_scores = {}
@@ -1137,9 +1138,11 @@ def perform_ora(
         # d: genes in neither
 
         a = len(query_genes & gs_genes_set)
-        b = len(query_genes - gs_genes_set)
-        c = len(gs_genes_set - query_genes)
-        d = len(background_genes - query_genes - gs_genes_set)
+        b = len(query_genes) - a
+        c = len(gs_genes_set) - a
+        # Both sets come out of the matcher as background names, so the genes
+        # in neither are counted without scanning the background per gene set.
+        d = n_background - a - b - c
 
         # Fisher's exact test
         odds_ratio, p_value = stats.fisher_exact(

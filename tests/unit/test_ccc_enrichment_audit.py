@@ -1,22 +1,61 @@
 """Audit fixes in cell communication and enrichment.
 
-Autocrine loops are checked on hand-built CellChat matrices, and each speed
-change against the code it replaced, which must produce the same output.
+Autocrine loops are checked on hand-built CellChat matrices, ORA p-values
+against scipy's Fisher exact test, and each speed change against the code it
+replaced, which must produce the same output.
 """
 
 from __future__ import annotations
 
 import csv
 
+import anndata as ad
 import numpy as np
 import pandas as pd
 import pytest
 import scipy.sparse as sp
+from scipy import stats
 
 from chatspatial.tools import cell_communication as ccc
+from chatspatial.tools import enrichment as enr
 from chatspatial.utils.adata_utils import to_dense
 
 pytestmark = pytest.mark.unit
+
+
+# ---------------------------------------------------------------------------
+# ORA: contingency counts without scanning the background per gene set
+# ---------------------------------------------------------------------------
+
+
+def test_ora_pvalues_match_fisher_exact_on_explicit_sets():
+    rng = np.random.default_rng(0)
+    genes = [f"G{i}" for i in range(300)]
+    adata = ad.AnnData(rng.poisson(1, size=(20, 300)).astype(np.float32))
+    adata.var_names = genes
+    query = genes[:40]
+    gene_sets = {
+        "enriched": genes[:15] + genes[200:215],
+        "random": list(rng.choice(genes, 25, replace=False)),
+        "partly_absent": genes[30:50] + [f"ABSENT{i}" for i in range(10)],
+    }
+
+    result = enr.perform_ora(
+        adata, gene_sets, gene_list=query, min_size=5, max_size=500
+    )
+
+    assert result.n_gene_sets == len(gene_sets)
+    background = set(genes)
+    query_set = set(query)
+    for name, members in gene_sets.items():
+        gs = set(members) & background
+        a = len(query_set & gs)
+        b = len(query_set - gs)
+        c = len(gs - query_set)
+        d = len(background - query_set - gs)
+        _, expected = stats.fisher_exact([[a, b], [c, d]], alternative="greater")
+        stored = adata.uns["ora_results"].set_index("pathway").loc[name, "pvalue"]
+        assert stored == expected
 
 
 # ---------------------------------------------------------------------------
