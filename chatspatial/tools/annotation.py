@@ -31,6 +31,7 @@ from ..config import get_cache_dir
 from ..models.analysis import AnnotationResult
 from ..models.data import AnnotationParameters
 from ..utils.adata_utils import (
+    annotation_candidate,
     build_log_normalized_view,
     ensure_categorical,
     ensure_counts_layer,
@@ -572,7 +573,8 @@ def _rna_count_density(adata: "ad.AnnData") -> Optional[np.ndarray]:
     after log-normalization is nearly flat, so the prior is computed from the
     counts here. Returns None when no counts are available.
     """
-    source = get_raw_data_source(adata, prefer_complete_genes=True)
+    # Read-only: the counts are only summed.
+    source = get_raw_data_source(adata, prefer_complete_genes=True, copy_raw=False)
     if not source.is_integer_counts:
         return None
     totals = np.asarray(source.X.sum(axis=1), dtype=np.float64).ravel()
@@ -1472,8 +1474,10 @@ async def _annotate_with_cellassign(
 
     # Use get_raw_data_source (single source of truth) for complete gene coverage
     # Preprocessing filters genes to HVGs, but marker genes may not be in HVGs
+    # Read-only: the marker columns are taken as a new matrix below and the
+    # size factors are sums.
     raw_result = get_raw_data_source(
-        adata, prefer_complete_genes=True, require_integer_counts=True
+        adata, prefer_complete_genes=True, require_integer_counts=True, copy_raw=False
     )
     all_genes = set(raw_result.var_names)
     gene_source = raw_result.source
@@ -1684,7 +1688,8 @@ def _log_normalized_columns(
     preprocess_data writes to X with normalization='log' and
     normalize_target_sum=1e4. Data that is not integer counts is used as is.
     """
-    source = get_raw_data_source(adata, prefer_complete_genes=True)
+    # Read-only: a column subset is taken and the totals are sums.
+    source = get_raw_data_source(adata, prefer_complete_genes=True, copy_raw=False)
     columns = source.var_names.get_indexer(genes)
     selected = to_dense(source.X[:, columns]).astype(np.float64)
     if not source.is_integer_counts:
@@ -1716,7 +1721,9 @@ async def _annotate_with_marker_score(
     if output_key == cluster_key:
         raise ParameterError("output_key must differ from cluster_label.")
 
-    available = set(get_raw_data_source(adata, prefer_complete_genes=True).var_names)
+    available = set(
+        get_raw_data_source(adata, prefer_complete_genes=True, copy_raw=False).var_names
+    )
     markers_used: dict[str, list[str]] = {}
     for label, genes in marker_genes.items():
         present = [g for g in dict.fromkeys(genes) if g in available]
@@ -1913,7 +1920,9 @@ async def annotate_cell_types(
     # and reference candidates so failed models cannot leak partial labels,
     # confidence values, embeddings, or name repairs into managed datasets.
     source_adata = await ctx.get_adata(data_id)
-    adata = source_adata.copy()
+    # Every backend adds obs columns and obsm/uns entries to the query and
+    # writes nothing into its matrices, so the candidate shares them.
+    adata = annotation_candidate(source_adata)
 
     # Get reference data if needed for methods that require it
     reference_adata = None

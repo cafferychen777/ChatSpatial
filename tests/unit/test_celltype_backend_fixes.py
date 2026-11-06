@@ -606,3 +606,149 @@ def test_sctype_assignment_equals_per_cell_rule():
     )
 
     assert _assign_sctype_celltypes(scores, None) == _sctype_per_cell(scores)
+
+
+# ---------------------------------------------------------------------------
+# Published candidates share the source matrices; the source stays unchanged
+# ---------------------------------------------------------------------------
+
+
+def _preprocessed_like(prefix: str, n: int = 40, seed: int = 0):
+    from scipy import sparse
+
+    rng = np.random.default_rng(seed)
+    counts = sparse.csr_matrix(rng.poisson(3, (n, 30)).astype(np.float32))
+    adata = ad.AnnData(np.log1p(counts.toarray()))
+    adata.var_names = [f"g{i}" for i in range(30)]
+    adata.obs_names = [f"{prefix}{i}" for i in range(n)]
+    adata.raw = ad.AnnData(counts, var=adata.var.copy(), obs=adata.obs.copy())
+    adata.obsm["spatial"] = rng.uniform(0, 100, (n, 2))
+    adata.obs["domain"] = pd.Categorical(np.arange(n) % 4)
+    return adata
+
+
+def _snapshot(adata):
+    return {
+        "obs": set(adata.obs.columns),
+        "obsm": set(adata.obsm),
+        "uns": set(adata.uns),
+        "X": np.asarray(adata.X).copy(),
+        "raw": adata.raw.X.toarray().copy(),
+    }
+
+
+def _assert_unchanged(adata, snapshot):
+    assert set(adata.obs.columns) == snapshot["obs"]
+    assert set(adata.obsm) == snapshot["obsm"]
+    assert set(adata.uns) == snapshot["uns"]
+    np.testing.assert_array_equal(np.asarray(adata.X), snapshot["X"])
+    np.testing.assert_array_equal(adata.raw.X.toarray(), snapshot["raw"])
+
+
+@pytest.mark.asyncio
+async def test_annotation_candidate_shares_query_matrices(monkeypatch):
+    import chatspatial.utils.results_export as results_export
+    from chatspatial.models.data import AnnotationParameters
+    from chatspatial.tools.annotation import annotate_cell_types
+
+    monkeypatch.setattr(
+        results_export, "export_analysis_result", lambda *_a, **_k: None
+    )
+    query = _preprocessed_like("q")
+    before = _snapshot(query)
+    ctx = _DatasetCtx({"q": query})
+    params = AnnotationParameters(
+        method="marker_score",
+        cluster_label="domain",
+        marker_genes={"A": ["g1", "g2"], "B": ["g5"]},
+    )
+
+    result = await annotate_cell_types("q", ctx, params)
+
+    published = ctx.datasets["q"]
+    assert published is not query and published.X is query.X
+    assert result.output_key in published.obs
+    _assert_unchanged(query, before)
+
+
+@pytest.mark.asyncio
+async def test_deconvolution_candidate_shares_spatial_matrices(monkeypatch):
+    pytest.importorskip("flashdeconv")
+    import chatspatial.tools.deconvolution as deconv
+    from chatspatial.models.data import DeconvolutionParameters
+
+    monkeypatch.setattr(deconv, "export_analysis_result", lambda *_a, **_k: None)
+    spatial = _preprocessed_like("s", n=40)
+    reference = _preprocessed_like("c", n=60, seed=1)
+    reference.obs["ct"] = ["A"] * 30 + ["B"] * 30
+    before = _snapshot(spatial)
+    ctx = _DatasetCtx({"sp": spatial, "ref": reference})
+    params = DeconvolutionParameters(
+        method="flashdeconv", reference_data_id="ref", cell_type_key="ct"
+    )
+    monkeypatch.setattr(
+        deconv,
+        "prepare_deconvolution",
+        _min_genes(deconv.prepare_deconvolution),
+    )
+
+    result = await deconv.deconvolve_spatial_data("sp", ctx, params)
+
+    published = ctx.datasets["sp"]
+    assert published is not spatial and published.X is spatial.X
+    assert result.proportions_key in published.obsm
+    _assert_unchanged(spatial, before)
+
+
+def _min_genes(prepare):
+    async def _prepare(*args, **kwargs):
+        kwargs["min_common_genes"] = 5
+        return await prepare(*args, **kwargs)
+
+    return _prepare
+
+
+@pytest.mark.asyncio
+async def test_registration_candidates_share_slice_matrices(monkeypatch):
+    pytest.importorskip("paste")
+    from chatspatial.models.data import RegistrationParameters
+    from chatspatial.tools import spatial_registration as reg
+
+    monkeypatch.setattr(reg, "export_analysis_result", lambda *_a, **_k: None)
+    source, target = _preprocessed_like("a"), _preprocessed_like("b", seed=1)
+    snapshots = (_snapshot(source), _snapshot(target))
+
+    class _Ctx(_DatasetCtx):
+        async def set_adatas(self, mapping):
+            self.datasets.update(mapping)
+
+    ctx = _Ctx({"a": source, "b": target})
+    await reg.register_spatial_slices_mcp(
+        "a", "b", ctx, RegistrationParameters(paste_numItermax=10)
+    )
+
+    for key, original, snapshot in (
+        ("a", source, snapshots[0]),
+        ("b", target, snapshots[1]),
+    ):
+        published = ctx.datasets[key]
+        assert published is not original and published.X is original.X
+        assert "spatial_registered" in published.obsm
+        _assert_unchanged(original, snapshot)
+
+
+def test_pooling_from_raw_counts_leaves_the_samples_raw_unchanged():
+    from chatspatial.tools.integration import concatenate_samples_without_correction
+
+    first, second = _preprocessed_like("a"), _preprocessed_like("b", seed=1)
+    raw_before = [first.raw.X.toarray().copy(), second.raw.X.toarray().copy()]
+
+    combined = concatenate_samples_without_correction(
+        [first, second], batch_key="batch", sample_keys=["a", "b"]
+    )
+
+    np.testing.assert_array_equal(
+        combined.layers["counts"].toarray(), np.vstack(raw_before)
+    )
+    np.testing.assert_array_equal(first.raw.X.toarray(), raw_before[0])
+    np.testing.assert_array_equal(second.raw.X.toarray(), raw_before[1])
