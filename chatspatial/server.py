@@ -795,6 +795,7 @@ async def export_data(
     """
     from pathlib import Path as PathLib
 
+    from .utils.async_utils import run_sync
     from .utils.persistence import export_adata
 
     ctx = ToolContext(_data_manager=data_manager, _mcp_context=context)
@@ -804,7 +805,12 @@ async def export_data(
     dataset_info = await data_manager.get_dataset(data_id)
     adata = dataset_info["adata"]
 
-    export_path = export_adata(data_id, adata, PathLib(path) if path else None)
+    # Writing a large h5ad takes seconds to minutes; run it off the event loop
+    # so concurrent MCP calls on other datasets keep being served. The dataset
+    # lock held by this call keeps the object unchanged meanwhile.
+    export_path = await run_sync(
+        export_adata, data_id, adata, PathLib(path) if path else None
+    )
     absolute_path = export_path.resolve()
     await ctx.info(f"Dataset exported to: {absolute_path}")
     return ctx.finalize(f"Dataset '{data_id}' exported to: {absolute_path}")
@@ -836,6 +842,7 @@ async def reload_data(
     """
     from pathlib import Path as PathLib
 
+    from .utils.async_utils import run_sync
     from .utils.persistence import (
         check_reload_identity,
         get_active_path,
@@ -845,9 +852,11 @@ async def reload_data(
     ctx = ToolContext(_data_manager=data_manager, _mcp_context=context)
     await ctx.info(f"Reloading dataset '{data_id}'...")
 
-    load_path = PathLib(path).expanduser() if path else get_active_path(data_id)
-    adata = load_adata_from_active(data_id, load_path)
+    # Resolve the managed dataset before reading the file, so an unknown ID
+    # fails at once instead of after a full h5ad read.
     dataset_info = await data_manager.get_dataset(data_id)
+    load_path = PathLib(path).expanduser() if path else get_active_path(data_id)
+    adata = await run_sync(load_adata_from_active, data_id, load_path)
 
     identity_warning = check_reload_identity(
         dataset_info["adata"], adata, data_id, load_path
