@@ -384,7 +384,12 @@ async def differential_expression(
 
     if genes_in_raw and median_lib_size > 0:
         # Batch extract expression matrix for all genes at once
-        gene_indices = [list(raw_var_names).index(g) for g in genes_in_raw]
+        # First position of each name (list.index semantics), built once
+        # instead of one linear scan of the gene axis per top gene.
+        first_position: dict[str, int] = {}
+        for position, name in enumerate(raw_var_names):
+            first_position.setdefault(name, position)
+        gene_indices = [first_position[g] for g in genes_in_raw]
         gene_expr_matrix = to_dense(raw_X[:, gene_indices])  # cells × genes
 
         # Vectorized normalization by library size (exclude zero-lib cells)
