@@ -14,6 +14,7 @@ from pathlib import Path
 from threading import RLock
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import pandas as pd
 from pandas.api.types import is_object_dtype
 
@@ -91,24 +92,64 @@ def _sanitize_value_for_h5ad(value: Any) -> Any:
     return value
 
 
+def _writable_annotation_frame(df: pd.DataFrame) -> pd.DataFrame:
+    """Coerce the object columns AnnData cannot write; keep every other column.
+
+    AnnData writes an object column only when all its values are strings (it
+    stores those as categoricals). A column mixing strings with numbers, or
+    booleans with missing values, aborts the whole export. Those columns get
+    the same coercion as ``uns`` tables (booleans become nullable booleans);
+    columns that already write are returned untouched, so their stored type
+    does not change.
+    """
+    replacements = {}
+    for column in df.columns:
+        series = df[column]
+        if not is_object_dtype(series.dtype):
+            continue
+        values = series.dropna()
+        if values.map(lambda value: isinstance(value, str)).all():
+            continue
+        if (
+            len(values)
+            and values.map(lambda value: isinstance(value, (bool, np.bool_))).all()
+        ):
+            replacements[column] = series.astype("boolean")
+        else:
+            replacements[column] = _coerce_object_series_for_h5ad(series)
+    if not replacements:
+        return df
+    coerced = df.copy()
+    for column, series in replacements.items():
+        coerced[column] = series
+    return coerced
+
+
 def _prepare_export_adata(adata: "AnnData") -> "AnnData":
     """Assemble the object to write without duplicating its matrices.
 
     Writing converts string columns of ``obs``, ``var`` and ``raw.var`` to
-    categoricals in place, and ``uns`` is sanitized for HDF5, so those are
-    copied. X, layers, raw.X and the obsm/varm/obsp/varp arrays are only read
-    by the writer and are shared: a full ``adata.copy()`` doubled peak memory
-    for the length of the export.
+    categoricals in place, and ``uns`` and unwritable object columns are
+    sanitized for HDF5, so those are copied. X, layers, raw.X and the
+    obsm/varm/obsp/varp arrays are only read by the writer and are shared: a
+    full ``adata.copy()`` doubled peak memory for the length of the export.
     """
     import anndata as ad
     from anndata import Raw
 
     export_adata_obj = ad.AnnData(
         X=adata.X,
-        obs=adata.obs.copy(),
-        var=adata.var.copy(),
+        obs=_writable_annotation_frame(adata.obs).copy(),
+        var=_writable_annotation_frame(adata.var).copy(),
         uns={key: _sanitize_value_for_h5ad(value) for key, value in adata.uns.items()},
-        obsm=dict(adata.obsm),
+        obsm={
+            key: (
+                _writable_annotation_frame(value)
+                if isinstance(value, pd.DataFrame)
+                else value
+            )
+            for key, value in adata.obsm.items()
+        },
         varm=dict(adata.varm),
         layers=dict(adata.layers),
         obsp=dict(adata.obsp),
@@ -118,7 +159,7 @@ def _prepare_export_adata(adata: "AnnData") -> "AnnData":
         export_adata_obj._raw = Raw(
             export_adata_obj,
             X=adata.raw.X,
-            var=adata.raw.var.copy(),
+            var=_writable_annotation_frame(adata.raw.var).copy(),
             varm=dict(adata.raw.varm),
         )
     return export_adata_obj
