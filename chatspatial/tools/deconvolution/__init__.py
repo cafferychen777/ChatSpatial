@@ -598,6 +598,7 @@ def _store_rctd_backend_outputs(
         "max_cores",
         "n_filtered_spots",
         "weights_normalization",
+        "r_random_seed",
     )
     provenance = {
         key: stats[key]
@@ -716,7 +717,12 @@ async def _store_results(
         spatial_adata,
         analysis_name=analysis_key,
         method=method,
-        parameters={},  # Method-specific params already in stats
+        # Method-specific params are in stats; the seed is a run parameter.
+        parameters=(
+            {"r_random_seed": result_stats["r_random_seed"]}
+            if result_stats.get("r_random_seed") is not None
+            else {}
+        ),
         results_keys={
             "obsm": [proportions_key, *auxiliary_keys["obsm"]],
             "obs": obs_keys,
@@ -756,6 +762,7 @@ async def _store_results(
         proportions_key=proportions_key,
         n_spots=len(full_proportions),
         genes_used=result_stats.get("genes_used", result_stats.get("common_genes", 0)),
+        random_seed=result_stats.get("r_random_seed"),
         statistics=result_stats,
     )
     await ctx.set_adata(data_id, spatial_adata)

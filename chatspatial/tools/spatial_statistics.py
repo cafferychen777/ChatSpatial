@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import warnings
 from collections.abc import AsyncIterator, Sequence
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Optional, get_args
 
@@ -427,6 +427,9 @@ async def analyze_spatial_statistics(
             parameters_dict["n_perms"] = params.moran_n_perms
         if params.analysis_type == "local_moran":
             parameters_dict["n_perms"] = params.local_moran_permutations
+        random_seed = _ANALYSIS_SEEDS.get(params.analysis_type)
+        if random_seed is not None:
+            parameters_dict["random_seed"] = random_seed
         # Add getis_ord-specific params for downstream consumers (viz, export)
         if params.analysis_type == "getis_ord":
             parameters_dict["alpha"] = params.getis_ord_alpha
@@ -473,6 +476,7 @@ async def analyze_spatial_statistics(
             # wrote, so it is what a caller needs to find them.
             results_key=summary.get("results_key") or f"{analysis_name}_metadata",
             spatial_graph=spatial_graph,
+            random_seed=random_seed,
             statistics=result,  # Excluded from MCP response via Field(exclude=True)
         )
         await ctx.set_adata(data_id, adata)
@@ -957,6 +961,39 @@ def _extract_result_summary(
     return summary
 
 
+# Seed of every permutation or simulation null in this module (squidpy's
+# spatial_autocorr and ripley, esda's local statistics and join counts), so a
+# recorded call replays to the same p-values. No parameter exposes it; it is the
+# value the R deconvolution backends use (R_RANDOM_SEED). The statistics
+# themselves (Moran's I, Geary's C, local I, Gi*) do not depend on it.
+PERMUTATION_SEED = 42
+
+# The seed each analysis's null distribution is drawn with. Neighborhood
+# enrichment has always used squidpy's seed=0 and keeps it, so its results do
+# not change; analyses without a random null are absent.
+_ANALYSIS_SEEDS = {
+    "moran": PERMUTATION_SEED,
+    "geary": PERMUTATION_SEED,
+    "ripley": PERMUTATION_SEED,
+    "getis_ord": PERMUTATION_SEED,
+    "local_moran": PERMUTATION_SEED,
+    "join_count": PERMUTATION_SEED,
+    "local_join_count": PERMUTATION_SEED,
+    "neighborhood": 0,
+}
+
+
+@contextmanager
+def _seeded_numpy_global_rng(seed: int):
+    """Seed NumPy's global RNG for a call that offers no seed, then restore it."""
+    state = np.random.get_state()
+    np.random.seed(seed)
+    try:
+        yield
+    finally:
+        np.random.set_state(state)
+
+
 def _get_optimal_n_jobs(n_obs: int, requested_n_jobs: Optional[int] = None) -> int:
     """Determine optimal number of parallel jobs based on data size."""
     import os
@@ -1065,6 +1102,7 @@ def _analyze_morans_i(
         two_tailed=params.moran_two_tailed,
         n_jobs=n_jobs,
         backend=params.backend,
+        seed=_ANALYSIS_SEEDS["moran"],
         show_progress_bar=False,
     )
 
@@ -1120,6 +1158,7 @@ def _analyze_gearys_c(
         n_perms=params.moran_n_perms,
         n_jobs=_get_optimal_n_jobs(adata.n_obs, params.n_jobs),
         backend=params.backend,
+        seed=_ANALYSIS_SEEDS["geary"],
         show_progress_bar=False,
     )
 
@@ -1181,7 +1220,7 @@ def _analyze_neighborhood_enrichment(
         n_perms=params.neighborhood_n_perms,
         n_jobs=n_jobs,
         backend=params.backend,
-        seed=0,
+        seed=_ANALYSIS_SEEDS["neighborhood"],
         show_progress_bar=False,
     )
 
@@ -1291,6 +1330,7 @@ def _analyze_ripleys_k(
             n_observations=min(1000, adata.n_obs),
             max_dist=None,
             n_steps=50,
+            seed=_ANALYSIS_SEEDS["ripley"],
         )
 
         # Get number of clusters from the cluster key
@@ -1398,7 +1438,9 @@ def _analyze_getis_ord(
             # OPTIMIZATION: Direct indexing from pre-extracted dense matrix (fast!)
             y = y_all_genes[:, i].astype(np.float64)
 
-            local_g = getisord.G_Local(y, w, transform="R", star=True)
+            local_g = getisord.G_Local(
+                y, w, transform="R", star=True, seed=_ANALYSIS_SEEDS["getis_ord"]
+            )
 
             # Collect results (don't assign to obs yet - causes fragmentation)
             all_z_scores[gene] = local_g.Zs
@@ -1724,7 +1766,10 @@ def _analyze_join_count(
         y = adata.obs[cluster_key].cat.codes.values
 
         # Compute join counts
-        jc = join_counts.Join_Counts(y, w)
+        # Join_Counts draws its permutations from NumPy's global RNG and
+        # takes no seed argument.
+        with _seeded_numpy_global_rng(_ANALYSIS_SEEDS["join_count"]):
+            jc = join_counts.Join_Counts(y, w)
 
         return {
             "bb": float(jc.bb),  # Black-Black joins
@@ -1841,7 +1886,9 @@ def _analyze_local_join_count(
             y = (adata.obs[cluster_key] == category).astype(int).values
 
             # Compute Local Join Count statistics
-            ljc = join_counts_local.Join_Counts_Local(connectivity=w).fit(y)
+            ljc = join_counts_local.Join_Counts_Local(
+                connectivity=w, seed=_ANALYSIS_SEEDS["local_join_count"]
+            ).fit(y)
 
             # Collect results (don't assign to obs yet - avoids fragmentation)
             obs_updates[f"ljc_{category}"] = ljc.LJC
@@ -2168,7 +2215,12 @@ def _analyze_local_moran(
             expr = expr.astype(np.float64, copy=False)
 
             # Run PySAL Local Moran's I with permutation testing
-            lisa = moran.Moran_Local(expr, w, permutations=permutations)
+            lisa = moran.Moran_Local(
+                expr,
+                w,
+                permutations=permutations,
+                seed=_ANALYSIS_SEEDS["local_moran"],
+            )
 
             # Store local I values in adata.obs
             adata.obs[f"{gene}_local_morans"] = lisa.Is

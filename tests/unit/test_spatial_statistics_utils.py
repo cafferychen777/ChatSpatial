@@ -443,7 +443,9 @@ async def test_analyze_spatial_statistics_moran_success_path_updates_metadata_an
         "spatial_graph_source": "computed",
         "genes": ["gene_0"],
         "n_perms": 10,
+        "random_seed": 42,
     }
+    assert out.random_seed == 42
     assert captured["results_keys"] == {
         "obs": [],
         "var": [],
@@ -840,7 +842,7 @@ def test_analyze_getis_ord_fdr_branch_adds_corrected_pvalues(
     )
 
     class _FakeGLocal:
-        def __init__(self, y, w, transform="R", star=True):
+        def __init__(self, y, w, transform="R", star=True, seed=None):
             del w, transform, star
             y = np.asarray(y)
             self.Zs = np.where(y >= np.median(y), 2.5, -2.5)
@@ -1296,7 +1298,7 @@ def test_analyze_getis_ord_bonferroni_branch_adds_corrected_columns(
     )
 
     class _FakeGLocal:
-        def __init__(self, y, w, transform="R", star=True):
+        def __init__(self, y, w, transform="R", star=True, seed=None):
             del w, transform, star
             n = len(np.asarray(y))
             self.Zs = np.tile(np.array([2.2, -2.2, 0.0, 1.2]), int(np.ceil(n / 4)))[:n]
@@ -1622,7 +1624,7 @@ def test_analyze_local_join_count_success_and_failure_paths(
     monkeypatch.setattr(ss, "require_spatial_coords", lambda a: a.obsm["spatial"])
 
     class _FakeLJC:
-        def __init__(self, connectivity):
+        def __init__(self, connectivity, seed=None):
             self.connectivity = connectivity
 
         def fit(self, y):
@@ -1657,7 +1659,7 @@ def test_analyze_local_join_count_success_and_failure_paths(
     assert "ljc_B_pvalue" in adata.obs.columns
 
     class _BrokenLJC:
-        def __init__(self, connectivity):
+        def __init__(self, connectivity, seed=None):
             self.connectivity = connectivity
 
         def fit(self, *_args, **_kwargs):
@@ -1758,7 +1760,7 @@ def test_analyze_local_moran_success_with_fdr_and_persists_obs_uns(
             self.weights = weights
 
     class _FakeMoranLocal:
-        def __init__(self, expr, w, permutations):
+        def __init__(self, expr, w, permutations, seed=None):
             del w, permutations
             n = len(expr)
             self.Is = np.linspace(0.0, 1.0, n)
@@ -1824,7 +1826,7 @@ def test_analyze_local_moran_dense_connectivity_and_no_fdr_branch(
             self.weights = weights
 
     class _FakeMoranLocal:
-        def __init__(self, expr, w, permutations):
+        def __init__(self, expr, w, permutations, seed=None):
             del expr, w, permutations
             n = adata.n_obs
             self.Is = np.linspace(0.1, 1.0, n)
@@ -1874,7 +1876,7 @@ def test_analyze_local_moran_preserves_fdr_dependency_error(
             pass
 
     class _FakeMoranLocal:
-        def __init__(self, expr, _weights, permutations):
+        def __init__(self, expr, _weights, permutations, seed=None):
             del permutations
             n = len(expr)
             self.Is = np.zeros(n)

@@ -14,6 +14,7 @@ from ...utils.adata_utils import to_dense
 from ...utils.dependency_manager import validate_r_environment
 from ...utils.exceptions import ChatSpatialError, DataError, ProcessingError
 from .base import (
+    R_RANDOM_SEED,
     PreparedDeconvolutionData,
     create_deconvolution_stats,
     seeded_r_code,
@@ -175,6 +176,7 @@ def deconvolve(
             n_top_genes=n_top_genes,
             nmf_model=nmf_model,
             min_prop=min_prop,
+            r_random_seed=R_RANDOM_SEED,
         )
 
         return proportions, stats

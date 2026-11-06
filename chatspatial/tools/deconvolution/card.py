@@ -15,6 +15,7 @@ import pandas as pd
 from ...utils.dependency_manager import validate_r_environment
 from ...utils.exceptions import ChatSpatialError, DataError, ProcessingError
 from .base import (
+    R_RANDOM_SEED,
     PreparedDeconvolutionData,
     create_deconvolution_stats,
     seeded_r_code,
@@ -188,6 +189,7 @@ def deconvolve(
             device="CPU",
             minCountGene=minCountGene,
             minCountSpot=minCountSpot,
+            r_random_seed=R_RANDOM_SEED,
         )
 
         if imputation and imputed_proportions is not None:

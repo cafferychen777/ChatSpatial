@@ -8,6 +8,7 @@ R packages are installed.
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import inspect
 import shutil
@@ -155,3 +156,52 @@ def test_rctd_seeds_the_session_and_hands_the_state_to_the_worker():
     assert "rctd_bundle$random_seed" not in source  # final state not copied back
     assert "input_bundle$random_seed" in rctd_module._RCTD_SUBPROCESS_CODE
     assert base.R_RANDOM_SEED == 42
+
+
+class _StoreCtx:
+    def __init__(self):
+        self.updated = {}
+
+    async def set_adata(self, data_id, adata):
+        self.updated[data_id] = adata
+
+    async def warning(self, _msg):
+        return None
+
+
+@pytest.mark.parametrize("method", ["card", "spotlight", "rctd", "flashdeconv"])
+def test_r_seed_is_visible_in_the_result_and_uns_provenance(method, monkeypatch):
+    import chatspatial.tools.deconvolution as deconv
+
+    monkeypatch.setattr(deconv, "export_analysis_result", lambda *_a, **_k: None)
+    data = _prepared_rctd_data()
+    adata = data.spatial.copy()
+    proportions = pd.DataFrame(
+        np.full((adata.n_obs, 3), 1 / 3), index=adata.obs_names, columns=["A", "B", "C"]
+    )
+    stats = {"genes_used": adata.n_vars}
+    if method != "flashdeconv":  # a Python backend: no R seed
+        stats["r_random_seed"] = base.R_RANDOM_SEED
+
+    result = asyncio.run(
+        deconv._store_results(adata, proportions, stats, method, "d", _StoreCtx())
+    )
+
+    dumped = result.model_dump()
+    metadata = adata.uns[f"deconvolution_{method}_metadata"]
+    if method == "flashdeconv":
+        assert "random_seed" not in dumped
+        assert "r_random_seed" not in metadata["parameters"]
+        return
+    assert dumped["random_seed"] == base.R_RANDOM_SEED
+    assert metadata["parameters"]["r_random_seed"] == base.R_RANDOM_SEED
+    if method == "rctd":
+        assert adata.uns["rctd_backend"]["r_random_seed"] == base.R_RANDOM_SEED
+
+
+def test_card_and_spotlight_record_the_r_seed():
+    from chatspatial.tools.deconvolution import card, spotlight
+
+    for module in (card, spotlight):
+        source = inspect.getsource(module.deconvolve)
+        assert "r_random_seed=R_RANDOM_SEED" in source

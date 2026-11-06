@@ -172,6 +172,14 @@ class SpatialStatisticsResult(BaseAnalysisResult):
     # Spatial graph the statistic used: squidpy's recorded construction
     # parameters plus "source" (existing, computed or rebuilt).
     spatial_graph: Optional[dict[str, Any]] = None
+    random_seed: Optional[int] = Field(
+        default=None,
+        description=(
+            "Seed of the permutation or simulation null behind the p-values; "
+            "the same seed replays the same p-values."
+        ),
+        exclude_if=lambda value: value is None,
+    )
 
     # Detailed statistics - excluded from MCP response
     statistics: SkipJsonSchema[Optional[dict[str, Any]]] = Field(
@@ -252,6 +260,14 @@ class DeconvolutionResult(BaseAnalysisResult):
     # Summary fields - always included
     n_spots: int = 0
     genes_used: int = 0
+    random_seed: Optional[int] = Field(
+        default=None,
+        description=(
+            "Seed of R's random number generator for R backends (RCTD, CARD, "
+            "SPOTlight); the same seed replays the same proportions."
+        ),
+        exclude_if=lambda value: value is None,
+    )
 
     # Detailed statistics - excluded from MCP response
     statistics: SkipJsonSchema[dict[str, Any]] = Field(
