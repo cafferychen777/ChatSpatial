@@ -1534,21 +1534,17 @@ async def _annotate_with_cellassign(
             size_factors_normalized, index=adata.obs.index
         )
 
-    # Subset data to marker genes (size factors already computed)
-    # Use raw data if available (contains all genes including markers)
-    # raw_result already provides X and var_names from get_raw_data_source above
-    if gene_source == "raw":
-        import anndata as ad_module
+    # Subset the counts to the marker genes (size factors already computed).
+    # raw_result holds the counts whichever source they came from (adata.raw,
+    # layers["counts"] or X); adata.X may be normalized when they are a layer.
+    import anndata as ad_module
 
-        # Use raw_result directly instead of accessing adata.raw again
-        gene_indices = [raw_result.var_names.get_loc(g) for g in available_marker_genes]
-        adata_subset = ad_module.AnnData(
-            X=raw_result.X[:, gene_indices],
-            obs=adata.obs.copy(),
-            var=pd.DataFrame(index=available_marker_genes),
-        )
-    else:
-        adata_subset = adata[:, available_marker_genes].copy()
+    gene_indices = [raw_result.var_names.get_loc(g) for g in available_marker_genes]
+    adata_subset = ad_module.AnnData(
+        X=raw_result.X[:, gene_indices],
+        obs=adata.obs.copy(),
+        var=pd.DataFrame(index=available_marker_genes),
+    )
 
     # Check for invalid values in the data
     X_array = to_dense(adata_subset.X)

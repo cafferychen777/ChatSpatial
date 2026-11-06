@@ -169,3 +169,71 @@ async def test_card_rejects_unknown_sample_key(monkeypatch):
 
     with pytest.raises(ParameterError, match="card_sample_key 'donor'"):
         card_backend.deconvolve(data, sample_key="donor")
+
+
+# ---------------------------------------------------------------------------
+# CellAssign: the model sees counts even when they live in layers["counts"]
+# ---------------------------------------------------------------------------
+
+
+def _fake_cellassign(monkeypatch, seen: dict, predictions: str = "frame"):
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    from chatspatial.tools import annotation as ann
+
+    class _FakeCellAssign:
+        @staticmethod
+        def setup_anndata(*_args, **_kwargs):
+            return None
+
+        def __init__(self, adata_subset, marker_gene_matrix, **_kwargs):
+            seen["X"] = adata_subset.X
+            seen["genes"] = list(adata_subset.var_names)
+            self._n = adata_subset.n_obs
+            self._types = list(marker_gene_matrix.columns)
+
+        def train(self, **_kwargs):
+            return None
+
+        def predict(self):
+            rng = np.random.default_rng(1)
+            probs = rng.dirichlet(np.ones(len(self._types)), size=self._n)
+            if predictions == "frame":
+                return pd.DataFrame(probs, columns=self._types)
+            return probs.argmax(axis=1)
+
+    external = ModuleType("scvi.external")
+    external.CellAssign = _FakeCellAssign
+    monkeypatch.setitem(sys.modules, "scvi.external", external)
+    monkeypatch.setattr(
+        ann,
+        "validate_scvi_tools",
+        lambda *_a, **_k: SimpleNamespace(external=external),
+    )
+    return ann
+
+
+@pytest.mark.asyncio
+async def test_cellassign_models_counts_layer_not_normalized_x(monkeypatch):
+    from chatspatial.models.data import AnnotationParameters
+
+    seen: dict = {}
+    ann = _fake_cellassign(monkeypatch, seen)
+    rng = np.random.default_rng(0)
+    counts = rng.poisson(4, (50, 12)).astype(np.float32)
+    adata = ad.AnnData(np.log1p(counts / counts.sum(1, keepdims=True) * 1e4))
+    adata.var_names = [f"gene_{i}" for i in range(12)]
+    adata.obs_names = [f"cell_{i}" for i in range(50)]
+    adata.layers["counts"] = counts
+
+    params = AnnotationParameters(
+        method="cellassign",
+        marker_genes={"B": ["gene_3", "gene_1"], "T": ["gene_7"]},
+    )
+    await ann._annotate_with_cellassign(
+        adata, params, RecordingCtx(), "cell_type_cellassign", "confidence_cellassign"
+    )
+
+    assert seen["genes"] == ["gene_3", "gene_1", "gene_7"]
+    np.testing.assert_array_equal(np.asarray(seen["X"]), counts[:, [3, 1, 7]])
