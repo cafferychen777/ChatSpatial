@@ -559,3 +559,50 @@ async def test_rerun_with_other_cell_types_drops_stale_proportion_columns(
         "deconvolution_flashdeconv_C",
         "deconvolution_flashdeconv_keep_me",
     }
+
+
+# ---------------------------------------------------------------------------
+# scType: vectorized assignment equals the per-cell rule
+# ---------------------------------------------------------------------------
+
+
+def _sctype_per_cell(scores_df):
+    from chatspatial.tools.annotation import _softmax
+
+    labels, confidence = [], []
+    for column in scores_df.columns:
+        cell_scores = scores_df[column]
+        if cell_scores.isna().all():
+            labels.append("Unknown")
+            confidence.append(0.0)
+            continue
+        best = cell_scores.idxmax()
+        if cell_scores.loc[best] > 0:
+            labels.append(str(best))
+            probabilities = _softmax(cell_scores.values)
+            confidence.append(float(probabilities[cell_scores.index.get_loc(best)]))
+        else:
+            labels.append("Unknown")
+            confidence.append(0.0)
+    return labels, confidence
+
+
+def test_sctype_assignment_equals_per_cell_rule():
+    from chatspatial.tools.annotation import _assign_sctype_celltypes
+
+    rng = np.random.default_rng(0)
+    values = rng.normal(size=(12, 3000)) * rng.choice([0.5, 3, 30], size=(1, 3000))
+    values[rng.random(values.shape) < 0.05] = np.nan
+    values[:, 0] = np.nan
+    values[:, 1] = -1.0
+    values[0, 2] = np.inf
+    values[:, 3] = 0.0
+    values[1, 4] = -np.inf
+    values[:, 5] = 1e3
+    scores = pd.DataFrame(
+        values,
+        index=[f"Type {i}" for i in range(12)],
+        columns=[f"cell_{i}" for i in range(3000)],
+    )
+
+    assert _assign_sctype_celltypes(scores, None) == _sctype_per_cell(scores)

@@ -2815,36 +2815,40 @@ def _softmax(scores_array: np.ndarray) -> np.ndarray:
 def _assign_sctype_celltypes(
     scores_df: pd.DataFrame, ctx: "ToolContext"
 ) -> tuple[list[str], list[float]]:
-    """Assign cell types based on sc-type scores using softmax confidence."""
+    """Assign cell types based on sc-type scores using softmax confidence.
+
+    ``scores_df`` is cell types x cells. Each cell takes its highest-scoring
+    type when that score is positive, else "Unknown"; all-NaN cells are
+    "Unknown". The confidence is the type's softmax probability over the
+    cell's scores (``_softmax``), computed for all cells at once.
+    """
     if scores_df is None or scores_df.empty:
         raise DataError("Scores DataFrame is empty or None")
 
-    cell_types = []
-    confidence_scores = []
+    # Cells x types, C-contiguous, so each cell's sum below runs over one
+    # contiguous row exactly as _softmax sums one cell's vector.
+    values = np.ascontiguousarray(scores_df.to_numpy(dtype=float).T)
+    missing = np.isnan(values)
+    all_missing = missing.all(axis=1)
+    # Series.idxmax skips NaN and returns the first maximum.
+    best = np.where(missing, -np.inf, values).argmax(axis=1)
+    rows = np.arange(values.shape[0])
+    best_score = values[rows, best]
+    assigned = ~all_missing & (best_score > 0)
 
-    for col_name in scores_df.columns:
-        cell_scores = scores_df[col_name]
+    clean = np.where(missing | np.isinf(values), -np.inf, values)
+    row_max = clean.max(axis=1)
+    finite_max = np.isfinite(row_max)
+    shifted = clean - np.where(finite_max, row_max, 0.0)[:, None]
+    exp_scores = np.exp(shifted)
+    totals = exp_scores.sum(axis=1)
+    usable = finite_max & (totals != 0)
+    probability = np.zeros(values.shape[0], dtype=float)
+    probability[usable] = exp_scores[usable, best[usable]] / totals[usable]
 
-        # Guard against all-NaN columns (bad marker data)
-        if cell_scores.isna().all():
-            cell_types.append("Unknown")
-            confidence_scores.append(0.0)
-            continue
-
-        max_idx = cell_scores.idxmax()
-        max_score = cell_scores.loc[max_idx]
-
-        if max_score > 0:
-            cell_types.append(str(max_idx))
-            # Softmax gives statistically meaningful confidence
-            softmax_probs = _softmax(cell_scores.values)
-            confidence_scores.append(
-                float(softmax_probs[cell_scores.index.get_loc(max_idx)])
-            )
-        else:
-            cell_types.append("Unknown")
-            confidence_scores.append(0.0)
-
+    type_names = np.asarray([str(name) for name in scores_df.index], dtype=object)
+    cell_types = np.where(assigned, type_names[best], "Unknown").tolist()
+    confidence_scores = np.where(assigned, probability, 0.0).tolist()
     return cell_types, confidence_scores
 
 
