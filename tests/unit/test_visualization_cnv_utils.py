@@ -379,3 +379,42 @@ async def test_cnv_heatmap_infercnvpy_requires_groupby_when_none_available(
             VisualizationParameters(plot_type="cnv", subtype="heatmap"),
             context=DummyCtx(),
         )
+
+
+def _numbat_adata(minimal_spatial_adata):
+    adata = minimal_spatial_adata.copy()
+    rng = np.random.default_rng(5)
+    matrix = rng.normal(0, 0.3, size=(adata.n_obs, 20))
+    matrix[:3] = np.nan  # cells Numbat did not analyse
+    adata.obsm["X_cnv_numbat"] = matrix
+    adata.obs["clone"] = np.array(["c1", "c2"])[np.arange(adata.n_obs) % 2]
+    return adata
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["feature", "cluster_key"])
+async def test_numbat_heatmap_groups_with_unanalysed_cells(
+    minimal_spatial_adata, monkeypatch, how
+):
+    adata = _numbat_adata(minimal_spatial_adata)
+    # A chromosome column in var does not give infercnvpy its chr_pos.
+    adata.var["chromosome"] = ["chr1"] * adata.n_vars
+    monkeypatch.setattr(viz_cnv, "require", _required_dependency)
+
+    fig = await viz_cnv._create_cnv_heatmap(
+        adata,
+        VisualizationParameters(plot_type="cnv", subtype="heatmap", **{how: "clone"}),
+        context=DummyCtx(),
+    )
+    try:
+        ax = fig.axes[0]
+        assert "CNV Profile by clone" in ax.get_title()
+        image = ax.images[0].get_array()
+        assert not np.isnan(np.asarray(image, dtype=float)).all(axis=1).any()
+        labels = [t.get_text() for t in ax.get_yticklabels()]
+        analysed = np.isfinite(adata.obsm["X_cnv_numbat"]).any(axis=1)
+        for label, clone in zip(labels, ["c1", "c2"]):
+            n = int(((adata.obs["clone"] == clone).to_numpy() & analysed).sum())
+            assert label == f"{clone} (n={n})"
+    finally:
+        plt.close(fig)

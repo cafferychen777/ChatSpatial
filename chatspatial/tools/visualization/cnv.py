@@ -6,11 +6,11 @@ This module provides unified CNV visualization with subtypes:
 - spatial: Spatial CNV projection
 """
 
+import warnings
 from typing import TYPE_CHECKING, Any, Optional
 
 import matplotlib.pyplot as plt
 import numpy as np
-import seaborn as sns
 
 from ...models.data import VisualizationParameters
 from ...utils.adata_utils import (
@@ -277,38 +277,48 @@ async def _create_cnv_heatmap(
     # Use centralized figure size resolution
     figsize = resolve_figure_size(params, "cnv")
 
-    # For Numbat data without chromosome info, use aggregated heatmap by group
-    if cnv_method == "numbat" and "chromosome" not in adata.var.columns:
+    # Numbat output without infercnvpy chromosome positions cannot go through
+    # chromosome_heatmap (it needs uns['cnv']['chr_pos']), whatever var holds.
+    if cnv_method == "numbat" and "chr_pos" not in adata.uns.get("cnv", {}):
         if context:
             await context.info(
                 "Creating aggregated CNV heatmap by group (chromosome positions not available)"
             )
 
-        # Get CNV matrix
-        cnv_matrix = adata.obsm["X_cnv"]
+        cnv_matrix = np.asarray(adata.obsm["X_cnv"], dtype=float)
 
-        # Normalize feature to a single string
+        # Group by feature, else by an explicit cluster_key.
         feature = params.feature
         if isinstance(feature, list):
             feature = feature[0] if feature else None
+        group_key = feature if feature and feature in adata.obs.columns else None
+        if group_key is None and params.cluster_key:
+            validate_obs_column(adata, params.cluster_key, "CNV heatmap groupby")
+            group_key = params.cluster_key
 
-        # Aggregate by feature (e.g., clone) for cleaner visualization
-        if feature and feature in adata.obs.columns:
-            # Group cells by feature and compute mean CNV per group
-            feature_values = adata.obs[feature]
+        if group_key is not None:
+            feature_values = adata.obs[group_key]
             unique_groups = sorted(feature_values.dropna().unique(), key=str)
+            # Cells Numbat did not analyse are NaN rows; a plain mean would
+            # blank every group that contains one.
+            analysed = np.isfinite(cnv_matrix).any(axis=1)
 
-            # Compute mean CNV for each group
             aggregated_cnv_list: list[Any] = []
             group_labels: list[str] = []
             group_sizes: list[Any] = []
 
             for group in unique_groups:
-                group_mask = feature_values == group
-                group_cnv = cnv_matrix[group_mask, :].mean(axis=0)
+                group_mask = (feature_values == group).to_numpy()
+                group_rows = cnv_matrix[group_mask & analysed, :]
+                if group_rows.shape[0]:
+                    with np.errstate(invalid="ignore"), warnings.catch_warnings():
+                        warnings.simplefilter("ignore", RuntimeWarning)
+                        group_cnv = np.nanmean(group_rows, axis=0)
+                else:
+                    group_cnv = np.full(cnv_matrix.shape[1], np.nan)
                 aggregated_cnv_list.append(group_cnv)
                 group_labels.append(str(group))
-                group_sizes.append(group_mask.sum())
+                group_sizes.append(int(group_rows.shape[0]))
 
             aggregated_cnv = np.array(aggregated_cnv_list)
 
@@ -317,7 +327,13 @@ async def _create_cnv_heatmap(
             fig_width = min(max(6, n_bins * 0.004), 12)
             fig_height = max(4, len(unique_groups) * 1.2)
 
-            fig, ax = plt.subplots(figsize=(fig_width, fig_height))
+            fig, ax = plt.subplots(
+                figsize=(
+                    tuple(params.figure_size)
+                    if params.figure_size
+                    else (fig_width, fig_height)
+                )
+            )
 
             # Plot aggregated heatmap with fixed aspect ratio
             im = ax.imshow(
@@ -332,7 +348,7 @@ async def _create_cnv_heatmap(
             # Add colorbar
             plt.colorbar(im, ax=ax, label="Mean CNV state")
 
-            # Set y-axis labels with group names and cell counts
+            # Group names with the number of analysed cells behind each mean
             ax.set_yticks(range(len(group_labels)))
             ax.set_yticklabels(
                 [
@@ -340,7 +356,7 @@ async def _create_cnv_heatmap(
                     for label, size in zip(group_labels, group_sizes, strict=True)
                 ]
             )
-            ax.set_ylabel(feature, fontsize=12, fontweight="bold")
+            ax.set_ylabel(group_key, fontsize=12, fontweight="bold")
 
             # Set x-axis
             ax.set_xlabel("Genomic position (binned)", fontsize=12)
@@ -348,7 +364,7 @@ async def _create_cnv_heatmap(
 
             # Add title
             ax.set_title(
-                f"CNV Profile by {params.feature}\n(Numbat analysis, aggregated by group)",
+                f"CNV Profile by {group_key}\n(Numbat analysis, aggregated by group)",
                 fontsize=14,
                 fontweight="bold",
             )
@@ -358,20 +374,20 @@ async def _create_cnv_heatmap(
                 ax.axhline(i - 0.5, color="white", linewidth=2)
 
         else:
-            # No grouping - show warning and plot all cells (not recommended)
+            # No grouping column: one row per cell. imshow draws the matrix as
+            # one image; seaborn's heatmap built a mesh cell per value.
             fig, ax = plt.subplots(figsize=figsize)
-
-            sns.heatmap(
+            im = ax.imshow(
                 cnv_matrix,
                 cmap="RdBu_r",
-                center=0,
-                cbar_kws={"label": "CNV state"},
-                yticklabels=False,
-                xticklabels=False,
-                ax=ax,
+                aspect="auto",
                 vmin=-1,
                 vmax=1,
+                interpolation="nearest",
             )
+            plt.colorbar(im, ax=ax, label="CNV state")
+            ax.set_xticks([])
+            ax.set_yticks([])
 
             ax.set_xlabel("Genomic position (binned)")
             ax.set_ylabel("Cells")
