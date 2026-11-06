@@ -456,3 +456,45 @@ async def test_spatial_interaction_visualization_success_and_missing_gene_warnin
     assert "Ligand-Receptor" in fig.axes[0].get_title()
     assert any("not found in expression data" in msg for msg in ctx.warnings)
     fig.clf()
+
+
+@pytest.mark.asyncio
+async def test_interaction_links_spread_over_ligand_cells_and_stay_local():
+    import anndata as ad
+
+    rng = np.random.default_rng(0)
+    n = 1200
+    coords = rng.random((n, 2)) * 1000
+    X = rng.poisson(1.0, (n, 2)).astype(np.float32)
+    adata = ad.AnnData(X=X)
+    adata.var_names = ["LIG", "REC"]
+    adata.obsm["spatial"] = coords
+
+    fig = await viz_mg.create_spatial_interaction_visualization(
+        adata,
+        VisualizationParameters(
+            plot_type="interaction", lr_pairs=[("LIG", "REC")], figure_size=[5, 4]
+        ),
+    )
+    try:
+        ax = fig.axes[0]
+        links = [line.get_xydata() for line in ax.lines]
+        assert 0 < len(links) <= 50
+        origins = {tuple(link[0]) for link in links}
+        # The links start from many ligand cells, not one row of a distance
+        # matrix, and join near neighbours rather than cells across the tissue.
+        assert len(origins) == len(links)
+        lengths = [np.linalg.norm(link[1] - link[0]) for link in links]
+        assert max(lengths) < 60
+        assert ax.yaxis_inverted()
+        np.testing.assert_allclose(fig.get_size_inches(), [5, 4])
+    finally:
+        plt.close(fig)
+
+
+def test_nearest_lr_links_skips_self_matches():
+    coords = np.array([[0.0, 0.0], [1.0, 0.0], [10.0, 0.0]])
+    links = viz_mg._nearest_lr_links(
+        coords, np.array([0, 2]), np.array([0, 1]), max_links=5
+    )
+    assert links == [(0, 1), (2, 1)]

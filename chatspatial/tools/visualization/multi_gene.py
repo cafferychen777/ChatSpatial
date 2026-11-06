@@ -471,6 +471,40 @@ async def create_gene_correlation_visualization(
 # =============================================================================
 
 
+def _nearest_lr_links(
+    coords: np.ndarray,
+    ligand_idx: np.ndarray,
+    receptor_idx: np.ndarray,
+    max_links: int,
+) -> list[tuple[int, int]]:
+    """Pair each ligand cell with its nearest other receptor cell.
+
+    Returns the ``max_links`` shortest (ligand, receptor) index pairs into
+    ``coords``. A cell expressing both genes is not linked to itself.
+    """
+    from scipy.spatial import cKDTree
+
+    if len(ligand_idx) == 0 or len(receptor_idx) == 0:
+        return []
+    k = min(2, len(receptor_idx))
+    distances, positions = cKDTree(coords[receptor_idx]).query(coords[ligand_idx], k=k)
+    distances = np.asarray(distances).reshape(len(ligand_idx), k)
+    partners = receptor_idx[np.asarray(positions).reshape(len(ligand_idx), k)]
+    # Skip the self match a dual-expressing cell finds first.
+    use_second = partners[:, 0] == ligand_idx
+    if k == 1:
+        valid = ~use_second
+        chosen = partners[:, 0]
+        chosen_distance = distances[:, 0]
+    else:
+        valid = np.ones(len(ligand_idx), dtype=bool)
+        chosen = np.where(use_second, partners[:, 1], partners[:, 0])
+        chosen_distance = np.where(use_second, distances[:, 1], distances[:, 0])
+        valid &= chosen != ligand_idx
+    order = np.argsort(chosen_distance[valid], kind="stable")[:max_links]
+    return list(zip(ligand_idx[valid][order].tolist(), chosen[valid][order].tolist()))
+
+
 async def create_spatial_interaction_visualization(
     adata: "ad.AnnData",
     params: VisualizationParameters,
@@ -486,8 +520,6 @@ async def create_spatial_interaction_visualization(
     Returns:
         matplotlib Figure with spatial interaction visualization
     """
-    from scipy.spatial.distance import cdist
-
     if context:
         await context.info("Creating spatial interaction plot")
 
@@ -502,7 +534,9 @@ async def create_spatial_interaction_visualization(
             )
 
         # Create figure
-        fig, ax = create_figure(figsize=(12, 10))
+        fig, ax = create_figure(
+            figsize=tuple(params.figure_size) if params.figure_size else (12, 10)
+        )
 
         # Plot all cells as background
         ax.scatter(
@@ -568,25 +602,24 @@ async def create_spatial_interaction_visualization(
                         label=f"{receptor}+ (Receptor)",
                     )
 
-                    # Draw connections
-                    if len(ligand_coords) > 0 and len(receptor_coords) > 0:
-                        distances = cdist(ligand_coords, receptor_coords)
-                        distance_threshold = np.percentile(distances, 10)
-
-                        ligand_indices, receptor_indices = np.where(
-                            distances <= distance_threshold
+                    # Draw connections: each ligand cell to its nearest other
+                    # receptor cell, keeping the 50 shortest links. A KD-tree
+                    # keeps this O(n log n); the full ligand x receptor
+                    # distance matrix grows with the product of the two.
+                    for li, ri in _nearest_lr_links(
+                        spatial_coords,
+                        np.flatnonzero(ligand_cells),
+                        np.flatnonzero(receptor_cells),
+                        max_links=50,
+                    ):
+                        ax.plot(
+                            [spatial_coords[li, 0], spatial_coords[ri, 0]],
+                            [spatial_coords[li, 1], spatial_coords[ri, 1]],
+                            color=color,
+                            alpha=0.3,
+                            linewidth=0.5,
                         )
-                        for li, ri in zip(
-                            ligand_indices[:50], receptor_indices[:50], strict=True
-                        ):
-                            ax.plot(
-                                [ligand_coords[li, 0], receptor_coords[ri, 0]],
-                                [ligand_coords[li, 1], receptor_coords[ri, 1]],
-                                color=color,
-                                alpha=0.3,
-                                linewidth=0.5,
-                            )
-                            interaction_count += 1
+                        interaction_count += 1
 
             elif context:
                 await context.warning(
@@ -602,6 +635,9 @@ async def create_spatial_interaction_visualization(
             fontweight="bold",
         )
         ax.set_aspect("equal")
+        # Image-pixel coordinates grow downward, as in every other spatial view.
+        if not ax.yaxis_inverted():
+            ax.invert_yaxis()
 
         # Add method note so users don't interpret proximity lines as
         # statistically validated interactions
