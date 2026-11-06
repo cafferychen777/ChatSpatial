@@ -1,14 +1,17 @@
 """Audit fixes in spatial statistics.
 
 Each statistical fix is checked against a reference implementation (esda,
-squidpy) on synthetic data.
+squidpy, networkx) on synthetic data, and each speed or memory change
+against the code it replaced, which must produce the same output.
 """
 
 from __future__ import annotations
 
+import asyncio
 import warnings
 
 import anndata as ad
+import networkx as nx
 import numpy as np
 import pandas as pd
 import pytest
@@ -92,6 +95,48 @@ def test_join_count_excludes_unlabelled_spots():
 
 
 # ---------------------------------------------------------------------------
+# Getis-Ord: not keeping the simulations leaves Zs and p_sim unchanged
+# ---------------------------------------------------------------------------
+
+
+def test_getis_ord_matches_esda_with_simulations_kept():
+    from esda.getisord import G_Local
+    from libpysal.weights import KNN
+
+    rng = np.random.default_rng(5)
+    coords = _grid(12)
+    gradient = coords[:, 0] / 12
+    X = np.column_stack(
+        [rng.poisson(1 + 6 * gradient), rng.poisson(3, len(coords))]
+    ).astype(np.float32)
+    adata = ad.AnnData(np.log1p(X))
+    adata.var_names = ["G0", "G1"]
+    adata.obsm["spatial"] = coords
+    params = SpatialStatisticsParameters(
+        analysis_type="getis_ord", genes=["G0", "G1"], n_neighbors=6
+    )
+
+    ss._analyze_getis_ord(adata, params, _Ctx())
+
+    w = KNN.from_array(coords, k=6)
+    w.transform = "r"
+    for i, gene in enumerate(["G0", "G1"]):
+        reference = G_Local(
+            np.asarray(adata.X[:, i], dtype=np.float64),
+            w,
+            transform="R",
+            star=True,
+            seed=ss._ANALYSIS_SEEDS["getis_ord"],
+        )
+        np.testing.assert_array_equal(
+            adata.obs[f"{gene}_getis_ord_z"].to_numpy(), reference.Zs
+        )
+        np.testing.assert_array_equal(
+            adata.obs[f"{gene}_getis_ord_p"].to_numpy(), reference.p_sim
+        )
+
+
+# ---------------------------------------------------------------------------
 # Geary's C honours moran_two_tailed
 # ---------------------------------------------------------------------------
 
@@ -132,6 +177,82 @@ def test_geary_two_tailed_doubles_the_normal_p_value():
     p_one = one.uns["gearyC"].loc[["G0", "G1"], "pval_norm"].to_numpy()
     p_two = two.uns["gearyC"].loc[["G0", "G1"], "pval_norm"].to_numpy()
     np.testing.assert_allclose(p_two, np.minimum(2 * p_one, 1.0))
+
+
+# ---------------------------------------------------------------------------
+# Network properties: bounded eccentricity gives the exact diameter and radius
+# ---------------------------------------------------------------------------
+
+
+def test_network_properties_diameter_and_radius_are_exact():
+    import squidpy as sq
+
+    adata = ad.AnnData(np.zeros((150, 1), dtype=np.float32))
+    rng = np.random.default_rng(2)
+    adata.obsm["spatial"] = rng.uniform(0, 30, size=(150, 2))
+    adata.obs["cl"] = pd.Categorical(rng.choice(["a", "b"], 150))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        sq.gr.spatial_neighbors(adata, coord_type="generic", n_neighs=8)
+    G = nx.from_scipy_sparse_array(adata.obsp["spatial_connectivities"])
+    assert nx.is_connected(G)
+
+    result = ss._analyze_network_properties(
+        adata,
+        SpatialStatisticsParameters(
+            analysis_type="network_properties", cluster_key="cl"
+        ),
+        None,
+    )
+
+    assert result["diameter"] == nx.diameter(G)
+    assert result["radius"] == nx.radius(G)
+
+
+# ---------------------------------------------------------------------------
+# Groups without an internal edge: one pass over the edges, same groups
+# ---------------------------------------------------------------------------
+
+
+def _isolated_groups_by_slicing(adata: ad.AnnData, key: str) -> list[tuple[str, int]]:
+    """The implementation this replaced, kept as the reference."""
+    connectivities = adata.obsp["spatial_connectivities"]
+    labels = adata.obs[key].to_numpy()
+    isolated = []
+    for group in pd.unique(labels):
+        members = labels == group
+        size = int(members.sum())
+        if size == 0:
+            continue
+        if connectivities[members][:, members].sum() == 0:
+            isolated.append((str(group), size))
+    return isolated
+
+
+def test_isolated_group_warning_matches_per_group_slicing():
+    import squidpy as sq
+
+    coords = _grid(10)
+    labels = np.where(coords[:, 0] < 5, "left", "right").astype(object)
+    labels[[0, 99]] = "corners"  # two far-apart spots: no internal edge
+    labels[55] = "single"
+    labels[[12, 13]] = None
+    adata = ad.AnnData(np.zeros((len(coords), 1), dtype=np.float32))
+    adata.obsm["spatial"] = coords
+    adata.obs["cl"] = pd.Categorical(labels)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        sq.gr.spatial_neighbors(adata, coord_type="generic", n_neighs=4)
+
+    expected = _isolated_groups_by_slicing(adata, "cl")
+    assert {g for g, _ in expected} == {"corners", "single"}
+
+    ctx = _Ctx()
+    asyncio.run(ss._warn_about_groups_without_a_neighbourhood(adata, ctx, "cl"))
+
+    assert len(ctx.warnings) == 1
+    described = ", ".join(f"'{group}' ({size} spots)" for group, size in expected)
+    assert described in ctx.warnings[0]
 
 
 # ---------------------------------------------------------------------------

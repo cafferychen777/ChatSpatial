@@ -187,15 +187,23 @@ async def _warn_about_groups_without_a_neighbourhood(
     if connectivities is None:
         return
 
-    labels = adata.obs[cluster_key].to_numpy()
-    isolated: list[tuple[str, int]] = []
-    for group in pd.unique(labels):
-        members = labels == group
-        size = int(members.sum())
-        if size == 0:
-            continue
-        if connectivities[members][:, members].sum() == 0:
-            isolated.append((str(group), size))
+    # One pass over the edges instead of slicing the graph once per group.
+    # Codes follow order of appearance (pd.unique's order); missing labels
+    # get -1 and belong to no group.
+    codes, groups = pd.factorize(adata.obs[cluster_key].to_numpy())
+    edges = connectivities.tocoo()
+    internal = (codes[edges.row] == codes[edges.col]) & (codes[edges.row] >= 0)
+    internal_weight = np.bincount(
+        codes[edges.row][internal],
+        weights=np.abs(edges.data[internal]),
+        minlength=len(groups),
+    )
+    sizes = np.bincount(codes[codes >= 0], minlength=len(groups))
+    isolated: list[tuple[str, int]] = [
+        (str(group), int(size))
+        for group, size, weight in zip(groups, sizes, internal_weight, strict=True)
+        if size > 0 and weight == 0
+    ]
 
     if not isolated:
         return
@@ -1439,8 +1447,15 @@ def _analyze_getis_ord(
             # OPTIMIZATION: Direct indexing from pre-extracted dense matrix (fast!)
             y = y_all_genes[:, i].astype(np.float64)
 
+            # keep_simulations=False: p_sim and Zs do not depend on it, and
+            # keeping them stores an n_spots x permutations array per gene.
             local_g = getisord.G_Local(
-                y, w, transform="R", star=True, seed=_ANALYSIS_SEEDS["getis_ord"]
+                y,
+                w,
+                transform="R",
+                star=True,
+                keep_simulations=False,
+                seed=_ANALYSIS_SEEDS["getis_ord"],
             )
 
             # Collect results (don't assign to obs yet - causes fragmentation)
@@ -2010,8 +2025,10 @@ def _analyze_network_properties(
 
         # Additional metrics for connected graphs
         if properties["is_connected"]:
-            properties["diameter"] = nx.diameter(G)
-            properties["radius"] = nx.radius(G)
+            # usebounds computes the same exact values from a few BFS sweeps
+            # instead of one BFS from every spot.
+            properties["diameter"] = nx.diameter(G, usebounds=True)
+            properties["radius"] = nx.radius(G, usebounds=True)
         else:
             # Analyze largest component
             largest_cc = max(nx.connected_components(G), key=len)

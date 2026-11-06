@@ -842,7 +842,9 @@ def test_analyze_getis_ord_fdr_branch_adds_corrected_pvalues(
     )
 
     class _FakeGLocal:
-        def __init__(self, y, w, transform="R", star=True, seed=None):
+        def __init__(
+            self, y, w, transform="R", star=True, keep_simulations=True, seed=None
+        ):
             del w, transform, star
             y = np.asarray(y)
             self.Zs = np.where(y >= np.median(y), 2.5, -2.5)
@@ -1298,7 +1300,9 @@ def test_analyze_getis_ord_bonferroni_branch_adds_corrected_columns(
     )
 
     class _FakeGLocal:
-        def __init__(self, y, w, transform="R", star=True, seed=None):
+        def __init__(
+            self, y, w, transform="R", star=True, keep_simulations=True, seed=None
+        ):
             del w, transform, star
             n = len(np.asarray(y))
             self.Zs = np.tile(np.array([2.2, -2.2, 0.0, 1.2]), int(np.ceil(n / 4)))[:n]
