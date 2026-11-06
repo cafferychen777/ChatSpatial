@@ -5,7 +5,7 @@ method names, common defaults, accepted values, and user-facing parameter
 behavior. MCP clients expose the full schema for method-specific advanced
 options.
 
-ChatSpatial's public interface is a set of 20 schema-validated MCP tools. Those
+ChatSpatial's public interface is a set of 21 schema-validated MCP tools. Those
 tools orchestrate 67 spatial transcriptomics methods across 13 analytical
 categories. In this page, **tool** means the MCP entry point you or an AI client
 can call; **method** means an algorithm or analysis backend selected through a
@@ -17,7 +17,7 @@ parameter such as `method`, `analysis_type`, `plot_type`, or `subtype`.
 
 | Category | Tools |
 |----------|-------|
-| Data | `load_data`, `preprocess_data`, `compute_embeddings`, `export_data`, `reload_data` |
+| Data | `load_data`, `preprocess_data`, `compute_embeddings`, `export_data`, `reload_data`, `unload_data` |
 | Spatial | `analyze_spatial_statistics`, `find_spatial_genes`, `identify_spatial_domains` |
 | Cells | `annotate_cell_types`, `deconvolve_data`, `analyze_cell_communication` |
 | Genes | `find_markers`, `compare_conditions`, `analyze_enrichment` |
@@ -110,6 +110,19 @@ Export dataset for external scripts, reload after modifications.
 |-----------|---------|-------------|
 | `data_id` | required | Dataset ID |
 | `path` | auto | Custom path (default: `~/.chatspatial/active/{data_id}.h5ad`) |
+
+### unload_data
+
+Remove a dataset from server memory. Datasets otherwise stay loaded for the
+lifetime of the server process. Reference datasets loaded for annotation or
+deconvolution are unloaded the same way. Run `export_data` first to keep the
+current state on disk; the `data_id` cannot be used afterwards.
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `data_id` | required | Dataset ID |
+
+Returns the unloaded `data_id` and the IDs of the datasets still loaded.
 
 ---
 

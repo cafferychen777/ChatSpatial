@@ -22,6 +22,7 @@ from .models.analysis import AnnotationResult  # noqa: E402
 from .models.analysis import CellCommunicationResult  # noqa: E402
 from .models.analysis import CNVResult  # noqa: E402
 from .models.analysis import ConditionComparisonResult  # noqa: E402
+from .models.analysis import DatasetUnloadResult  # noqa: E402
 from .models.analysis import DeconvolutionResult  # noqa: E402
 from .models.analysis import DifferentialExpressionResult  # noqa: E402
 from .models.analysis import EmbeddingResult  # noqa: E402
@@ -897,6 +898,44 @@ async def reload_data(
 
     return ctx.finalize(
         f"Dataset '{data_id}' reloaded: {adata.n_obs} cells × {adata.n_vars} genes"
+    )
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        read_only_hint=False,
+        destructive_hint=True,
+        idempotent_hint=False,
+        open_world_hint=False,
+    )
+)
+@mcp_tool_error_handler()
+@serialize_dataset_access(data_manager, "data_id")
+@run_off_event_loop
+async def unload_data(
+    data_id: str,
+    context: Optional[Context] = None,
+) -> DatasetUnloadResult:
+    """Remove a dataset from server memory to free RAM.
+
+    Use it for datasets that are no longer needed, including reference
+    datasets loaded for annotation or deconvolution. Run export_data first to
+    keep the current state on disk; the data_id cannot be used afterwards.
+
+    Args:
+        data_id: Dataset ID to unload
+
+    Returns:
+        The unloaded data_id and the IDs of the datasets still loaded
+    """
+    import gc
+
+    ctx = ToolContext(_data_manager=data_manager, _mcp_context=context)
+    remaining = await data_manager.remove_dataset(data_id)
+    gc.collect()
+    await ctx.info(f"Dataset '{data_id}' unloaded; {len(remaining)} dataset(s) remain")
+    return ctx.finalize(
+        DatasetUnloadResult(data_id=data_id, remaining_data_ids=remaining)
     )
 
 

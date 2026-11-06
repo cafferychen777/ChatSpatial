@@ -10,6 +10,7 @@ from .analysis import (
     CellTypeComparisonResult,
     CNVResult,
     ConditionComparisonResult,
+    DatasetUnloadResult,
     DeconvolutionResult,
     DEGene,
     DifferentialExpressionResult,
@@ -47,6 +48,7 @@ from .data import (
 __all__ = [
     # Base class
     "BaseAnalysisResult",
+    "DatasetUnloadResult",
     # Result models
     "AnnotationResult",
     "CellCommunicationResult",

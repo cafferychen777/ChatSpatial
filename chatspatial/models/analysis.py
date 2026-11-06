@@ -31,6 +31,15 @@ class BaseAnalysisResult(_AnalysisModel):
     )
 
 
+class DatasetUnloadResult(BaseAnalysisResult):
+    """Result of removing a dataset from server memory."""
+
+    data_id: str = Field(description="ID of the dataset that was unloaded.")
+    remaining_data_ids: list[str] = Field(
+        description="IDs of the datasets still loaded, in load order."
+    )
+
+
 class PreprocessingResult(BaseAnalysisResult):
     """Result of data preprocessing"""
 

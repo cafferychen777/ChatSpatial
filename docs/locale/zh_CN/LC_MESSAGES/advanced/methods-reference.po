@@ -21,8 +21,8 @@ msgid "Methods Reference"
 msgstr "方法参考"
 
 #: ../../advanced/methods-reference.md:3
-msgid "All 20 ChatSpatial tools with parameters and options."
-msgstr "全部 20 个 ChatSpatial 工具及其参数与选项。"
+msgid "All 21 ChatSpatial tools with parameters and options."
+msgstr "全部 21 个 ChatSpatial 工具及其参数与选项。"
 
 #: ../../advanced/methods-reference.md:7
 msgid "Quick Reference"
