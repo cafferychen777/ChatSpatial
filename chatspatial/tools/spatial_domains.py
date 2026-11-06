@@ -178,6 +178,14 @@ _DOMAIN_INPUT_REPRESENTATION = {
 }
 
 
+# Backends that restrict their input to adata.var['highly_variable'] whenever
+# the column exists: STAGATE_pyG.train_STAGATE subsets to it, and the PCA that
+# leiden/louvain build when none is stored (ensure_pca) masks to it. GraphST is
+# not listed: without the column it runs its own count preprocessing, which
+# the non-count fallback matrix it may receive cannot take.
+_READS_HVG_COLUMN = frozenset({"stagate", "leiden", "louvain"})
+
+
 def _workspace_with_context(adata: Any, matrix: Any, var: pd.DataFrame) -> Any:
     """Build a backend workspace from ``matrix`` that keeps the spatial context."""
     import anndata as ad
@@ -352,6 +360,14 @@ async def identify_spatial_domains(
         adata_subset, input_representation = await _prepare_domain_input(
             adata, params.method, hvg_mask, ctx
         )
+        if (
+            hvg_mask is None
+            and params.method in _READS_HVG_COLUMN
+            and "highly_variable" in adata_subset.var.columns
+        ):
+            # use_highly_variable=False asks for every gene, but these backends
+            # restrict themselves to the marked genes whenever the column exists.
+            del adata_subset.var["highly_variable"]
 
         # Step 4: In-place data cleaning (no additional copy)
         # Ensure float type for algorithm compatibility
