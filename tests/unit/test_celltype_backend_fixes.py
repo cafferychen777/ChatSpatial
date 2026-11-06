@@ -813,3 +813,61 @@ def test_classical_integration_of_a_merged_input_keeps_its_raw():
     integrate_multiple_samples(merged, method="harmony", n_pcs=10)
 
     assert merged.raw is not None  # the caller's dataset is not stripped
+
+
+# ---------------------------------------------------------------------------
+# Tangram: the same input maps the same way in every process
+# ---------------------------------------------------------------------------
+
+_TANGRAM_RUN = r"""
+import asyncio, sys, warnings
+warnings.filterwarnings("ignore")
+import numpy as np, anndata as ad
+from chatspatial.tools.deconvolution.base import prepare_deconvolution
+from chatspatial.tools.deconvolution import tangram as backend
+
+class Ctx:
+    async def warning(self, m): pass
+
+rng = np.random.default_rng(0)
+genes = [f"gene_{i}" for i in range(80)]
+ref = ad.AnnData(rng.poisson(3, (90, 80)).astype(np.float32))
+ref.var_names = genes
+ref.obs_names = [f"c{i}" for i in range(90)]
+ref.obs["ct"] = ["A"] * 30 + ["B"] * 30 + ["C"] * 30
+sp = ad.AnnData(rng.poisson(6, (30, 80)).astype(np.float32))
+sp.var_names = genes
+sp.obs_names = [f"s{i}" for i in range(30)]
+sp.obsm["spatial"] = rng.uniform(0, 100, (30, 2))
+data = asyncio.run(prepare_deconvolution(sp, ref, "ct", Ctx(), min_common_genes=5))
+np.random.seed(7)
+before = np.random.get_state()[1].copy()
+proportions, _ = backend.deconvolve(data, n_epochs=20)
+assert np.array_equal(np.random.get_state()[1], before), "global RNG was reseeded"
+np.save(sys.argv[1], proportions.to_numpy())
+"""
+
+
+def test_tangram_deconvolution_is_reproducible_across_processes(tmp_path):
+    import os
+    import subprocess
+    import sys
+
+    pytest.importorskip("tangram")
+    script = tmp_path / "run.py"
+    script.write_text(_TANGRAM_RUN)
+    results = []
+    for hash_seed in ("1", "2"):
+        out = tmp_path / f"p{hash_seed}.npy"
+        env = {**os.environ, "PYTHONHASHSEED": hash_seed}
+        completed = subprocess.run(
+            [sys.executable, str(script), str(out)],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=300,
+        )
+        assert completed.returncode == 0, completed.stderr[-2000:]
+        results.append(np.load(out))
+    np.testing.assert_array_equal(results[0], results[1])

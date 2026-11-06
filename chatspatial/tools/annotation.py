@@ -12,6 +12,7 @@ import os
 import ssl
 import time
 from collections import OrderedDict
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 from urllib.request import Request, urlopen
@@ -584,6 +585,38 @@ def _rna_count_density(adata: "ad.AnnData") -> Optional[np.ndarray]:
     return totals / grand_total
 
 
+# Seed of Tangram's random initial mapping. tangram-sc ignores a falsy
+# random_state, so 0 cannot be used.
+TANGRAM_RANDOM_SEED = 42
+
+
+@contextmanager
+def _tangram_rng():
+    """Leave numpy's global RNG as it was after a seeded Tangram mapping.
+
+    tangram-sc seeds the initial mapping with np.random.seed(random_state),
+    which would otherwise reset the generator for the whole server process.
+    """
+    state = np.random.get_state()
+    try:
+        yield
+    finally:
+        np.random.set_state(state)
+
+
+def _fix_tangram_gene_order(*adatas: "ad.AnnData") -> None:
+    """Sort the gene lists pp_adatas stores, which it builds from sets.
+
+    Set order follows Python's per-process string hashing, so without this
+    the training genes, and with them the float sums of the mapping, change
+    from one server process to the next.
+    """
+    for adata in adatas:
+        for key in ("training_genes", "overlap_genes"):
+            if key in adata.uns:
+                adata.uns[key] = sorted(adata.uns[key])
+
+
 def _resolve_tangram_training_genes(
     reference_adata: "ad.AnnData", params: AnnotationParameters
 ) -> list[str]:
@@ -657,6 +690,7 @@ def _tangram_mapping_arguments(
         "device": device,
         "density_prior": params.tangram_density_prior,
         "learning_rate": params.tangram_learning_rate,
+        "random_state": TANGRAM_RANDOM_SEED,
     }
     if params.tangram_lambda_r is not None:
         arguments["lambda_r"] = params.tangram_lambda_r
@@ -852,6 +886,7 @@ async def _annotate_with_tangram(
 
     # Preprocess data for Tangram
     tg.pp_adatas(adata_sc, adata_sp, genes=training_genes)
+    _fix_tangram_gene_order(adata_sc, adata_sp)
     if params.tangram_density_prior == "rna_count_based":
         density = _rna_count_density(adata)
         if density is not None:
@@ -873,7 +908,8 @@ async def _annotate_with_tangram(
         cluster_label=cluster_label,
     )
 
-    ad_map = tg.map_cells_to_space(adata_sc, adata_sp, **mapping_args)
+    with _tangram_rng():
+        ad_map = tg.map_cells_to_space(adata_sc, adata_sp, **mapping_args)
 
     try:
         tangram_mapping_score = _extract_tangram_mapping_score(ad_map)

@@ -13,6 +13,7 @@ import pandas as pd
 from ...utils.dependency_manager import require
 from ...utils.device_utils import get_device
 from ...utils.exceptions import ChatSpatialError, ParameterError, ProcessingError
+from ..annotation import TANGRAM_RANDOM_SEED, _fix_tangram_gene_order, _tangram_rng
 from .base import PreparedDeconvolutionData, create_deconvolution_stats
 
 # Tangram's "constrained" mode needs a target cell count per spot, which is
@@ -71,32 +72,24 @@ def deconvolve(
 
         # Preprocess with tangram (this sets up required annotations)
         tg.pp_adatas(ref_data, spatial_data, genes=training_genes)
+        _fix_tangram_gene_order(ref_data, spatial_data)
 
         # Set device (supports CUDA, MPS, and CPU)
         device = get_device(prefer_gpu=use_gpu)
 
-        # Map cells to space
+        # Map cells to space; the cluster label is used only in clusters mode.
+        mapping_args = {
+            "mode": mode,
+            "density_prior": density_prior,
+            "num_epochs": n_epochs,
+            "learning_rate": learning_rate,
+            "device": device,
+            "random_state": TANGRAM_RANDOM_SEED,
+        }
         if mode == "clusters":
-            ad_map = tg.map_cells_to_space(
-                ref_data,
-                spatial_data,
-                mode="clusters",
-                cluster_label=data.cell_type_key,
-                density_prior=density_prior,
-                num_epochs=n_epochs,
-                learning_rate=learning_rate,
-                device=device,
-            )
-        else:
-            ad_map = tg.map_cells_to_space(
-                ref_data,
-                spatial_data,
-                mode="cells",
-                density_prior=density_prior,
-                num_epochs=n_epochs,
-                learning_rate=learning_rate,
-                device=device,
-            )
+            mapping_args["cluster_label"] = data.cell_type_key
+        with _tangram_rng():
+            ad_map = tg.map_cells_to_space(ref_data, spatial_data, **mapping_args)
 
         reference_cell_types = list(ref_data.obs[data.cell_type_key].unique())
         mapping_matrix = ad_map.X
