@@ -2649,3 +2649,108 @@ async def test_duplicate_gene_names_get_a_clear_error_for_log_input_backends():
         await sd.identify_spatial_domains(
             "d1", DummyCtx(adata), SpatialDomainParameters(method="banksy")
         )
+
+
+def _realistic_domain_input():
+    """Visium-like lattice with counts in raw/layers, residual X and a graph."""
+    import anndata as ad
+    import scanpy as sc
+
+    rng = np.random.default_rng(11)
+    grid = np.array(
+        [(c, r) for r in range(20) for c in range(60) if (r + c) % 2 == 0],
+        dtype=float,
+    )
+    coords = np.column_stack([grid[:, 0] * 69.0, grid[:, 1] * 119.5])
+    zone = (coords[:, 0] // 900).astype(int) % 4
+    rates = 0.3 + 2.0 * (rng.random((4, 200)) < 0.15)
+    counts = sp.csr_matrix(rng.poisson(rates[zone]).astype(np.float32))
+    adata = ad.AnnData(counts)
+    adata.var_names = [f"g{i}" for i in range(200)]
+    adata.obs_names = [f"s{i}" for i in range(adata.n_obs)]
+    adata.obsm["spatial"] = coords
+    adata.layers["counts"] = counts.copy()
+    adata.raw = adata.copy()
+    sc.experimental.pp.normalize_pearson_residuals(adata)
+    adata.var["highly_variable"] = np.arange(200) < 100
+    sc.pp.pca(adata, n_comps=20, random_state=0)
+    sc.pp.neighbors(adata, n_neighbors=15, random_state=0)
+    return adata
+
+
+def _array_snapshot(adata):
+    def dense(m):
+        return m.toarray() if sp.issparse(m) else np.array(m)
+
+    arrays = {"X": adata.X, "counts": adata.layers["counts"], "raw": adata.raw.X}
+    arrays.update({f"obsm:{k}": v for k, v in adata.obsm.items()})
+    arrays.update({f"obsp:{k}": v for k, v in adata.obsp.items()})
+    return arrays, {key: dense(value) for key, value in arrays.items()}
+
+
+def _assert_arrays_unchanged(adata, snapshot):
+    _, values = _array_snapshot(adata)
+    assert values.keys() == snapshot.keys()
+    for key, value in values.items():
+        np.testing.assert_array_equal(value, snapshot[key], err_msg=key)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_midway", [False, True])
+async def test_domain_publication_never_writes_into_the_source_arrays(
+    monkeypatch: pytest.MonkeyPatch, fail_midway: bool
+):
+    """X, layers, raw, obsm and obsp of the source keep their values.
+
+    The published candidate shares these arrays, so any in-place write on the
+    way to publication would leak into the managed dataset. Checked after a
+    real leiden run with refinement and after a run that fails at export,
+    once metadata and refined labels were already written to the candidate.
+    """
+    adata = _realistic_domain_input()
+    obs_before, uns_before = adata.obs.copy(), set(adata.uns)
+    _, snapshot = _array_snapshot(adata)
+    ctx = DummyCtx(adata)
+
+    def _export(*_args, **_kwargs):
+        if fail_midway:
+            raise RuntimeError("export failed")
+        return []
+
+    monkeypatch.setattr(sd, "export_analysis_result", _export)
+    params = SpatialDomainParameters(method="leiden", refine_domains=True)
+    if fail_midway:
+        with pytest.raises(ProcessingError, match="export failed"):
+            await sd.identify_spatial_domains("d1", ctx, params)
+        assert ctx.set_calls == 0
+    else:
+        out = await sd.identify_spatial_domains("d1", ctx, params)
+        assert ctx.adata is not adata
+        assert np.shares_memory(ctx.adata.X, adata.X)
+        assert out.refined_domain_key in ctx.adata.obs
+
+    _assert_arrays_unchanged(adata, snapshot)
+    assert adata.obs.equals(obs_before) and set(adata.uns) == uns_before
+
+
+@pytest.mark.asyncio
+async def test_domain_result_equals_the_deep_copy_result(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(sd, "export_analysis_result", lambda *_a, **_k: [])
+    params = SpatialDomainParameters(method="leiden", refine_domains=True)
+    source = _realistic_domain_input()
+
+    shared_ctx = DummyCtx(source)
+    shared = await sd.identify_spatial_domains("d1", shared_ctx, params)
+    monkeypatch.setattr(sd, "annotation_candidate", lambda a: a.copy())
+    copied_ctx = DummyCtx(source)
+    copied = await sd.identify_spatial_domains("d1", copied_ctx, params)
+
+    assert shared == copied
+    a, b = shared_ctx.adata, copied_ctx.adata
+    assert a.obs.equals(b.obs)
+    assert set(a.obsm) == set(b.obsm)
+    for key in a.obsm:
+        np.testing.assert_array_equal(a.obsm[key], b.obsm[key])
+    assert set(a.uns) == set(b.uns)

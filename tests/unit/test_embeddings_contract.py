@@ -544,3 +544,102 @@ async def test_compute_embeddings_publishes_without_copying_the_expression(
     assert {"X_pca", "X_umap"} <= set(published.obsm)
     assert set(adata.obsm) == before_obsm
     assert "leiden" not in adata.obs and "neighbors" not in adata.uns
+
+
+def _embedding_input():
+    import anndata as ad
+    import scanpy as sc
+    import scipy.sparse as sp
+
+    rng = np.random.default_rng(4)
+    groups = rng.integers(0, 4, size=400)
+    rates = 0.3 + 2.0 * (rng.random((4, 150)) < 0.15)
+    counts = sp.csr_matrix(rng.poisson(rates[groups]).astype(np.float32))
+    adata = ad.AnnData(counts)
+    adata.obsm["spatial"] = rng.uniform(0, 1000, size=(400, 2))
+    adata.layers["counts"] = counts.copy()
+    adata.raw = adata.copy()
+    sc.pp.normalize_total(adata)
+    sc.pp.log1p(adata)
+    sc.pp.highly_variable_genes(adata, n_top_genes=80)
+    return adata
+
+
+def _snapshot(adata):
+    import scipy.sparse as sp
+
+    def dense(m):
+        return m.toarray() if sp.issparse(m) else np.array(m)
+
+    arrays = {"X": adata.X, "counts": adata.layers["counts"], "raw": adata.raw.X}
+    arrays.update({f"obsm:{k}": v for k, v in adata.obsm.items()})
+    return {key: dense(value) for key, value in arrays.items()}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_midway", [False, True])
+async def test_compute_embeddings_never_writes_into_the_source_arrays(
+    monkeypatch: pytest.MonkeyPatch, fail_midway: bool
+):
+    """Real PCA, neighbours, UMAP, Leiden, diffusion map and spatial graph run
+    on a candidate that shares X, layers and raw; the source keeps its values,
+    also when the call fails after PCA and the graph were written."""
+    monkeypatch.setattr(emb, "export_analysis_result", lambda *_a, **_k: [])
+    adata = _embedding_input()
+    before = _snapshot(adata)
+    obsm_before, obsp_before, uns_before = (
+        set(adata.obsm),
+        set(adata.obsp),
+        set(adata.uns),
+    )
+    ctx = DummyCtx(adata)
+    if fail_midway:
+
+        def _fail(*_a, **_k):
+            raise RuntimeError("umap failed")
+
+        monkeypatch.setattr(emb, "ensure_umap", _fail)
+        with pytest.raises(RuntimeError, match="umap failed"):
+            await emb.compute_embeddings(
+                "d10", ctx, emb.EmbeddingParameters(compute_diffmap=True)
+            )
+        assert ctx.set_calls == 0
+    else:
+        await emb.compute_embeddings(
+            "d10", ctx, emb.EmbeddingParameters(compute_diffmap=True)
+        )
+        assert np.shares_memory(ctx._adata.raw.X.data, adata.raw.X.data)
+
+    after = _snapshot(adata)
+    assert after.keys() == before.keys()
+    for key, value in after.items():
+        np.testing.assert_array_equal(value, before[key], err_msg=key)
+    assert (set(adata.obsm), set(adata.obsp), set(adata.uns)) == (
+        obsm_before,
+        obsp_before,
+        uns_before,
+    )
+
+
+@pytest.mark.asyncio
+async def test_compute_embeddings_equals_the_deep_copy_result(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(emb, "export_analysis_result", lambda *_a, **_k: [])
+    params = emb.EmbeddingParameters(compute_diffmap=True)
+    source = _embedding_input()
+
+    shared_ctx = DummyCtx(source)
+    shared = await emb.compute_embeddings("d11", shared_ctx, params)
+    monkeypatch.setattr(emb, "annotation_candidate", lambda a: a.copy())
+    copied_ctx = DummyCtx(source)
+    copied = await emb.compute_embeddings("d11", copied_ctx, params)
+
+    assert shared == copied
+    a, b = shared_ctx._adata, copied_ctx._adata
+    assert a.obs.equals(b.obs)
+    assert set(a.obsm) == set(b.obsm) and set(a.obsp) == set(b.obsp)
+    for key in a.obsm:
+        np.testing.assert_array_equal(a.obsm[key], b.obsm[key])
+    for key in a.obsp:
+        assert (a.obsp[key] != b.obsp[key]).nnz == 0

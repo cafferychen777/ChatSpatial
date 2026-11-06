@@ -2078,6 +2078,8 @@ async def test_scaling_copies_only_the_matrix_it_rewrites():
     assert np.shares_memory(scaled.raw.X, adata.raw.X)
     assert not np.shares_memory(scaled.X, adata.X)
     np.testing.assert_array_equal(adata.X, original_X)
+    np.testing.assert_array_equal(adata.layers["counts"], original_X)
+    np.testing.assert_array_equal(adata.raw.X, original_X)
     np.testing.assert_allclose(scaled.X.mean(axis=0), 0, atol=1e-5)
     assert "mean" in scaled.var and "mean" not in adata.var
 
