@@ -1,17 +1,84 @@
 """Audit fixes in cell communication and enrichment.
 
-Autocrine loops are checked on hand-built CellChat matrices.
+Autocrine loops are checked on hand-built CellChat matrices, and each speed
+change against the code it replaced, which must produce the same output.
 """
 
 from __future__ import annotations
 
+import csv
+
 import numpy as np
 import pandas as pd
 import pytest
+import scipy.sparse as sp
 
 from chatspatial.tools import cell_communication as ccc
+from chatspatial.utils.adata_utils import to_dense
 
 pytestmark = pytest.mark.unit
+
+
+# ---------------------------------------------------------------------------
+# LIANA pair labels: same strings as the per-row f-string they replace
+# ---------------------------------------------------------------------------
+
+
+def test_liana_pair_labels_match_row_formatting():
+    liana_res = pd.DataFrame(
+        {
+            "ligand_complex": pd.Categorical(["CXCL12", "HLA-A", "CXCL12"]),
+            "receptor_complex": ["CXCR4", "KIR2DL1", "ACKR3_CXCR4"],
+            "magnitude_rank": [0.3, 0.1, 0.2],
+        },
+        index=[5, 5, 2],
+    )
+    expected = [
+        f"{row['ligand_complex']}^{row['receptor_complex']}"
+        for _, row in liana_res.iterrows()
+    ]
+    assert ccc._liana_pair_labels(liana_res) == expected
+
+
+# ---------------------------------------------------------------------------
+# CellPhoneDB counts file: byte-identical to the per-gene csv writer
+# ---------------------------------------------------------------------------
+
+
+def _legacy_cellphonedb_counts(path, X, var_names, cell_codes) -> None:
+    """The writer this replaced, kept as the reference."""
+    with open(path, "w", newline="") as f:
+        writer = csv.writer(f, delimiter="\t")
+        writer.writerow([""] + cell_codes)
+        X_csc = X.tocsc() if sp.issparse(X) else X
+        for i, gene_name in enumerate(var_names):
+            gene_expression = to_dense(X_csc[:, i]).flatten()
+            writer.writerow([gene_name] + list(gene_expression))
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("layout", ["csr", "csc", "dense"])
+def test_cellphonedb_counts_file_is_byte_identical(tmp_path, dtype, layout):
+    rng = np.random.default_rng(7)
+    dense = rng.poisson(0.4, size=(37, 23)).astype(dtype)
+    dense = np.log1p(dense * rng.uniform(1, 50, size=(37, 1)).astype(dtype))
+    dense[0, 0] = -0.0
+    if layout == "dense":
+        X = dense
+    else:
+        X = sp.csr_matrix(dense) if layout == "csr" else sp.csc_matrix(dense)
+        # An explicitly stored zero must still be written as zero.
+        X = X.tolil()
+        X[1, 2] = 0.0
+        X = X.tocsr() if layout == "csr" else X.tocsc()
+    # Names the csv module has to quote go through it unchanged.
+    var_names = pd.Index([f"GENE{i}" for i in range(20)] + ['QUOTE"D', "TAB\tBED", ""])
+    cells = [f"cell{i}" for i in range(37)]
+
+    ccc._write_cellphonedb_counts(str(tmp_path / "new.txt"), X, var_names, cells)
+    _legacy_cellphonedb_counts(str(tmp_path / "old.txt"), X, var_names, cells)
+
+    assert (tmp_path / "new.txt").read_bytes() == (tmp_path / "old.txt").read_bytes()
 
 
 # ---------------------------------------------------------------------------

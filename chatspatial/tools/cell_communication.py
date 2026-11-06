@@ -915,6 +915,15 @@ def _get_liana_resource_name(species: str, resource_preference: str) -> str:
         return resource_preference
 
 
+def _liana_pair_labels(liana_res: pd.DataFrame) -> list[str]:
+    """``LIGAND^RECEPTOR`` label of every row of a LIANA result table, in order."""
+    return (
+        liana_res["ligand_complex"].astype(str)
+        + "^"
+        + liana_res["receptor_complex"].astype(str)
+    ).tolist()
+
+
 def _run_liana_cluster_analysis(
     adata: Any,
     params: CellCommunicationParameters,
@@ -968,21 +977,15 @@ def _run_liana_cluster_analysis(
     top_lr_pairs: list[str] = []
 
     if "magnitude_rank" in liana_res.columns and len(liana_res) > 0:
-        # All LR pairs
-        lr_pairs = [
-            f"{row['ligand_complex']}^{row['receptor_complex']}"
-            for _, row in liana_res.iterrows()
-        ]
+        # All LR pairs. One vectorized concatenation instead of iterrows, which
+        # builds a Series per row of a table with one row per cell-type pair.
+        lr_pairs = _liana_pair_labels(liana_res)
         # Top pairs by magnitude rank. The same pair is scored once per
         # cell-type pair, so rank everything and then keep the best distinct
         # pairs -- truncating first would return fewer pairs than requested.
         ranked = liana_res.sort_values("magnitude_rank")
         top_lr_pairs = _top_unique_lr_pairs(
-            (
-                f"{row['ligand_complex']}^{row['receptor_complex']}"
-                for _, row in ranked.iterrows()
-            ),
-            params.plot_top_pairs,
+            _liana_pair_labels(ranked), params.plot_top_pairs
         )
 
     # Build unified storage structure
@@ -1314,6 +1317,58 @@ def _restore_cellphonedb_labels(table: Any, code_to_label: dict[str, str]) -> An
     return table.rename(columns=_rename)
 
 
+# Characters that make the csv module quote a field (delimiter, quote character
+# and line terminator of the excel-tab dialect used below).
+_CSV_QUOTED_CHARACTERS = ("\t", '"', "\r", "\n")
+
+
+def _write_cellphonedb_counts(
+    path: str, X: Any, var_names: Iterable[str], cell_codes: list[str]
+) -> None:
+    """Write CellPhoneDB's genes x cells counts table, one gene per row.
+
+    Expression is streamed one gene at a time, so the matrix is never
+    densified. Every value is written as ``str()`` of its NumPy scalar, but only
+    the stored non-zero entries are formatted: a spatial matrix is mostly
+    zeros, whose text is the same string every time.
+    """
+    import csv
+
+    import scipy.sparse as sp
+
+    is_sparse = sp.issparse(X)
+    matrix = sp.csc_matrix(X) if is_sparse else np.asarray(X)
+    if is_sparse:
+        # Per-column slices of the buffers must hold each cell once.
+        matrix.sum_duplicates()
+    zero_text = str(matrix.dtype.type(0))
+    n_cells = matrix.shape[0]
+
+    row_text = np.empty(n_cells, dtype=object)
+    with open(path, "w", newline="") as f:
+        writer = csv.writer(f, delimiter="\t")
+        writer.writerow([""] + list(cell_codes))
+        for i, gene_name in enumerate(var_names):
+            if is_sparse:
+                start, end = matrix.indptr[i], matrix.indptr[i + 1]
+                rows = matrix.indices[start:end]
+                values = matrix.data[start:end]
+            else:
+                column = matrix[:, i]
+                # -0.0 compares equal to 0 but is written "-0.0".
+                rows = np.flatnonzero((column != 0) | np.signbit(column))
+                values = column[rows]
+            row_text[:] = zero_text
+            row_text[rows] = values.astype(str)
+            name = str(gene_name)
+            if any(char in name for char in _CSV_QUOTED_CHARACTERS):
+                # Let the csv module quote the name exactly as before.
+                writer.writerow([name, *row_text])
+            else:
+                # Numbers never need quoting, so this is the csv module's line.
+                f.write("\t".join([name, *row_text]) + "\r\n")
+
+
 async def _analyze_communication_cellphonedb(
     adata: Any, params: CellCommunicationParameters, ctx: "ToolContext"
 ) -> CCCStorage:
@@ -1364,13 +1419,7 @@ async def _analyze_communication_cellphonedb(
         )
 
         # Import pandas for DataFrame operations
-        import csv
-
         import pandas as pd
-        import scipy.sparse as sp
-
-        # Check if data is sparse (used for efficient matrix access)
-        is_sparse = sp.issparse(adata_for_analysis.X)
 
         # CellPhoneDB reads its text inputs back with pandas type inference,
         # which turns barcodes such as "0001" into integers that no longer
@@ -1421,25 +1470,12 @@ async def _analyze_communication_cellphonedb(
                 counts_file = os.path.join(temp_dir, "counts.txt")
                 meta_file = os.path.join(temp_dir, "meta.txt")
 
-                # Direct file writing: Stream sparse matrix to CSV without creating DataFrame
-                # Memory-efficient approach: write gene-by-gene instead of toarray()
-                with open(counts_file, "w", newline="") as f:
-                    writer = csv.writer(f, delimiter="\t")
-
-                    # Write header: empty first column + cell codes
-                    header = [""] + cell_codes
-                    writer.writerow(header)
-
-                    # Convert to CSC for efficient column access (genes)
-                    if is_sparse:
-                        X_csc = adata_for_analysis.X.tocsc()
-                    else:
-                        X_csc = adata_for_analysis.X
-
-                    # Write gene-by-gene (memory constant)
-                    for i, gene_name in enumerate(adata_for_analysis.var_names):
-                        gene_expression = to_dense(X_csc[:, i]).flatten()
-                        writer.writerow([gene_name] + list(gene_expression))
+                _write_cellphonedb_counts(
+                    counts_file,
+                    adata_for_analysis.X,
+                    adata_for_analysis.var_names,
+                    cell_codes,
+                )
 
                 meta_df.to_csv(meta_file, sep="\t", index=False)
 
