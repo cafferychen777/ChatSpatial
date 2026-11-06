@@ -403,6 +403,11 @@ def _recover_nonnegative_source(
     return recovered
 
 
+def _copy_value(value: Any) -> Any:
+    """Copy an obsm entry (array, sparse matrix or DataFrame)."""
+    return value.copy() if hasattr(value, "copy") else value
+
+
 async def _prepare_counts(
     adata: ad.AnnData,
     label: str,
@@ -442,20 +447,23 @@ async def _prepare_counts(
             f"cannot mix; using adata.raw ({len(result.var_names)} genes) instead."
         )
 
+    # The workspace holds the counts, the observation and gene annotations
+    # and obsm (spatial coordinates); backends read nothing else. Layers,
+    # adata.raw, obsp and varm are left out rather than copied with adata.
     if len(result.var_names) == adata.n_vars and pd.Index(result.var_names).equals(
         adata.var_names
     ):
-        adata_copy = adata.copy()
-        adata_copy.X = result.X
+        var = adata.var.copy()
     else:
         # Recovered from adata.raw, which carries its own gene axis.
-        adata_copy = ad.AnnData(
-            X=result.X.copy(),
-            obs=adata.obs.copy(),
-            var=pd.DataFrame(index=pd.Index(result.var_names, dtype=str)),
-            obsm={key: value.copy() for key, value in adata.obsm.items()},
-            uns=dict(adata.uns),
-        )
+        var = pd.DataFrame(index=pd.Index(result.var_names, dtype=str))
+    adata_copy = ad.AnnData(
+        X=result.X.copy(),
+        obs=adata.obs.copy(),
+        var=var,
+        obsm={key: _copy_value(value) for key, value in adata.obsm.items()},
+        uns=dict(adata.uns),
+    )
 
     # Convert to int32 if required (R-based methods like RCTD)
     if require_int_dtype:

@@ -499,3 +499,29 @@ async def test_annotation_shares_reference_matrices_but_isolates_metadata(
     assert "_scvi_labels" not in reference.obs
     assert "_scvi_uuid" not in reference.uns
     assert set(reference.layers) == {"counts"}
+
+
+@pytest.mark.asyncio
+async def test_prepare_deconvolution_workspaces_hold_only_what_backends_read():
+    spatial, reference = _counts_pair()
+    reference.obs["ct"] = ["A"] * 45 + ["B"] * 45
+    reference.var["highly_variable"] = True
+    for adata in (spatial, reference):
+        adata.layers["counts"] = adata.X.copy()
+        adata.raw = adata.copy()
+        adata.obsp["connectivities"] = np.eye(adata.n_obs)
+    spatial.uns["spatial"] = {"lib": {"images": {}}}
+
+    data = await prepare_deconvolution(
+        spatial, reference, "ct", RecordingCtx(), min_common_genes=5
+    )
+
+    for workspace, source in ((data.spatial, spatial), (data.reference, reference)):
+        assert workspace.raw is None
+        assert not workspace.layers
+        assert not workspace.obsp
+        np.testing.assert_array_equal(np.asarray(workspace.X), source.layers["counts"])
+        assert workspace.X is not source.layers["counts"]
+    assert "highly_variable" in data.reference.var  # Tangram reads it
+    np.testing.assert_array_equal(data.spatial.obsm["spatial"], spatial.obsm["spatial"])
+    assert data.spatial.obsm["spatial"] is not spatial.obsm["spatial"]
