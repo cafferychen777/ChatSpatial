@@ -75,6 +75,11 @@ async def run_sync_with_timeout(
             process.close()
         raise
     sender.close()
+    # The spawn start method has already sent the payload to the child. The
+    # payload holds every object the callable closes over (often a whole
+    # AnnData), so drop it rather than keep a second copy alive in the parent
+    # for the full duration of the worker.
+    del serialized
     receive_task = asyncio.create_task(asyncio.to_thread(receiver.recv_bytes))
 
     try:
