@@ -454,3 +454,32 @@ async def test_compute_embeddings_louvain_missing_key_reports_skip_message(
     assert any(
         "not_written (missing; clustering not computed)" in s for s in out.skipped
     )
+
+
+@pytest.mark.asyncio
+async def test_reused_cluster_labels_keep_the_provenance_of_the_run_that_made_them(
+    minimal_spatial_adata, monkeypatch: pytest.MonkeyPatch
+):
+    """A second call that finds labels stored must not relabel their provenance.
+
+    The second call below asks for resolution 0.2 and reuses the resolution-1.0
+    labels ("leiden (already exists)"). It used to overwrite the stored
+    metadata with clustering_resolution=0.2, a clustering that never ran.
+    """
+    monkeypatch.setattr(emb, "export_analysis_result", lambda *_a, **_k: [])
+    ctx = DummyCtx(minimal_spatial_adata.copy())
+    common = {"compute_umap": False, "compute_spatial_neighbors": False}
+
+    await emb.compute_embeddings(
+        "d7", ctx, emb.EmbeddingParameters(clustering_resolution=1.0, **common)
+    )
+    labels = ctx._adata.obs["leiden"].copy()
+
+    out = await emb.compute_embeddings(
+        "d7", ctx, emb.EmbeddingParameters(clustering_resolution=0.2, **common)
+    )
+
+    assert "leiden (already exists)" in out.skipped
+    assert ctx._adata.obs["leiden"].equals(labels)
+    metadata = ctx._adata.uns["embeddings_leiden_metadata"]
+    assert metadata["parameters"]["clustering_resolution"] == 1.0

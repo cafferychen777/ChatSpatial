@@ -176,8 +176,13 @@ def _compute_clustering(
     params: EmbeddingParameters,
     computed: list[str],
     skipped: list[str],
-) -> int | None:
-    """Compute the requested cluster labels and return their count."""
+) -> tuple[int | None, bool]:
+    """Compute the requested cluster labels.
+
+    Returns:
+        The number of clusters (None when no labels exist) and whether this
+        call produced the labels rather than finding them already stored.
+    """
     ensure_cluster = (
         ensure_leiden if params.clustering_method == "leiden" else ensure_louvain
     )
@@ -189,7 +194,7 @@ def _compute_clustering(
     )
     if params.clustering_key not in adata.obs:
         skipped.append(f"{params.clustering_key} (missing; clustering not computed)")
-        return None
+        return None, False
 
     n_clusters = int(adata.obs[params.clustering_key].nunique())
     if created:
@@ -197,7 +202,7 @@ def _compute_clustering(
         computed.append(f"{method_name} clustering ({n_clusters} clusters)")
     else:
         skipped.append(f"{params.clustering_key} (already exists)")
-    return n_clusters
+    return n_clusters, bool(created)
 
 
 async def _compute_spatial_neighbors(
@@ -243,13 +248,20 @@ def _store_embedding_metadata(
     data_id: str,
     params: EmbeddingParameters,
     *,
+    clustering_created: bool,
     computed: list[str],
     skipped: list[str],
     n_clusters: int | None,
     pca_variance_ratio: float | None,
 ) -> None:
-    """Store and export clustering provenance when labels are available."""
-    if not params.compute_clustering or params.clustering_key not in adata.obs:
+    """Store and export clustering provenance for labels this call produced.
+
+    Labels found already stored were made by an earlier call (or came with the
+    data) under parameters this call does not know. Recording this call's
+    resolution for them would describe a clustering that was never run, so
+    their existing provenance is left as it is.
+    """
+    if not clustering_created or params.clustering_key not in adata.obs:
         return
 
     actual_n_pcs = params.n_pcs
@@ -384,8 +396,11 @@ async def compute_embeddings(
 
     # 4. Clustering (requires neighbors)
     n_clusters = None
+    clustering_created = False
     if params.compute_clustering:
-        n_clusters = _compute_clustering(adata, params, computed, skipped)
+        n_clusters, clustering_created = _compute_clustering(
+            adata, params, computed, skipped
+        )
 
     # 5. Diffusion map (requires neighbors)
     if params.compute_diffmap:
@@ -419,6 +434,7 @@ async def compute_embeddings(
         adata,
         data_id,
         params,
+        clustering_created=clustering_created,
         computed=computed,
         skipped=skipped,
         n_clusters=n_clusters,
