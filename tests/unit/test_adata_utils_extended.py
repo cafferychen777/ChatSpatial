@@ -854,9 +854,10 @@ def test_get_raw_data_source_raw_error_and_counts_skip_path(
     )  # non-integer, skip
     adata.X = np.asarray(adata.X, dtype=float)  # integer-valued floats -> valid current
 
-    monkeypatch.setattr(
-        adata.raw, "to_adata", lambda: (_ for _ in ()).throw(RuntimeError("raw bad"))
-    )
+    def broken_raw_matrix(self):
+        raise RuntimeError("raw bad")
+
+    monkeypatch.setattr(type(adata.raw), "X", property(broken_raw_matrix))
     out = au.get_raw_data_source(
         adata, prefer_complete_genes=True, require_integer_counts=True
     )
@@ -1130,3 +1131,34 @@ def test_check_is_integer_counts_memory_does_not_scale_with_matrix():
 
     assert result == (True, False, False)
     assert peak < data.nbytes // 2
+
+
+def test_get_raw_data_source_copies_only_the_raw_matrix():
+    import tracemalloc
+
+    rng = np.random.default_rng(0)
+    n_obs = 1000
+    counts = sparse.csr_matrix(rng.poisson(1.0, (n_obs, 40)).astype(np.float32))
+    adata = ad.AnnData(counts.copy())
+    adata.raw = adata.copy()
+    # Whole-dataset containers far larger than the raw matrix itself.
+    adata.obsp["connectivities"] = sparse.csr_matrix(
+        rng.random((n_obs, n_obs), dtype=np.float32)
+    )
+    adata.obsm["X_pca"] = rng.random((n_obs, 500), dtype=np.float32)
+
+    tracemalloc.start()
+    try:
+        result = au.get_raw_data_source(adata, prefer_complete_genes=True)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert result.source == "raw"
+    assert result.is_integer_counts
+    assert list(result.var_names) == list(adata.raw.var_names)
+    assert (result.X != adata.raw.X).nnz == 0
+    assert result.X is not adata.raw.X
+    assert result.X.data is not adata.raw.X.data
+    raw_bytes = counts.data.nbytes + counts.indices.nbytes + counts.indptr.nbytes
+    assert peak < 3 * raw_bytes
