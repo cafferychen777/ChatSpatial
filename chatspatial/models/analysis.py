@@ -131,6 +131,14 @@ class AnnotationResult(BaseAnalysisResult):
         default=None,
         description="marker_score: marker genes found in the data for each label.",
     )
+    random_seed: Optional[int] = Field(
+        default=None,
+        description=(
+            "Seed of the model's random initialization and training (Tangram, "
+            "scANVI); the same seed replays the same labels."
+        ),
+        exclude_if=lambda value: value is None,
+    )
 
 
 class SpatialStatisticsResult(BaseAnalysisResult):
@@ -264,7 +272,8 @@ class DeconvolutionResult(BaseAnalysisResult):
         default=None,
         description=(
             "Seed of R's random number generator for R backends (RCTD, CARD, "
-            "SPOTlight); the same seed replays the same proportions."
+            "SPOTlight) or of Tangram's initial mapping; the same seed replays "
+            "the same proportions."
         ),
         exclude_if=lambda value: value is None,
     )

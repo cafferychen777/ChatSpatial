@@ -590,6 +590,45 @@ def _rna_count_density(adata: "ad.AnnData") -> Optional[np.ndarray]:
 TANGRAM_RANDOM_SEED = 42
 
 
+# Seed of scvi-tools training (scANVI annotation): the value scvi-tools'
+# own tutorials set with scvi.settings.seed.
+SCVI_RANDOM_SEED = 0
+
+
+@contextmanager
+def _scvi_seed(scvi_module: Any, seed: int):
+    """Train an scvi-tools model under ``scvi.settings.seed = seed``.
+
+    The setter calls lightning's seed_everything, which seeds Python's,
+    numpy's and torch's global generators for the whole server process; their
+    states, the previous setting and PL_GLOBAL_SEED are restored on exit.
+    """
+    import random
+
+    settings = getattr(scvi_module, "settings", None)
+    if settings is None:  # not scvi-tools itself (test doubles)
+        yield
+        return
+    torch = require("torch", feature="scvi-tools seeding")
+    python_state = random.getstate()
+    numpy_state = np.random.get_state()
+    torch_state = torch.random.get_rng_state()
+    previous_seed = getattr(settings, "_seed", None)
+    previous_env = os.environ.get("PL_GLOBAL_SEED")
+    settings.seed = seed
+    try:
+        yield
+    finally:
+        random.setstate(python_state)
+        np.random.set_state(numpy_state)
+        torch.random.set_rng_state(torch_state)
+        settings._seed = previous_seed
+        if previous_env is None:
+            os.environ.pop("PL_GLOBAL_SEED", None)
+        else:
+            os.environ["PL_GLOBAL_SEED"] = previous_env
+
+
 @contextmanager
 def _tangram_rng():
     """Leave numpy's global RNG as it was after a seeded Tangram mapping.
@@ -1164,128 +1203,133 @@ async def _annotate_with_scanvi(
     batch_key = getattr(params, "batch_key", None)
     scanvi_epochs = _scanvi_training_epochs(params)
 
-    # Optional SCVI Pretraining
-    if params.scanvi_use_scvi_pretrain:
-        # Ensure counts layer exists (consistent with direct branch)
+    # scvi-tools draws the initial weights, the train/validation split and
+    # the minibatch order from settings.seed, which is unset by default, so
+    # every run trained a different model. Training runs under a fixed seed;
+    # the process RNG state is restored afterwards.
+    with _scvi_seed(scvi, SCVI_RANDOM_SEED):
+        # Optional SCVI Pretraining
+        if params.scanvi_use_scvi_pretrain:
+            # Ensure counts layer exists (consistent with direct branch)
+            ensure_counts_layer(
+                adata_ref,
+                error_message="scANVI requires raw counts in layers['counts'].",
+            )
+
+            # Setup for SCVI with labels (required for SCANVI conversion)
+            validate_obs_column(
+                adata_ref, cell_type_key, "Cell type column (reference data)"
+            )
+
+            # SCVI needs to know about labels for later SCANVI conversion
+            scvi.model.SCVI.setup_anndata(
+                adata_ref,
+                labels_key=cell_type_key,
+                batch_key=batch_key,
+                layer="counts",
+            )
+
+            # Train SCVI
+            scvi_model = scvi.model.SCVI(
+                adata_ref,
+                n_latent=params.scanvi_n_latent,
+                n_hidden=params.scanvi_n_hidden,
+                n_layers=params.scanvi_n_layers,
+                dropout_rate=params.scanvi_dropout_rate,
+            )
+
+            scvi_model.train(
+                max_epochs=params.scanvi_scvi_epochs,
+                early_stopping=True,
+                check_val_every_n_epoch=params.scanvi_check_val_every_n_epoch,
+            )
+
+            # Convert to SCANVI (no need for setup_anndata, it uses SCVI's setup)
+            model = scvi.model.SCANVI.from_scvi_model(
+                scvi_model, params.scanvi_unlabeled_category
+            )
+
+            # Train SCANVI (fewer epochs needed after pretraining)
+            # Use configurable epochs (default: 20, official recommendation after pretraining)
+            model.train(
+                max_epochs=scanvi_epochs,
+                n_samples_per_label=params.scanvi_n_samples_per_label,
+                early_stopping=True,
+            )
+
+        else:
+            # Direct SCANVI training (existing approach)
+            # Ensure counts layer exists (create from adata.raw if needed)
+            ensure_counts_layer(
+                adata_ref,
+                error_message="scANVI requires raw counts in layers['counts'].",
+            )
+
+            # Setup AnnData for scANVI
+            scvi.model.SCANVI.setup_anndata(
+                adata_ref,
+                labels_key=cell_type_key,
+                unlabeled_category=params.scanvi_unlabeled_category,
+                batch_key=batch_key,
+                layer="counts",
+            )
+
+            # Create scANVI model
+            model = scvi.model.SCANVI(
+                adata_ref,
+                n_hidden=params.scanvi_n_hidden,
+                n_latent=params.scanvi_n_latent,
+                n_layers=params.scanvi_n_layers,
+                dropout_rate=params.scanvi_dropout_rate,
+            )
+
+            model.train(
+                max_epochs=scanvi_epochs,
+                n_samples_per_label=params.scanvi_n_samples_per_label,
+                early_stopping=True,
+                check_val_every_n_epoch=params.scanvi_check_val_every_n_epoch,
+            )
+
+        # Query data preparation
+        adata_subset.obs[cell_type_key] = params.scanvi_unlabeled_category
+
+        # Setup query data (batch handling)
+        if batch_key and batch_key not in adata_subset.obs:
+            adata_subset.obs[batch_key] = "query_batch"
+
+        # Ensure counts layer exists for query data (create from adata.raw if needed)
         ensure_counts_layer(
-            adata_ref,
+            adata_subset,
             error_message="scANVI requires raw counts in layers['counts'].",
         )
 
-        # Setup for SCVI with labels (required for SCANVI conversion)
-        validate_obs_column(
-            adata_ref, cell_type_key, "Cell type column (reference data)"
-        )
-
-        # SCVI needs to know about labels for later SCANVI conversion
-        scvi.model.SCVI.setup_anndata(
-            adata_ref,
-            labels_key=cell_type_key,
-            batch_key=batch_key,
-            layer="counts",
-        )
-
-        # Train SCVI
-        scvi_model = scvi.model.SCVI(
-            adata_ref,
-            n_latent=params.scanvi_n_latent,
-            n_hidden=params.scanvi_n_hidden,
-            n_layers=params.scanvi_n_layers,
-            dropout_rate=params.scanvi_dropout_rate,
-        )
-
-        scvi_model.train(
-            max_epochs=params.scanvi_scvi_epochs,
-            early_stopping=True,
-            check_val_every_n_epoch=params.scanvi_check_val_every_n_epoch,
-        )
-
-        # Convert to SCANVI (no need for setup_anndata, it uses SCVI's setup)
-        model = scvi.model.SCANVI.from_scvi_model(
-            scvi_model, params.scanvi_unlabeled_category
-        )
-
-        # Train SCANVI (fewer epochs needed after pretraining)
-        # Use configurable epochs (default: 20, official recommendation after pretraining)
-        model.train(
-            max_epochs=scanvi_epochs,
-            n_samples_per_label=params.scanvi_n_samples_per_label,
-            early_stopping=True,
-        )
-
-    else:
-        # Direct SCANVI training (existing approach)
-        # Ensure counts layer exists (create from adata.raw if needed)
-        ensure_counts_layer(
-            adata_ref,
-            error_message="scANVI requires raw counts in layers['counts'].",
-        )
-
-        # Setup AnnData for scANVI
         scvi.model.SCANVI.setup_anndata(
-            adata_ref,
+            adata_subset,
             labels_key=cell_type_key,
             unlabeled_category=params.scanvi_unlabeled_category,
             batch_key=batch_key,
             layer="counts",
         )
 
-        # Create scANVI model
-        model = scvi.model.SCANVI(
-            adata_ref,
-            n_hidden=params.scanvi_n_hidden,
-            n_latent=params.scanvi_n_latent,
-            n_layers=params.scanvi_n_layers,
-            dropout_rate=params.scanvi_dropout_rate,
-        )
+        # Transfer model to spatial data with proper parameters
+        spatial_model = scvi.model.SCANVI.load_query_data(adata_subset, model)
 
-        model.train(
-            max_epochs=scanvi_epochs,
-            n_samples_per_label=params.scanvi_n_samples_per_label,
+        # ===== Improved Query Training (NEW) =====
+        spatial_model.train(
+            max_epochs=params.scanvi_query_epochs,  # Default: 100 (was 50)
             early_stopping=True,
+            plan_kwargs=dict(weight_decay=0.0),  # Critical: preserve reference space
             check_val_every_n_epoch=params.scanvi_check_val_every_n_epoch,
         )
 
-    # Query data preparation
-    adata_subset.obs[cell_type_key] = params.scanvi_unlabeled_category
+        # Collect predictions from the model workspace.
+        predictions = spatial_model.predict()
+        adata_subset.obs[cell_type_key] = predictions
+        ensure_categorical(adata_subset, cell_type_key)
 
-    # Setup query data (batch handling)
-    if batch_key and batch_key not in adata_subset.obs:
-        adata_subset.obs[batch_key] = "query_batch"
-
-    # Ensure counts layer exists for query data (create from adata.raw if needed)
-    ensure_counts_layer(
-        adata_subset,
-        error_message="scANVI requires raw counts in layers['counts'].",
-    )
-
-    scvi.model.SCANVI.setup_anndata(
-        adata_subset,
-        labels_key=cell_type_key,
-        unlabeled_category=params.scanvi_unlabeled_category,
-        batch_key=batch_key,
-        layer="counts",
-    )
-
-    # Transfer model to spatial data with proper parameters
-    spatial_model = scvi.model.SCANVI.load_query_data(adata_subset, model)
-
-    # ===== Improved Query Training (NEW) =====
-    spatial_model.train(
-        max_epochs=params.scanvi_query_epochs,  # Default: 100 (was 50)
-        early_stopping=True,
-        plan_kwargs=dict(weight_decay=0.0),  # Critical: preserve reference space
-        check_val_every_n_epoch=params.scanvi_check_val_every_n_epoch,
-    )
-
-    # Collect predictions from the model workspace.
-    predictions = spatial_model.predict()
-    adata_subset.obs[cell_type_key] = predictions
-    ensure_categorical(adata_subset, cell_type_key)
-
-    # Extract results from adata_subset
-    cell_types = list(adata_subset.obs[cell_type_key].cat.categories)
-    counts = adata_subset.obs[cell_type_key].value_counts().to_dict()
+        # Extract results from adata_subset
+        cell_types = list(adata_subset.obs[cell_type_key].cat.categories)
+        counts = adata_subset.obs[cell_type_key].value_counts().to_dict()
 
     # Get per-cell confidence from soft predictions
     per_cell_confidence = np.full(adata_subset.n_obs, np.nan, dtype=float)
@@ -1984,6 +2028,9 @@ def _build_annotation_suffix(
     return method
 
 
+# Fixed seeds of the methods that draw random numbers; reported with results.
+_MODEL_RANDOM_SEEDS = {"tangram": TANGRAM_RANDOM_SEED, "scanvi": SCVI_RANDOM_SEED}
+
 # Methods whose model assigns each observation to exactly one cell type.
 # Tangram is excluded: it maps a reference onto spots as densities, which is
 # well defined for a mixture. mllmcelltype and scType label clusters rather
@@ -2144,6 +2191,7 @@ async def annotate_cell_types(
             "use_gpu": params.tangram_use_gpu,
             "n_epochs": params.n_epochs,
             "learning_rate": params.tangram_learning_rate,
+            "random_seed": TANGRAM_RANDOM_SEED,
         }
     elif params.method == "scanvi":
         parameters_dict = {
@@ -2154,6 +2202,7 @@ async def annotate_cell_types(
             "use_scvi_pretrain": params.scanvi_use_scvi_pretrain,
             "scvi_epochs": params.scanvi_scvi_epochs,
             "scanvi_epochs": _scanvi_training_epochs(params),
+            "random_seed": SCVI_RANDOM_SEED,
             "query_epochs": params.scanvi_query_epochs,
             "n_samples_per_label": params.scanvi_n_samples_per_label,
         }
@@ -2232,6 +2281,7 @@ async def annotate_cell_types(
         group_labels=result.group_labels,
         group_scores=result.group_scores,
         markers_used=result.markers_used,
+        random_seed=_MODEL_RANDOM_SEEDS.get(params.method),
     )
     await ctx.set_adata(data_id, adata)
     return tool_result

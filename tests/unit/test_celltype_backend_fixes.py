@@ -873,6 +873,116 @@ def test_tangram_deconvolution_is_reproducible_across_processes(tmp_path):
     np.testing.assert_array_equal(results[0], results[1])
 
 
+# ---------------------------------------------------------------------------
+# Seeds: scANVI trains under a fixed scvi-tools seed; seeds are reported
+# ---------------------------------------------------------------------------
+
+
+def test_scvi_seed_sets_and_restores_process_random_state():
+    import random
+    from types import SimpleNamespace
+
+    torch = pytest.importorskip("torch")
+    from chatspatial.tools.annotation import SCVI_RANDOM_SEED, _scvi_seed
+
+    class _Settings:
+        _seed = None
+
+        @property
+        def seed(self):
+            return self._seed
+
+        @seed.setter
+        def seed(self, value):  # like scvi's setter: seed_everything(value)
+            random.seed(value)
+            np.random.seed(value)
+            torch.manual_seed(value)
+            self._seed = value
+
+    fake_scvi = SimpleNamespace(settings=_Settings())
+    np.random.seed(123)
+    expected_next = np.random.get_state()[1].copy()
+    inside = []
+    for _ in range(2):
+        with _scvi_seed(fake_scvi, SCVI_RANDOM_SEED):
+            assert fake_scvi.settings.seed == SCVI_RANDOM_SEED
+            inside.append((np.random.rand(), torch.rand(1).item(), random.random()))
+    assert inside[0] == inside[1]  # the seeded draws replay
+    assert fake_scvi.settings.seed is None
+    np.testing.assert_array_equal(np.random.get_state()[1], expected_next)
+
+
+def test_scanvi_training_epochs_honor_explicit_n_epochs():
+    from chatspatial.models.data import AnnotationParameters
+    from chatspatial.tools.annotation import _scanvi_training_epochs
+    from chatspatial.utils.exceptions import ParameterError
+
+    base = {"method": "scanvi", "reference_data_id": "ref", "cell_type_key": "ct"}
+    assert _scanvi_training_epochs(AnnotationParameters(**base)) == 20
+    assert _scanvi_training_epochs(AnnotationParameters(**base, n_epochs=50)) == 50
+    assert (
+        _scanvi_training_epochs(AnnotationParameters(**base, scanvi_scanvi_epochs=30))
+        == 30
+    )
+    with pytest.raises(ParameterError, match="both set"):
+        _scanvi_training_epochs(
+            AnnotationParameters(**base, n_epochs=50, scanvi_scanvi_epochs=30)
+        )
+
+
+@pytest.mark.asyncio
+async def test_annotation_reports_the_tangram_seed(monkeypatch):
+    import chatspatial.utils.results_export as results_export
+    from chatspatial.models.data import AnnotationParameters
+    from chatspatial.tools import annotation as ann
+
+    monkeypatch.setattr(
+        results_export, "export_analysis_result", lambda *_a, **_k: None
+    )
+
+    async def _fake_tangram(adata, params, ctx, output_key, confidence_key, ref, **_):
+        adata.obs[output_key] = "A"
+        return ann.AnnotationMethodOutput(["A"], {"A": adata.n_obs}, {})
+
+    monkeypatch.setattr(ann, "_annotate_with_tangram", _fake_tangram)
+    spatial, reference = _counts_pair()
+    reference.obs["ct"] = ["A"] * 45 + ["B"] * 45
+    ctx = _DatasetCtx({"q": spatial, "ref": reference})
+    params = AnnotationParameters(
+        method="tangram", reference_data_id="ref", cell_type_key="ct"
+    )
+
+    result = await ann.annotate_cell_types("q", ctx, params)
+
+    assert result.random_seed == ann.TANGRAM_RANDOM_SEED
+    metadata = ctx.datasets["q"].uns["annotation_tangram_ref_metadata"]
+    assert metadata["parameters"]["random_seed"] == ann.TANGRAM_RANDOM_SEED
+
+
+@pytest.mark.asyncio
+async def test_deconvolution_reports_the_tangram_seed(monkeypatch):
+    import chatspatial.tools.deconvolution as deconv
+    from chatspatial.tools.annotation import TANGRAM_RANDOM_SEED
+
+    monkeypatch.setattr(deconv, "export_analysis_result", lambda *_a, **_k: None)
+
+    class _Ctx(RecordingCtx):
+        async def set_adata(self, _data_id, _adata):
+            return None
+
+    adata, _reference = _counts_pair()
+    proportions = pd.DataFrame(0.5, index=adata.obs_names, columns=["A", "B"])
+    result = await deconv._store_results(
+        adata, proportions, {"random_seed": TANGRAM_RANDOM_SEED}, "tangram", "d", _Ctx()
+    )
+
+    assert result.random_seed == TANGRAM_RANDOM_SEED
+    assert (
+        adata.uns["deconvolution_tangram_metadata"]["parameters"]["random_seed"]
+        == TANGRAM_RANDOM_SEED
+    )
+
+
 @pytest.mark.asyncio
 async def test_mllmcelltype_single_mode_applies_cluster_cache_and_verbosity(
     monkeypatch,
@@ -931,21 +1041,3 @@ async def test_mllmcelltype_single_mode_applies_cluster_cache_and_verbosity(
     )
     await ann._annotate_with_mllmcelltype(adata, consensus, RecordingCtx(), "out", "c")
     assert calls["consensus"]["clusters_to_analyze"] == ["Cluster_2"]
-
-
-def test_scanvi_training_epochs_honor_explicit_n_epochs():
-    from chatspatial.models.data import AnnotationParameters
-    from chatspatial.tools.annotation import _scanvi_training_epochs
-    from chatspatial.utils.exceptions import ParameterError
-
-    base = {"method": "scanvi", "reference_data_id": "ref", "cell_type_key": "ct"}
-    assert _scanvi_training_epochs(AnnotationParameters(**base)) == 20
-    assert _scanvi_training_epochs(AnnotationParameters(**base, n_epochs=50)) == 50
-    assert (
-        _scanvi_training_epochs(AnnotationParameters(**base, scanvi_scanvi_epochs=30))
-        == 30
-    )
-    with pytest.raises(ParameterError, match="both set"):
-        _scanvi_training_epochs(
-            AnnotationParameters(**base, n_epochs=50, scanvi_scanvi_epochs=30)
-        )

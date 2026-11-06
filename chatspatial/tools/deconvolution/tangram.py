@@ -153,6 +153,7 @@ def deconvolve(
             mode=mode,
             density_prior=density_prior,
             n_training_genes=len(training_genes),
+            random_seed=TANGRAM_RANDOM_SEED,
         )
 
         # Memory cleanup
