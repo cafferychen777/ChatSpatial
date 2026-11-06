@@ -2217,3 +2217,27 @@ async def test_cellrank_stays_quiet_when_terminal_states_exist(
     )
 
     assert not [w for w in ctx.warnings if "terminal states" in w]
+
+
+def test_velocity_counts_copy_is_single_and_leaves_sources_untouched():
+    import anndata as ad
+    import scipy.sparse as sp
+
+    rng = np.random.default_rng(0)
+    counts = sp.csr_matrix(rng.poisson(2, (50, 8)).astype(np.float32))
+    adata = ad.AnnData(X=rng.standard_normal((50, 8)).astype(np.float32))
+    adata.layers["counts"] = counts.copy()
+    adata.layers["spliced"] = counts.copy()
+    adata.layers["unspliced"] = counts.copy()
+    adata.raw = ad.AnnData(X=counts.copy())
+    raw_before = adata.raw.X.copy()
+
+    source = vel._use_counts_as_velocity_x(adata)
+
+    assert source == "counts_layer"
+    assert (adata.X != adata.layers["counts"]).nnz == 0
+    # One independent copy: scVelo normalizes X in place afterwards.
+    assert adata.X.data is not adata.layers["counts"].data
+    adata.X.data *= 2
+    assert (adata.layers["counts"] != counts).nnz == 0
+    assert (adata.raw.X != raw_before).nnz == 0
