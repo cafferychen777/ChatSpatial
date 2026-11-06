@@ -145,3 +145,27 @@ async def test_tangram_deconvolution_refuses_constrained_mode():
     )
     with pytest.raises(ParameterError, match="constrained"):
         tangram_backend.deconvolve(data, mode="constrained", n_epochs=5)
+
+
+# ---------------------------------------------------------------------------
+# CARD: an unknown card_sample_key is an error, not a silent single sample
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_card_rejects_unknown_sample_key(monkeypatch):
+    from chatspatial.tools.deconvolution import card as card_backend
+    from chatspatial.utils.exceptions import ParameterError
+
+    def _r_reached(*_args, **_kwargs):
+        raise AssertionError("CARD reached R with an unknown sample key")
+
+    monkeypatch.setattr(card_backend, "validate_r_environment", _r_reached)
+    spatial, reference = _counts_pair()
+    reference.obs["ct"] = ["A"] * 45 + ["B"] * 45
+    data = await prepare_deconvolution(
+        spatial, reference, "ct", RecordingCtx(), min_common_genes=5
+    )
+
+    with pytest.raises(ParameterError, match="card_sample_key 'donor'"):
+        card_backend.deconvolve(data, sample_key="donor")
