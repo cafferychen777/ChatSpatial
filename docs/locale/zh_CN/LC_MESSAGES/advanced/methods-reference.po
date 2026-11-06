@@ -250,12 +250,10 @@ msgid "`filter_mito_pct`"
 msgstr ""
 
 #: ../../advanced/methods-reference.md:0
-msgid "20.0"
-msgstr ""
-
-#: ../../advanced/methods-reference.md:0
-msgid "Max mitochondrial %"
-msgstr "线粒体比例上限（%）"
+msgid ""
+"Max mitochondrial %; None computes and reports the percentage without "
+"removing spots"
+msgstr "线粒体比例上限（%）；None 时计算并报告该比例，但不移除任何 spot"
 
 #: ../../advanced/methods-reference.md:0
 msgid "`scale`"
