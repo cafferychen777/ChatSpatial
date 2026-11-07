@@ -12,7 +12,6 @@ import os
 import ssl
 import time
 from collections import OrderedDict
-from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 from urllib.request import Request, urlopen
@@ -65,6 +64,10 @@ from ..utils.exceptions import (
     ProcessingError,
 )
 from ..utils.path_utils import atomic_output_path
+from .model_seeds import SCVI_RANDOM_SEED, TANGRAM_RANDOM_SEED
+from .model_seeds import fix_tangram_gene_order as _fix_tangram_gene_order
+from .model_seeds import scvi_seed
+from .model_seeds import tangram_rng as _tangram_rng
 
 logger = logging.getLogger(__name__)
 
@@ -585,75 +588,9 @@ def _rna_count_density(adata: "ad.AnnData") -> Optional[np.ndarray]:
     return totals / grand_total
 
 
-# Seed of Tangram's random initial mapping. tangram-sc ignores a falsy
-# random_state, so 0 cannot be used.
-TANGRAM_RANDOM_SEED = 42
-
-
-# Seed of scvi-tools training (scANVI annotation): the value scvi-tools'
-# own tutorials set with scvi.settings.seed.
-SCVI_RANDOM_SEED = 0
-
-
-@contextmanager
-def _scvi_seed(scvi_module: Any, seed: int):
-    """Train an scvi-tools model under ``scvi.settings.seed = seed``.
-
-    The setter calls lightning's seed_everything, which seeds Python's,
-    numpy's and torch's global generators for the whole server process; their
-    states, the previous setting and PL_GLOBAL_SEED are restored on exit.
-    """
-    import random
-
-    settings = getattr(scvi_module, "settings", None)
-    if settings is None:  # not scvi-tools itself (test doubles)
-        yield
-        return
-    torch = require("torch", feature="scvi-tools seeding")
-    python_state = random.getstate()
-    numpy_state = np.random.get_state()
-    torch_state = torch.random.get_rng_state()
-    previous_seed = getattr(settings, "_seed", None)
-    previous_env = os.environ.get("PL_GLOBAL_SEED")
-    settings.seed = seed
-    try:
-        yield
-    finally:
-        random.setstate(python_state)
-        np.random.set_state(numpy_state)
-        torch.random.set_rng_state(torch_state)
-        settings._seed = previous_seed
-        if previous_env is None:
-            os.environ.pop("PL_GLOBAL_SEED", None)
-        else:
-            os.environ["PL_GLOBAL_SEED"] = previous_env
-
-
-@contextmanager
-def _tangram_rng():
-    """Leave numpy's global RNG as it was after a seeded Tangram mapping.
-
-    tangram-sc seeds the initial mapping with np.random.seed(random_state),
-    which would otherwise reset the generator for the whole server process.
-    """
-    state = np.random.get_state()
-    try:
-        yield
-    finally:
-        np.random.set_state(state)
-
-
-def _fix_tangram_gene_order(*adatas: "ad.AnnData") -> None:
-    """Sort the gene lists pp_adatas stores, which it builds from sets.
-
-    Set order follows Python's per-process string hashing, so without this
-    the training genes, and with them the float sums of the mapping, change
-    from one server process to the next.
-    """
-    for adata in adatas:
-        for key in ("training_genes", "overlap_genes"):
-            if key in adata.uns:
-                adata.uns[key] = sorted(adata.uns[key])
+def _scvi_seed(scvi_module: Any, seed: int = SCVI_RANDOM_SEED):
+    """scvi_seed for an scvi module obtained through validate_scvi_tools."""
+    return scvi_seed(scvi_module, seed)
 
 
 def _resolve_tangram_training_genes(
@@ -1752,26 +1689,31 @@ async def _annotate_with_cellassign(
     # Setup CellAssign on subset data only
     CellAssign.setup_anndata(adata_subset, size_factor_key="size_factors")
 
-    # Train CellAssign model
-    try:
-        model = CellAssign(
-            adata_subset, marker_gene_matrix, n_hidden=params.cellassign_n_hidden
+    # Train CellAssign model. Initial weights and minibatch order come from
+    # scvi-tools' seed, so training runs under a fixed one.
+    without_n_hidden = False
+    with _scvi_seed(scvi, SCVI_RANDOM_SEED):
+        try:
+            model = CellAssign(
+                adata_subset, marker_gene_matrix, n_hidden=params.cellassign_n_hidden
+            )
+        except TypeError as exc:
+            if "n_hidden" not in str(exc):
+                raise
+            without_n_hidden = True
+            model = CellAssign(adata_subset, marker_gene_matrix)
+
+        model.train(
+            max_epochs=params.cellassign_max_iter, lr=params.cellassign_learning_rate
         )
-    except TypeError as exc:
-        if "n_hidden" not in str(exc):
-            raise
+
+        # Get predictions
+        predictions = model.predict()
+    if without_n_hidden:
         await ctx.warning(
             "Installed scvi-tools CellAssign does not accept n_hidden; "
             "using its default architecture."
         )
-        model = CellAssign(adata_subset, marker_gene_matrix)
-
-    model.train(
-        max_epochs=params.cellassign_max_iter, lr=params.cellassign_learning_rate
-    )
-
-    # Get predictions
-    predictions = model.predict()
 
     # Handle different prediction formats (key provided by caller)
     per_cell_confidence = np.full(adata.n_obs, np.nan, dtype=float)
@@ -2029,7 +1971,11 @@ def _build_annotation_suffix(
 
 
 # Fixed seeds of the methods that draw random numbers; reported with results.
-_MODEL_RANDOM_SEEDS = {"tangram": TANGRAM_RANDOM_SEED, "scanvi": SCVI_RANDOM_SEED}
+_MODEL_RANDOM_SEEDS = {
+    "tangram": TANGRAM_RANDOM_SEED,
+    "scanvi": SCVI_RANDOM_SEED,
+    "cellassign": SCVI_RANDOM_SEED,
+}
 
 # Methods whose model assigns each observation to exactly one cell type.
 # Tangram is excluded: it maps a reference onto spots as densities, which is
@@ -2205,6 +2151,13 @@ async def annotate_cell_types(
             "random_seed": SCVI_RANDOM_SEED,
             "query_epochs": params.scanvi_query_epochs,
             "n_samples_per_label": params.scanvi_n_samples_per_label,
+        }
+    elif params.method == "cellassign":
+        parameters_dict = {
+            "n_hidden": params.cellassign_n_hidden,
+            "learning_rate": params.cellassign_learning_rate,
+            "max_iter": params.cellassign_max_iter,
+            "random_seed": SCVI_RANDOM_SEED,
         }
     elif params.method == "mllmcelltype":
         parameters_dict = {

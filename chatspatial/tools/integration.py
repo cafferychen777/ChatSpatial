@@ -38,6 +38,7 @@ from ..utils.adata_utils import (
     validate_adata_basics,
 )
 from ..utils.results_export import export_analysis_result
+from .model_seeds import SCVI_RANDOM_SEED, scvi_seed
 
 logger = logging.getLogger(__name__)
 
@@ -379,7 +380,11 @@ def _run_scvi_integration(
         combined,
         method="scvi",
         batch_key=batch_key,
-        parameters={"batch_key": batch_key, **settings},
+        parameters={
+            "batch_key": batch_key,
+            **settings,
+            "random_seed": SCVI_RANDOM_SEED,
+        },
         results_keys={"obsm": ["X_scvi"]},
     )
     return combined
@@ -1082,39 +1087,42 @@ def integrate_with_scvi(
                     "which work with normalized data"
                 ) from None
 
-    # Setup AnnData for scVI
-    scvi.model.SCVI.setup_anndata(
-        combined,
-        batch_key=batch_key,
-        layer=layer_for_scvi,
-    )
+    # Weights, minibatches and the validation split come from scvi-tools'
+    # seed, so training runs under a fixed one.
+    with scvi_seed(scvi):
+        # Setup AnnData for scVI
+        scvi.model.SCVI.setup_anndata(
+            combined,
+            batch_key=batch_key,
+            layer=layer_for_scvi,
+        )
 
-    # Initialize scVI model
-    model = scvi.model.SCVI(
-        combined,
-        n_hidden=n_hidden,
-        n_latent=n_latent,
-        n_layers=n_layers,
-        dropout_rate=dropout_rate,
-        gene_likelihood=gene_likelihood,
-    )
+        # Initialize scVI model
+        model = scvi.model.SCVI(
+            combined,
+            n_hidden=n_hidden,
+            n_latent=n_latent,
+            n_layers=n_layers,
+            dropout_rate=dropout_rate,
+            gene_likelihood=gene_likelihood,
+        )
 
-    # Auto-determine epochs based on dataset size if not specified
-    if n_epochs is None:
-        n_cells = combined.n_obs
-        if n_cells < 1000:
-            n_epochs = 400
-        elif n_cells < 10000:
-            n_epochs = 200
-        else:
-            n_epochs = 100
+        # Auto-determine epochs based on dataset size if not specified
+        if n_epochs is None:
+            n_cells = combined.n_obs
+            if n_cells < 1000:
+                n_epochs = 400
+            elif n_cells < 10000:
+                n_epochs = 200
+            else:
+                n_epochs = 100
 
-    # Train model
-    accelerator = get_accelerator(prefer_gpu=use_gpu)
-    model.train(max_epochs=n_epochs, early_stopping=True, accelerator=accelerator)
+        # Train model
+        accelerator = get_accelerator(prefer_gpu=use_gpu)
+        model.train(max_epochs=n_epochs, early_stopping=True, accelerator=accelerator)
 
-    # Get latent representation
-    combined.obsm["X_scvi"] = model.get_latent_representation()
+        # Get latent representation
+        combined.obsm["X_scvi"] = model.get_latent_representation()
 
     # Compute neighbors using scVI embedding
     sc.pp.neighbors(combined, use_rep="X_scvi")
@@ -1232,6 +1240,11 @@ async def integrate_samples(
         batch_key=params.batch_key,
         embedding_key=embedding_keys[0] if embedding_keys else None,
         n_genes=int(combined_adata.n_vars),
+        random_seed=(
+            SCVI_RANDOM_SEED
+            if params.batch_correction and params.method == "scvi"
+            else None
+        ),
     )
     await ctx.add_dataset(
         combined_adata,

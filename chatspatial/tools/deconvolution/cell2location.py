@@ -23,6 +23,7 @@ from ...utils.device_utils import get_accelerator, get_device
 from ...utils.exceptions import ChatSpatialError, ProcessingError
 from ...utils.image_utils import non_interactive_plotting, serialized_figure_scope
 from ...utils.mcp_utils import suppress_output
+from ..model_seeds import SCVI_RANDOM_SEED, scvi_seed
 from .base import (
     PreparedDeconvolutionData,
     check_model_convergence,
@@ -175,89 +176,94 @@ def deconvolve(
             )
             ref = ref[~ref.obs[cell_type_key].isna()].copy()
 
-        # ===== Stage 1: Train Reference Model =====
-        regression_model.setup_anndata(
-            adata=ref,
-            labels_key=cell_type_key,
-            batch_key=batch_key,
-            categorical_covariate_keys=categorical_covariate_keys,
-        )
-
-        ref_model = regression_model(ref)
-        with suppress_output():
-            train_kwargs = _build_train_kwargs(
-                epochs=ref_model_epochs,
-                lr=ref_model_lr,
-                train_size=ref_model_train_size,
-                accelerator=accelerator,
-                early_stopping=early_stopping,
-                early_stopping_patience=early_stopping_patience,
-                early_stopping_threshold=early_stopping_threshold,
-                validation_size=validation_size,
-                # RegressionModel has no train_aggressive(); the flag applies to
-                # the spatial mapping model only.
-                use_aggressive=False,
-                batch_size=_REFERENCE_BATCH_SIZE,
+        # Weights, minibatches, splits and the posterior samples come from
+        # scvi-tools' seed (pyro samples from torch's generator).
+        with scvi_seed():
+            # ===== Stage 1: Train Reference Model =====
+            regression_model.setup_anndata(
+                adata=ref,
+                labels_key=cell_type_key,
+                batch_key=batch_key,
+                categorical_covariate_keys=categorical_covariate_keys,
             )
-            ref_model.train(**train_kwargs)
 
-        # Check convergence
-        ctx_warnings: list[str] = []
-        converged, warning_msg = check_model_convergence(ref_model, "ReferenceModel")
-        if not converged and warning_msg:
-            warnings.warn(warning_msg, UserWarning, stacklevel=2)
-            ctx_warnings.append(warning_msg)
+            ref_model = regression_model(ref)
+            with suppress_output():
+                train_kwargs = _build_train_kwargs(
+                    epochs=ref_model_epochs,
+                    lr=ref_model_lr,
+                    train_size=ref_model_train_size,
+                    accelerator=accelerator,
+                    early_stopping=early_stopping,
+                    early_stopping_patience=early_stopping_patience,
+                    early_stopping_threshold=early_stopping_threshold,
+                    validation_size=validation_size,
+                    # RegressionModel has no train_aggressive(); the flag applies to
+                    # the spatial mapping model only.
+                    use_aggressive=False,
+                    batch_size=_REFERENCE_BATCH_SIZE,
+                )
+                ref_model.train(**train_kwargs)
 
-        # Export reference signatures
-        ref = ref_model.export_posterior(
-            ref, sample_kwargs={"num_samples": 1000, "batch_size": 2500}
-        )
-        ref_signatures = _extract_reference_signatures(ref)
-
-        # ===== Stage 2: Train Cell2location Model =====
-        cell2location_model.setup_anndata(
-            adata=sp,
-            batch_key=batch_key,
-            categorical_covariate_keys=categorical_covariate_keys,
-        )
-
-        cell2loc_model = cell2location_model(
-            sp,
-            cell_state_df=ref_signatures,
-            N_cells_per_location=n_cells_per_spot,
-            detection_alpha=detection_alpha,
-        )
-
-        with suppress_output():
-            train_kwargs = _build_train_kwargs(
-                epochs=n_epochs,
-                lr=cell2location_lr,
-                train_size=cell2location_train_size,
-                accelerator=accelerator,
-                early_stopping=early_stopping,
-                early_stopping_patience=early_stopping_patience,
-                early_stopping_threshold=early_stopping_threshold,
-                validation_size=validation_size,
-                use_aggressive=use_aggressive_training,
-                batch_size=_SPATIAL_BATCH_SIZE,
+            # Check convergence
+            ctx_warnings: list[str] = []
+            converged, warning_msg = check_model_convergence(
+                ref_model, "ReferenceModel"
             )
-            if use_aggressive_training:
-                cell2loc_model.train_aggressive(**train_kwargs)
-            else:
-                cell2loc_model.train(**train_kwargs)
+            if not converged and warning_msg:
+                warnings.warn(warning_msg, UserWarning, stacklevel=2)
+                ctx_warnings.append(warning_msg)
 
-        # Check convergence
-        converged, warning_msg = check_model_convergence(
-            cell2loc_model, "Cell2location"
-        )
-        if not converged and warning_msg:
-            warnings.warn(warning_msg, UserWarning, stacklevel=2)
-            ctx_warnings.append(warning_msg)
+            # Export reference signatures
+            ref = ref_model.export_posterior(
+                ref, sample_kwargs={"num_samples": 1000, "batch_size": 2500}
+            )
+            ref_signatures = _extract_reference_signatures(ref)
 
-        # Export results; the tutorial samples all locations in one batch.
-        sp = cell2loc_model.export_posterior(
-            sp, sample_kwargs={"num_samples": 1000, "batch_size": sp.n_obs}
-        )
+            # ===== Stage 2: Train Cell2location Model =====
+            cell2location_model.setup_anndata(
+                adata=sp,
+                batch_key=batch_key,
+                categorical_covariate_keys=categorical_covariate_keys,
+            )
+
+            cell2loc_model = cell2location_model(
+                sp,
+                cell_state_df=ref_signatures,
+                N_cells_per_location=n_cells_per_spot,
+                detection_alpha=detection_alpha,
+            )
+
+            with suppress_output():
+                train_kwargs = _build_train_kwargs(
+                    epochs=n_epochs,
+                    lr=cell2location_lr,
+                    train_size=cell2location_train_size,
+                    accelerator=accelerator,
+                    early_stopping=early_stopping,
+                    early_stopping_patience=early_stopping_patience,
+                    early_stopping_threshold=early_stopping_threshold,
+                    validation_size=validation_size,
+                    use_aggressive=use_aggressive_training,
+                    batch_size=_SPATIAL_BATCH_SIZE,
+                )
+                if use_aggressive_training:
+                    cell2loc_model.train_aggressive(**train_kwargs)
+                else:
+                    cell2loc_model.train(**train_kwargs)
+
+            # Check convergence
+            converged, warning_msg = check_model_convergence(
+                cell2loc_model, "Cell2location"
+            )
+            if not converged and warning_msg:
+                warnings.warn(warning_msg, UserWarning, stacklevel=2)
+                ctx_warnings.append(warning_msg)
+
+            # Export results; the tutorial samples all locations in one batch.
+            sp = cell2loc_model.export_posterior(
+                sp, sample_kwargs={"num_samples": 1000, "batch_size": sp.n_obs}
+            )
 
         # Extract cell abundance and normalize to proportions
         cell_abundance = _extract_cell_abundance(sp, ref_signatures.columns)
@@ -278,6 +284,7 @@ def deconvolve(
             n_epochs=n_epochs,
             n_cells_per_spot=n_cells_per_spot,
             detection_alpha=detection_alpha,
+            random_seed=SCVI_RANDOM_SEED,
         )
 
         # Add model performance metrics

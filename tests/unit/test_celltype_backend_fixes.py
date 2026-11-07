@@ -1041,3 +1041,117 @@ async def test_mllmcelltype_single_mode_applies_cluster_cache_and_verbosity(
     )
     await ann._annotate_with_mllmcelltype(adata, consensus, RecordingCtx(), "out", "c")
     assert calls["consensus"]["clusters_to_analyze"] == ["Cluster_2"]
+
+
+# ---------------------------------------------------------------------------
+# Every scvi-tools model trains under the fixed seed and reports it
+# ---------------------------------------------------------------------------
+
+
+class _SeedRecordingSettings:
+    def __init__(self):
+        self._seed = None
+
+    @property
+    def seed(self):
+        return self._seed
+
+    @seed.setter
+    def seed(self, value):
+        self._seed = value
+
+
+def _install_fake_scvi(monkeypatch):
+    import sys
+    from types import ModuleType
+
+    fake = ModuleType("scvi")
+    fake.settings = _SeedRecordingSettings()
+    monkeypatch.setitem(sys.modules, "scvi", fake)
+    return fake
+
+
+@pytest.mark.asyncio
+async def test_stereoscope_trains_under_the_scvi_seed(monkeypatch):
+    import sys
+    from types import ModuleType
+
+    from chatspatial.tools.deconvolution import stereoscope
+    from chatspatial.tools.model_seeds import SCVI_RANDOM_SEED
+
+    fake = _install_fake_scvi(monkeypatch)
+    seen = []
+
+    class _RNA:
+        @staticmethod
+        def setup_anndata(*_a, **_k):
+            return None
+
+        def __init__(self, _ref):
+            return None
+
+        def train(self, **_k):
+            seen.append(fake.settings.seed)
+
+    class _Spatial(_RNA):
+        @classmethod
+        def from_rna_model(cls, spatial, _rna):
+            inst = cls(None)
+            inst._n = spatial.n_obs
+            return inst
+
+        def get_proportions(self):
+            return np.tile([0.5, 0.5], (self._n, 1))
+
+    external = ModuleType("scvi.external")
+    external.RNAStereoscope, external.SpatialStereoscope = _RNA, _Spatial
+    monkeypatch.setitem(sys.modules, "scvi.external", external)
+    monkeypatch.setattr(stereoscope, "require_module", lambda *_a, **_k: external)
+    spatial, reference = _counts_pair()
+    reference.obs["ct"] = ["A"] * 45 + ["B"] * 45
+    data = await prepare_deconvolution(
+        spatial, reference, "ct", RecordingCtx(), min_common_genes=5
+    )
+
+    _proportions, stats = stereoscope.deconvolve(data, n_epochs=4)
+
+    assert seen == [SCVI_RANDOM_SEED, SCVI_RANDOM_SEED]
+    assert fake.settings.seed is None
+    assert stats["random_seed"] == SCVI_RANDOM_SEED
+
+
+def test_scvi_integration_trains_under_the_scvi_seed(monkeypatch):
+    from types import SimpleNamespace
+
+    from chatspatial.tools import integration
+    from chatspatial.tools.model_seeds import SCVI_RANDOM_SEED
+
+    fake = _install_fake_scvi(monkeypatch)
+    seen = []
+
+    class _SCVI:
+        @staticmethod
+        def setup_anndata(*_a, **_k):
+            return None
+
+        def __init__(self, adata, **_k):
+            self._n = adata.n_obs
+
+        def train(self, **_k):
+            seen.append(fake.settings.seed)
+
+        def get_latent_representation(self):
+            return np.random.default_rng(0).normal(size=(self._n, 3))
+
+    fake.model = SimpleNamespace(SCVI=_SCVI)
+    monkeypatch.setattr(integration, "require", lambda *_a, **_k: fake)
+    first, second = _integration_sample("a", 0), _integration_sample("b", 1)
+    combined = ad.concat([first, second], label="batch", keys=["a", "b"])
+    combined.layers["counts"] = ad.concat(
+        [first.raw.to_adata(), second.raw.to_adata()]
+    ).X
+
+    integration.integrate_with_scvi(combined, batch_key="batch", n_epochs=2)
+
+    assert seen == [SCVI_RANDOM_SEED]
+    assert fake.settings.seed is None

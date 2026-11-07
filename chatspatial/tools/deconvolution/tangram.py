@@ -13,7 +13,9 @@ import pandas as pd
 from ...utils.dependency_manager import require
 from ...utils.device_utils import get_device
 from ...utils.exceptions import ChatSpatialError, ParameterError, ProcessingError
-from ..annotation import TANGRAM_RANDOM_SEED, _fix_tangram_gene_order, _tangram_rng
+from ..model_seeds import TANGRAM_RANDOM_SEED
+from ..model_seeds import fix_tangram_gene_order as _fix_tangram_gene_order
+from ..model_seeds import tangram_rng as _tangram_rng
 from .base import PreparedDeconvolutionData, create_deconvolution_stats
 
 # Tangram's "constrained" mode needs a target cell count per spot, which is
