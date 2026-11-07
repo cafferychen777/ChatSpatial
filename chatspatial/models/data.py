@@ -1460,6 +1460,14 @@ class DeconvolutionParameters(StrictParameters):
         default=10.0,
         description="L1 regularization for sparsity. DestVI only.",
     )
+    destvi_deterministic: bool = Field(
+        default=False,
+        description=(
+            "Train with torch deterministic algorithms so repeated runs give "
+            "identical proportions; seeded runs otherwise differ slightly "
+            "between runs (multithreaded CPU reductions). DestVI only."
+        ),
+    )
 
     # Stereoscope parameters
     stereoscope_n_epochs: int = Field(150000, gt=0)

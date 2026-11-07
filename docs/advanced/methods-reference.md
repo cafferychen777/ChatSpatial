@@ -337,6 +337,17 @@ number to choose the strength explicitly (`0` disables smoothing).
 embedding dimension. Results report the backend version, resolved regularization,
 selected gene count, and solver convergence.
 
+**Reproducibility of the trained models**: Tangram (seed 42) and every
+scvi-tools model (cell2location, Stereoscope, DestVI, scANVI, CellAssign, scVI
+integration and normalization, VELOVI; seed 0) train under a fixed seed,
+reported as `random_seed` in the result and the analysis metadata, so repeated
+runs return identical results. Two residual exceptions come from multithreaded
+CPU reductions: Stereoscope proportions can differ at the 1e-8 level, and DestVI
+proportions differ slightly more (in a short test 85-88% of spots kept their
+dominant type). Set `destvi_deterministic=True` to train DestVI with torch
+deterministic algorithms, which made repeated runs identical without a
+measurable slowdown in that test.
+
 **RCTD backend options**:
 
 | Parameter | Default | Description |

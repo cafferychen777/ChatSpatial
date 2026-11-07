@@ -1155,3 +1155,29 @@ def test_scvi_integration_trains_under_the_scvi_seed(monkeypatch):
 
     assert seen == [SCVI_RANDOM_SEED]
     assert fake.settings.seed is None
+
+
+def test_destvi_deterministic_option_is_scoped_and_wired():
+    torch = pytest.importorskip("torch")
+    from chatspatial.models.data import DeconvolutionParameters
+    from chatspatial.tools.deconvolution import METHOD_REGISTRY
+    from chatspatial.tools.deconvolution.destvi import _deterministic_torch
+
+    before = torch.are_deterministic_algorithms_enabled()
+    with _deterministic_torch(torch, True):
+        assert torch.are_deterministic_algorithms_enabled()
+    assert torch.are_deterministic_algorithms_enabled() == before
+    with _deterministic_torch(torch, False):
+        assert torch.are_deterministic_algorithms_enabled() == before
+
+    params = DeconvolutionParameters(
+        method="destvi", cell_type_key="ct", destvi_deterministic=True
+    )
+    kwargs = METHOD_REGISTRY["destvi"].extract_kwargs(params)
+    assert kwargs["deterministic"] is True
+    assert (
+        METHOD_REGISTRY["destvi"].extract_kwargs(
+            DeconvolutionParameters(method="destvi", cell_type_key="ct")
+        )["deterministic"]
+        is False
+    )

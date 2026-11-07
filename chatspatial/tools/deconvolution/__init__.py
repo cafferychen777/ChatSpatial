@@ -128,6 +128,7 @@ METHOD_REGISTRY: dict[str, MethodConfig] = {
             ("destvi_train_size", "train_size"),
             ("destvi_vamp_prior_p", "vamp_prior_p"),
             ("destvi_l1_reg", "l1_reg"),
+            ("destvi_deterministic", "deterministic"),
         ),
     ),
     "stereoscope": MethodConfig(
