@@ -132,10 +132,6 @@ def plot_view(adata: ad.AnnData) -> ad.AnnData:
 
     view = shallow_copy_adata(adata)
     view.uns = _copy_mapping_containers(dict(adata.uns))
-    for key in adata.obsp:
-        view.obsp[key] = adata.obsp[key]
-    for key in adata.varp:
-        view.varp[key] = adata.varp[key]
     return view
 
 

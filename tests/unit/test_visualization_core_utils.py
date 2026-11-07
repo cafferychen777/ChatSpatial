@@ -462,3 +462,22 @@ def test_plot_spatial_feature_colors_each_category_and_missing_value():
     grey = to_rgba((0.8, 0.8, 0.8), alpha=1.0)
     expected = [palette[1], grey, palette[0], palette[1], palette[2], grey]
     np.testing.assert_allclose(faces, [to_rgba(c, alpha=1.0) for c in expected])
+
+
+def test_plot_view_shares_pairwise_graphs_and_owns_annotations():
+    import anndata as ad
+    from scipy import sparse
+
+    adata = ad.AnnData(np.ones((5, 3), dtype=np.float32))
+    adata.obsp["connectivities"] = sparse.eye(5, format="csr")
+    adata.varp["gene_graph"] = sparse.eye(3, format="csr")
+    adata.uns["paga"] = {"groups": "cluster", "nested": {"a": 1}}
+
+    view = viz_core.plot_view(adata)
+
+    assert view.obsp["connectivities"] is adata.obsp["connectivities"]
+    assert view.varp["gene_graph"] is adata.varp["gene_graph"]
+    view.obsp["plot_only"] = sparse.eye(5, format="csr")
+    view.uns["paga"]["nested"]["a"] = 2
+    assert "plot_only" not in adata.obsp
+    assert adata.uns["paga"]["nested"]["a"] == 1
