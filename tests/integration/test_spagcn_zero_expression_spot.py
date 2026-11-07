@@ -1,9 +1,10 @@
 """SpaGCN keeps spots that have no expression in the genes it receives.
 
-identify_spatial_domains passes SpaGCN the highly variable genes. After UMI
-downsampling, a spot can have counts only outside that gene set, so its row is
-all zero. SpaGCN builds its spatial graph from every spot, and the domain labels
-must still cover every spot. This test trains SpaGCN (torch), so it is marked
+After UMI downsampling, a spot can have counts only outside the highly
+variable genes, so its row in the HVG matrix is all zero. SpaGCN once received
+that HVG matrix; it now receives the integer counts of every gene, which it
+normalizes itself. SpaGCN builds its spatial graph from every spot, and the
+domain labels must still cover every spot. This test trains SpaGCN (torch), so it is marked
 slow and runs where spagcn-modern is installed.
 """
 
@@ -55,6 +56,9 @@ def _banded_visium_like_adata(zero_spot: int) -> ad.AnnData:
     adata.obs_names = [f"spot_{i}" for i in range(adata.n_obs)]
     adata.var_names = [f"gene_{i}" for i in range(adata.n_vars)]
     adata.obsm["spatial"] = np.column_stack([cols * 100.0, rows * 100.0])
+    # SpaGCN normalizes its own input, so identify_spatial_domains hands it
+    # the integer counts; keep them before X is log-normalized.
+    adata.layers["counts"] = adata.X.copy()
     sc.pp.normalize_total(adata, target_sum=1e4)
     sc.pp.log1p(adata)
     adata.var["highly_variable"] = np.arange(adata.n_vars) < n_hvg
@@ -75,6 +79,7 @@ async def test_spagcn_labels_every_spot_when_one_has_no_selected_gene_counts(
     adata = _banded_visium_like_adata(zero_spot)
     hvg = adata.var["highly_variable"].to_numpy()
     assert adata[zero_spot, hvg].X.sum() == 0  # the condition that used to fail
+    assert adata.layers["counts"][zero_spot, hvg].sum() == 0
 
     ctx = DummyCtx(adata)
     params = SpatialDomainParameters(
