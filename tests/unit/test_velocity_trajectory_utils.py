@@ -186,6 +186,7 @@ def test_velocity_metadata_contains_only_selected_method_parameters():
         "dropout_rate": 0.2,
         "learning_rate": 0.005,
         "use_gpu": True,
+        "random_seed": 0,
     }
 
 

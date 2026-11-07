@@ -41,6 +41,7 @@ from ..utils.exceptions import (
 )
 from ..utils.mcp_utils import suppress_output
 from ..utils.results_export import export_analysis_result
+from .model_seeds import SCVI_RANDOM_SEED, scvi_seed
 
 # Preprocessing settings that only act when scVelo has to compute moments.
 _VELOCITY_PREPROCESSING_FIELDS = frozenset(
@@ -81,6 +82,7 @@ def _velocity_parameters_for_metadata(
                 "dropout_rate": params.velovi_dropout_rate,
                 "learning_rate": params.velovi_learning_rate,
                 "use_gpu": params.velovi_use_gpu,
+                "random_seed": SCVI_RANDOM_SEED,
             }
         )
     return metadata
@@ -601,42 +603,47 @@ async def analyze_velocity_with_velovi(
         # Data validation
         _validate_velovi_data(adata_prepared)
 
-        # VELOVI setup
-        VELOVI.setup_anndata(
-            adata_prepared,
-            spliced_layer="Ms",
-            unspliced_layer="Mu",
-        )
-
-        # Model creation (all architecture params forwarded)
-        velovi_model = VELOVI(
-            adata_prepared,
-            n_hidden=n_hidden,
-            n_latent=n_latent,
-            n_layers=n_layers,
-            dropout_rate=dropout_rate,
-        )
-
-        # Model training
-        accelerator = get_accelerator(prefer_gpu=use_gpu)
-        if use_gpu and accelerator == "cpu" and ctx is not None:
+        if use_gpu and get_accelerator(prefer_gpu=use_gpu) == "cpu" and ctx is not None:
             await ctx.warning("GPU requested but unavailable; VELOVI is using CPU.")
-        velovi_model.train(
-            max_epochs=n_epochs,
-            accelerator=accelerator,
-            lr=learning_rate,
-        )
 
-        # Result extraction
-        latent_time_result = velovi_model.get_latent_time(
-            n_samples=25, return_numpy=False
-        )
-        velocity_result = velovi_model.get_velocity(
-            n_samples=25,
-            velo_statistic="mean",
-            return_numpy=False,
-        )
-        latent_repr_result = velovi_model.get_latent_representation()
+        # Initial weights, minibatch order and the posterior samples of latent
+        # time and velocity come from scvi-tools' seed, which is unset by
+        # default; training and sampling run under a fixed one.
+        with scvi_seed():
+            # VELOVI setup
+            VELOVI.setup_anndata(
+                adata_prepared,
+                spliced_layer="Ms",
+                unspliced_layer="Mu",
+            )
+
+            # Model creation (all architecture params forwarded)
+            velovi_model = VELOVI(
+                adata_prepared,
+                n_hidden=n_hidden,
+                n_latent=n_latent,
+                n_layers=n_layers,
+                dropout_rate=dropout_rate,
+            )
+
+            # Model training
+            accelerator = get_accelerator(prefer_gpu=use_gpu)
+            velovi_model.train(
+                max_epochs=n_epochs,
+                accelerator=accelerator,
+                lr=learning_rate,
+            )
+
+            # Result extraction
+            latent_time_result = velovi_model.get_latent_time(
+                n_samples=25, return_numpy=False
+            )
+            velocity_result = velovi_model.get_velocity(
+                n_samples=25,
+                velo_statistic="mean",
+                return_numpy=False,
+            )
+            latent_repr_result = velovi_model.get_latent_representation()
 
         latent_time = _normalize_velovi_cell_gene_output(
             latent_time_result,
@@ -874,6 +881,7 @@ async def analyze_rna_velocity(
             else None
         ),
         mode=params.scvelo_mode if params.method == "scvelo" else params.method,
+        random_seed=SCVI_RANDOM_SEED if params.method == "velovi" else None,
     )
     await ctx.set_adata(data_id, adata)
     return result

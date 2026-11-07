@@ -203,6 +203,11 @@ class RNAVelocityResult(BaseAnalysisResult):
     velocity_computed: bool
     velocity_graph_key: Optional[str] = None  # Key for velocity graph in adata.uns
     mode: str  # RNA velocity computation mode
+    random_seed: Optional[int] = Field(
+        default=None,
+        description="Seed of VELOVI training and sampling; the same seed replays the same velocities.",
+        exclude_if=lambda value: value is None,
+    )
 
 
 class TrajectoryResult(BaseAnalysisResult):

@@ -850,3 +850,105 @@ async def test_every_velovi_field_reaches_scvi_tools(monkeypatch):
         assert calls[call][argument] == value, field
     assert calls["prefer_gpu"] is True
     assert calls["prepare_params"].min_shared_counts == 4
+
+
+def _recording_seed(state: dict):
+    @contextmanager
+    def _scvi_seed(*_args, **_kwargs):
+        state["seeded"] = True
+        try:
+            yield
+        finally:
+            state["seeded"] = False
+
+    return _scvi_seed
+
+
+@pytest.mark.asyncio
+async def test_velovi_trains_and_samples_under_the_scvi_seed(monkeypatch):
+    from chatspatial.tools.model_seeds import SCVI_RANDOM_SEED
+
+    state = {"seeded": False}
+    seen: dict = {}
+    adata = _velocity_adata(n_obs=20, n_vars=10)
+
+    async def _prepare(source, _ctx, params=None, *, scv=None):
+        prepared = source.copy()
+        prepared.layers["Ms"] = prepared.layers["spliced"]
+        prepared.layers["Mu"] = prepared.layers["unspliced"]
+        return prepared
+
+    class _FakeVELOVI:
+        @staticmethod
+        def setup_anndata(_adata, **_kwargs):
+            seen["setup"] = state["seeded"]
+
+        def __init__(self, prepared, **_kwargs):
+            self._shape = prepared.shape
+
+        def train(self, **_kwargs):
+            seen["train"] = state["seeded"]
+
+        def get_latent_time(self, **_kwargs):
+            seen["latent_time"] = state["seeded"]
+            return np.ones(self._shape)
+
+        def get_velocity(self, **_kwargs):
+            seen["velocity"] = state["seeded"]
+            return np.ones(self._shape)
+
+        def get_latent_representation(self):
+            return np.ones((self._shape[0], 2))
+
+    monkeypatch.setattr(vel, "scvi_seed", _recording_seed(state))
+    monkeypatch.setattr(vel, "_prepare_velovi_data", _prepare)
+    monkeypatch.setattr(vel, "require", lambda *_a, **_k: SimpleNamespace())
+    monkeypatch.setattr(
+        vel, "require_module", lambda *_a, **_k: SimpleNamespace(VELOVI=_FakeVELOVI)
+    )
+    monkeypatch.setattr(vel, "store_velovi_essential_data", lambda *_a, **_k: None)
+    recorded: dict = {}
+    monkeypatch.setattr(
+        vel,
+        "store_analysis_metadata",
+        lambda *_a, **kwargs: recorded.update(kwargs["parameters"]),
+    )
+    monkeypatch.setattr(vel, "export_analysis_result", lambda *_a, **_k: [])
+
+    result = await vel.analyze_rna_velocity(
+        "d", _Ctx(adata), RNAVelocityParameters(method="velovi", velovi_n_epochs=2)
+    )
+
+    assert seen == {"setup": True, "train": True, "latent_time": True, "velocity": True}
+    assert not state["seeded"]
+    assert result.random_seed == SCVI_RANDOM_SEED
+    assert recorded["random_seed"] == SCVI_RANDOM_SEED
+
+
+@pytest.mark.asyncio
+async def test_scvi_normalization_trains_under_the_scvi_seed(monkeypatch):
+    from chatspatial.tools.model_seeds import SCVI_RANDOM_SEED
+
+    _install_light_preprocessing(monkeypatch)
+    calls: dict = {}
+    _install_fake_scvi(monkeypatch, calls)
+    state = {"seeded": False}
+    seen = {}
+    fake_scvi = sys.modules["scvi"]
+    original_train = fake_scvi.model.SCVI.train
+
+    def _train(self, **kwargs):
+        seen["train"] = state["seeded"]
+        return original_train(self, **kwargs)
+
+    monkeypatch.setattr(fake_scvi.model.SCVI, "train", _train)
+    monkeypatch.setattr(preprocessing_mod, "scvi_seed", _recording_seed(state))
+
+    ctx = await preprocess_data_checked(
+        _counts_adata(),
+        PreprocessingParameters(normalization="scvi", filter_mito_pct=None),
+    )
+
+    assert seen == {"train": True}
+    assert not state["seeded"]
+    assert ctx.saved_adata.uns["scvi"]["random_seed"] == SCVI_RANDOM_SEED

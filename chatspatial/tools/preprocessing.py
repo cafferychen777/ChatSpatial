@@ -30,6 +30,7 @@ from ..utils.exceptions import (
     ProcessingError,
 )
 from ..utils.gene_annotations import mitochondrial_mask
+from .model_seeds import SCVI_RANDOM_SEED, scvi_seed
 
 
 def _compute_safe_percent_top(n_genes: int) -> list[int] | None:
@@ -1110,25 +1111,6 @@ async def preprocess_data(
             # Note: counts layer is already created earlier in this preprocessing workflow.
             # scVI requires this layer for proper count-based modeling
 
-            # Setup AnnData for scVI using the pre-saved counts layer
-            scvi.model.SCVI.setup_anndata(
-                adata,
-                layer="counts",
-                batch_key=(
-                    params.batch_key if params.batch_key in adata.obs.columns else None
-                ),
-            )
-
-            # Create scVI model with user-specified parameters
-            scvi_model = scvi.model.SCVI(
-                adata,
-                n_hidden=params.scvi_n_hidden,
-                n_latent=params.scvi_n_latent,
-                n_layers=params.scvi_n_layers,
-                dropout_rate=params.scvi_dropout_rate,
-                gene_likelihood=params.scvi_gene_likelihood,
-            )
-
             # scvi-tools refuses to early-stop on the validation ELBO without
             # a validation set, so train_size=1.0 has to switch it off.
             early_stopping = params.scvi_early_stopping
@@ -1140,23 +1122,49 @@ async def preprocess_data(
                     f"{params.scvi_max_epochs} epochs."
                 )
 
-            # Train the model with user-configurable parameters
-            scvi_model.train(
-                max_epochs=params.scvi_max_epochs,
-                early_stopping=early_stopping,
-                early_stopping_patience=params.scvi_early_stopping_patience,
-                early_stopping_monitor="elbo_validation",
-                train_size=params.scvi_train_size,
-            )
+            # Initial weights, the train/validation split, minibatch order and
+            # the latent samples behind the normalized expression come from
+            # scvi-tools' seed, which is unset by default; they run under a
+            # fixed one.
+            with scvi_seed(scvi):
+                # Setup AnnData for scVI using the pre-saved counts layer
+                scvi.model.SCVI.setup_anndata(
+                    adata,
+                    layer="counts",
+                    batch_key=(
+                        params.batch_key
+                        if params.batch_key in adata.obs.columns
+                        else None
+                    ),
+                )
 
-            # Get latent representation (replaces PCA)
-            adata.obsm["X_scvi"] = scvi_model.get_latent_representation()
+                # Create scVI model with user-specified parameters
+                scvi_model = scvi.model.SCVI(
+                    adata,
+                    n_hidden=params.scvi_n_hidden,
+                    n_latent=params.scvi_n_latent,
+                    n_layers=params.scvi_n_layers,
+                    dropout_rate=params.scvi_dropout_rate,
+                    gene_likelihood=params.scvi_gene_likelihood,
+                )
 
-            # Get normalized expression for downstream analysis
-            # This is the denoised, batch-corrected expression
-            normalized_expr = scvi_model.get_normalized_expression(
-                library_size=1e4  # Normalize to 10k counts
-            )
+                # Train the model with user-configurable parameters
+                scvi_model.train(
+                    max_epochs=params.scvi_max_epochs,
+                    early_stopping=early_stopping,
+                    early_stopping_patience=params.scvi_early_stopping_patience,
+                    early_stopping_monitor="elbo_validation",
+                    train_size=params.scvi_train_size,
+                )
+
+                # Get latent representation (replaces PCA)
+                adata.obsm["X_scvi"] = scvi_model.get_latent_representation()
+
+                # Get normalized expression for downstream analysis
+                # This is the denoised, batch-corrected expression
+                normalized_expr = scvi_model.get_normalized_expression(
+                    library_size=1e4  # Normalize to 10k counts
+                )
             # Store as dense array (normalized expression is typically dense)
             if hasattr(normalized_expr, "values"):
                 adata.X = normalized_expr.values
@@ -1174,7 +1182,9 @@ async def preprocess_data(
                 "dropout_rate": params.scvi_dropout_rate,
                 "gene_likelihood": params.scvi_gene_likelihood,
                 "training_completed": True,
+                "random_seed": SCVI_RANDOM_SEED,
             }
+            qc_metrics["scvi_random_seed"] = SCVI_RANDOM_SEED
 
         except Exception as e:
             raise ProcessingError(f"scVI normalization failed: {e}") from e
