@@ -167,9 +167,14 @@ class EmbeddingParameters(StrictParameters):
 
 _SPATIAL_OBSP_KEYS = ("spatial_connectivities", "spatial_distances")
 
-# Measured: default Leiden on Xenium breast (arseven, 8 CPUs) after default
-# preprocessing.
-_LEIDENALG_LARGE_EXAMPLE = " (over 60 minutes on 527,000 Xenium cells)"
+# Measured on Xenium breast after default preprocessing (arseven, 8 CPUs):
+# leidenalg Leiden had not finished after 2 h 40 min (job cancelled at 3 h,
+# peak RSS 13.7 GiB); with leiden_flavor='igraph', PCA, neighbours and Leiden
+# together took 141 s.
+_LEIDENALG_LARGE_EXAMPLE = (
+    " (more than 2.5 hours on 527,000 Xenium cells, where leiden_flavor="
+    "'igraph' finished PCA, neighbours and Leiden in under 2.5 minutes)"
+)
 
 
 def _clear_requested_embeddings(
@@ -251,7 +256,7 @@ async def _warn_large_dataset_steps(
     ):
         await ctx.warning(
             f"Leiden with leiden_flavor='leidenalg' on {adata.n_obs:,} cells "
-            f"may take an hour or more{_LEIDENALG_LARGE_EXAMPLE}. "
+            f"may take hours{_LEIDENALG_LARGE_EXAMPLE}. "
             "leiden_flavor='igraph' is much faster, with a different partition."
         )
 
