@@ -20,6 +20,7 @@ from ..utils.adata_utils import (
     to_dense,
 )
 from ..utils.dependency_manager import require_module
+from ..utils.device_utils import allocated_cpu_count
 from ..utils.exceptions import (
     DataError,
     ParameterError,
@@ -552,8 +553,15 @@ async def _run_pydeseq2(
         ctx,
         feature="DESeq2 differential expression",
     )
+    default_inference = require_module(
+        "pydeseq2",
+        "pydeseq2.default_inference",
+        ctx,
+        feature="DESeq2 differential expression",
+    )
     DeseqDataSet = dds.DeseqDataSet
     DeseqStats = ds.DeseqStats
+    DefaultInference = default_inference.DefaultInference
 
     # Get data
     adata = await ctx.get_adata(data_id)
@@ -704,17 +712,24 @@ async def _run_pydeseq2(
         # Samples are biological replicates — including them as
         # covariates would consume degrees of freedom without benefit.
         # For paired designs, users should encode pairing in condition.
+        # PyDESeq2 otherwise starts one worker per core of the machine, which
+        # on a cluster node is far more than the job was allocated. DeseqStats
+        # builds its own default inference, so both steps receive this one.
+        inference = DefaultInference(n_cpus=allocated_cpu_count())
         dds = DeseqDataSet(
             counts=counts_df,
             metadata=metadata_df,
             design_factors="condition",
+            inference=inference,
         )
 
         # Run DESeq2 pipeline
         dds.deseq2()
 
         # Get results
-        stat_res = DeseqStats(dds, contrast=["condition", group1, group2])
+        stat_res = DeseqStats(
+            dds, contrast=["condition", group1, group2], inference=inference
+        )
         stat_res.summary()
 
         # Get results DataFrame

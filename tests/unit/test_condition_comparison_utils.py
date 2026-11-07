@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -46,6 +46,11 @@ class DummyCtx:
         self.warn_logs.append(msg)
 
 
+class _FakeDefaultInference:
+    def __init__(self, n_cpus=None):
+        self.n_cpus = n_cpus
+
+
 def _patch_pydeseq2_modules(
     monkeypatch: pytest.MonkeyPatch,
     dds_module: object,
@@ -54,6 +59,9 @@ def _patch_pydeseq2_modules(
     modules = {
         "pydeseq2.dds": dds_module,
         "pydeseq2.ds": ds_module,
+        "pydeseq2.default_inference": SimpleNamespace(
+            DefaultInference=_FakeDefaultInference
+        ),
     }
     monkeypatch.setattr(
         cc_module,
@@ -140,7 +148,7 @@ def test_run_deseq2_filters_thresholds_and_nan(
     captured: dict[str, object] = {}
 
     class FakeDeseqDataSet:
-        def __init__(self, counts, metadata, design_factors):
+        def __init__(self, counts, metadata, design_factors, inference=None):
             print("dataset init output")
             captured["counts"] = counts
             captured["metadata"] = metadata
@@ -151,7 +159,7 @@ def test_run_deseq2_filters_thresholds_and_nan(
             captured["deseq2_called"] = True
 
     class FakeDeseqStats:
-        def __init__(self, dds, contrast):
+        def __init__(self, dds, contrast, inference=None):
             print("stats init output")
             captured["dds"] = dds
             captured["contrast"] = contrast
@@ -704,14 +712,14 @@ def test_run_deseq2_reports_expression_behind_each_fold_change(
     )
 
     class FakeDeseqDataSet:
-        def __init__(self, counts, metadata, design_factors):
+        def __init__(self, counts, metadata, design_factors, inference=None):
             pass
 
         def deseq2(self):
             pass
 
     class FakeDeseqStats:
-        def __init__(self, dds, contrast):
+        def __init__(self, dds, contrast, inference=None):
             self.results_df = pd.DataFrame(
                 {
                     "log2FoldChange": [1.6, 1.6],
@@ -746,3 +754,57 @@ def test_run_deseq2_reports_expression_behind_each_fold_change(
     assert by_gene["gene_high"].mean_expr_condition2 == pytest.approx(110.0)
     assert by_gene["gene_low"].mean_expr_condition1 == pytest.approx(6.0)
     assert by_gene["gene_low"].mean_expr_condition2 == pytest.approx(5.0)
+
+
+def test_run_deseq2_limits_workers_to_the_allocated_cpus(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Both PyDESeq2 steps get one inference sized to the allocation."""
+    counts_df = pd.DataFrame(
+        [[10, 5], [12, 3], [6, 10], [8, 11]],
+        index=["s1", "s2", "s3", "s4"],
+        columns=["gene_a", "gene_b"],
+    )
+    metadata_df = pd.DataFrame(
+        {"condition": ["treated", "treated", "control", "control"]},
+        index=counts_df.index,
+    )
+    seen: dict[str, object] = {}
+
+    class FakeDeseqDataSet:
+        def __init__(self, counts, metadata, design_factors, inference=None):
+            seen["dds"] = inference
+
+        def deseq2(self):
+            return None
+
+    class FakeDeseqStats:
+        def __init__(self, dds, contrast, inference=None):
+            seen["stats"] = inference
+            self.results_df = pd.DataFrame(
+                {"log2FoldChange": [1.0, -1.0], "pvalue": [0.01, 0.02]},
+                index=["gene_a", "gene_b"],
+            ).assign(padj=[0.02, 0.03])
+
+        def summary(self):
+            return None
+
+    dds_mod = ModuleType("pydeseq2.dds")
+    dds_mod.DeseqDataSet = FakeDeseqDataSet
+    ds_mod = ModuleType("pydeseq2.ds")
+    ds_mod.DeseqStats = FakeDeseqStats
+    _patch_pydeseq2_modules(monkeypatch, dds_mod, ds_mod)
+    monkeypatch.setattr(cc_module, "allocated_cpu_count", lambda: 5)
+
+    _run_deseq2(
+        counts_df,
+        metadata_df,
+        condition1="treated",
+        condition2="control",
+        n_top_genes=1,
+        padj_threshold=0.05,
+        log2fc_threshold=0.5,
+    )
+
+    assert seen["dds"].n_cpus == 5
+    assert seen["stats"] is seen["dds"]

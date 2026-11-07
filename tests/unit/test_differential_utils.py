@@ -279,6 +279,11 @@ async def test_differential_specific_group_warns_on_missing_genes(
     assert any("genes not found in raw data" in msg for msg in ctx.warnings)
 
 
+class _FakeDefaultInference:
+    def __init__(self, n_cpus=None):
+        self.n_cpus = n_cpus
+
+
 def _patch_pydeseq2_modules(
     monkeypatch: pytest.MonkeyPatch,
     dds_module=None,
@@ -289,6 +294,9 @@ def _patch_pydeseq2_modules(
     modules = {
         "pydeseq2.dds": dds_module,
         "pydeseq2.ds": ds_module,
+        "pydeseq2.default_inference": SimpleNamespace(
+            DefaultInference=_FakeDefaultInference
+        ),
     }
     monkeypatch.setattr(
         differential_mod,
@@ -303,7 +311,8 @@ def _install_fake_pydeseq2(
     from types import ModuleType
 
     class _DDS:
-        def __init__(self, counts, metadata, design_factors):
+        def __init__(self, counts, metadata, design_factors, inference=None):
+            captured["dds_inference"] = inference
             captured["counts_shape"] = tuple(counts.shape)
             captured["metadata_shape"] = tuple(metadata.shape)
             captured["design_factors"] = design_factors
@@ -312,8 +321,9 @@ def _install_fake_pydeseq2(
             captured["deseq2_called"] = True
 
     class _Stats:
-        def __init__(self, dds, contrast):
+        def __init__(self, dds, contrast, inference=None):
             del dds
+            captured["stats_inference"] = inference
             captured["contrast"] = contrast
             self.results_df = results_df.copy()
 
@@ -890,14 +900,14 @@ async def test_run_pydeseq2_wraps_runtime_failure_as_processing_error(
     ctx = DummyCtx(adata)
 
     class _DDS:
-        def __init__(self, counts, metadata, design_factors):
+        def __init__(self, counts, metadata, design_factors, inference=None):
             del counts, metadata, design_factors
 
         def deseq2(self):
             raise RuntimeError("boom")
 
     class _Stats:
-        def __init__(self, dds, contrast):
+        def __init__(self, dds, contrast, inference=None):
             del dds, contrast
             self.results_df = pd.DataFrame()
 
@@ -1114,3 +1124,41 @@ async def test_differential_fold_change_reads_first_matching_raw_gene(
     mean_b = normalized[groups == "B"][:, [0, 1]].mean(axis=0)
     expected = np.log2((mean_a + 1.0) / (mean_b + 1.0)).mean()
     assert result.statistics["mean_log2fc"] == pytest.approx(expected)
+
+
+@pytest.mark.asyncio
+async def test_run_pydeseq2_limits_workers_to_the_allocated_cpus(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Both PyDESeq2 steps get one inference sized to the allocation."""
+    adata = _make_pydeseq2_adata()
+    captured: dict[str, object] = {}
+    results_df = pd.DataFrame(
+        {"padj": [0.01, 0.2], "log2FoldChange": [1.1, -0.2]},
+        index=["gene_0", "gene_1"],
+    )
+    _install_fake_pydeseq2(monkeypatch, results_df, captured)
+    monkeypatch.setattr(differential_mod, "allocated_cpu_count", lambda: 3)
+    monkeypatch.setattr(
+        differential_mod,
+        "get_raw_data_source",
+        lambda *_a, **_k: SimpleNamespace(X=adata.X, var_names=adata.var_names),
+    )
+    monkeypatch.setattr(
+        differential_mod, "check_is_integer_counts", lambda _x: (True, None, None)
+    )
+    monkeypatch.setattr(
+        differential_mod, "store_analysis_metadata", lambda *a, **k: None
+    )
+    monkeypatch.setattr(
+        differential_mod, "export_analysis_result", lambda *a, **k: None
+    )
+
+    params = DifferentialExpressionParameters(
+        group_key="cluster", method="pydeseq2", sample_key="sample", group1="A"
+    )
+    await _run_pydeseq2("d", DummyCtx(adata), params)
+
+    assert captured["dds_inference"] is not None
+    assert captured["dds_inference"].n_cpus == 3
+    assert captured["stats_inference"] is captured["dds_inference"]

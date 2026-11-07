@@ -55,6 +55,7 @@ from ..utils.adata_utils import (
     validate_obs_column,
 )
 from ..utils.compute import ensure_spatial_neighbors, spatial_graph_params
+from ..utils.device_utils import allocated_cpu_count
 from ..utils.exceptions import (
     ChatSpatialError,
     DataError,
@@ -1011,20 +1012,21 @@ def _seeded_numpy_global_rng(seed: int):
 
 def _get_optimal_n_jobs(n_obs: int, requested_n_jobs: Optional[int] = None) -> int:
     """Determine optimal number of parallel jobs based on data size."""
-    import os
-
+    # "All cores" means the CPUs this process was allocated, not every core of
+    # the machine (os.cpu_count() reports a whole cluster node).
+    n_cpus = allocated_cpu_count()
     if requested_n_jobs is not None:
         if requested_n_jobs == -1:
-            return os.cpu_count() or 1
+            return n_cpus
         return requested_n_jobs
 
     # Smart defaults based on data size
     if n_obs < 1000:
         return 1  # Single thread for small data
     elif n_obs < 5000:
-        return min(2, os.cpu_count() or 1)
+        return min(2, n_cpus)
     else:
-        return min(4, os.cpu_count() or 1)
+        return min(4, n_cpus)
 
 
 # ============================================================================
@@ -1462,6 +1464,9 @@ def _analyze_getis_ord(
                 transform="R",
                 star=True,
                 keep_simulations=False,
+                # esda's default n_jobs=-1 means os.cpu_count() worker
+                # processes: every core of the machine, not of the allocation.
+                n_jobs=allocated_cpu_count(),
                 seed=_ANALYSIS_SEEDS["getis_ord"],
             )
 

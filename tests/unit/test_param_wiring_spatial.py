@@ -547,8 +547,11 @@ def _install_fake_esda(monkeypatch: pytest.MonkeyPatch, recorded: dict) -> None:
     class _GLocal:
         permutations = 999
 
-        def __init__(self, y, w, transform, star, keep_simulations=True, seed=None):
+        def __init__(
+            self, y, w, transform, star, keep_simulations=True, n_jobs=-1, seed=None
+        ):
             recorded["getis_k"] = int(max(w.cardinalities.values()))
+            recorded["getis_n_jobs"] = n_jobs
             n = len(y)
             self.Zs = np.zeros(n)
             self.p_sim = np.full(n, 0.5)
@@ -608,6 +611,25 @@ async def test_own_knn_analyses_report_the_graph_they_used(
     assert result.spatial_graph["n_neighbors"] == 8
     assert result.spatial_graph["source"] == "knn_from_coordinates"
     assert result.statistics["n_neighbors"] == 8
+
+
+@pytest.mark.asyncio
+async def test_getis_ord_runs_esda_on_the_allocated_cpus(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    # esda's own default (n_jobs=-1) means os.cpu_count(): every core of a
+    # cluster node, however few the job was allocated.
+    recorded: dict = {}
+    _install_fake_esda(monkeypatch, recorded)
+    monkeypatch.setattr(st, "allocated_cpu_count", lambda: 6)
+
+    await st.analyze_spatial_statistics(
+        "d",
+        _Ctx(_adata(n_obs=80)),
+        SpatialStatisticsParameters(analysis_type="getis_ord", genes=["G0"]),
+    )
+
+    assert recorded["getis_n_jobs"] == 6
 
 
 @pytest.mark.asyncio

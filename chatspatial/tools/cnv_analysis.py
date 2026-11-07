@@ -23,6 +23,7 @@ from ..utils.adata_utils import (
     to_dense,
 )
 from ..utils.dependency_manager import require, validate_r_environment
+from ..utils.device_utils import allocated_cpu_count
 from ..utils.exceptions import (
     ChatSpatialError,
     DataCompatibilityError,
@@ -675,6 +676,9 @@ async def _infer_cnv_infercnvpy(
         # Filtering is performed above so the user-facing None value means
         # "exclude nothing" instead of inheriting infercnvpy's chrX/chrY default.
         exclude_chromosomes=None,
+        # infercnvpy otherwise starts multiprocessing.cpu_count() workers, every
+        # core of the machine rather than the CPUs the process was allocated.
+        n_jobs=allocated_cpu_count(),
     )
 
     # Optional: Cluster cells by CNV pattern, within the query categories when

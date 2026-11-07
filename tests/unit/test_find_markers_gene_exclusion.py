@@ -123,14 +123,14 @@ async def test_pydeseq2_receives_counts_without_excluded_genes(
     seen: dict[str, pd.DataFrame] = {}
 
     class FakeDataSet:
-        def __init__(self, counts, metadata, design_factors):
+        def __init__(self, counts, metadata, design_factors, inference=None):
             seen["counts"] = counts
 
         def deseq2(self):
             return None
 
     class FakeStats:
-        def __init__(self, _dds, contrast):
+        def __init__(self, _dds, contrast, inference=None):
             genes = seen["counts"].columns
             self.results_df = pd.DataFrame(
                 {
@@ -146,6 +146,9 @@ async def test_pydeseq2_receives_counts_without_excluded_genes(
     modules = {
         "pydeseq2.dds": SimpleNamespace(DeseqDataSet=FakeDataSet),
         "pydeseq2.ds": SimpleNamespace(DeseqStats=FakeStats),
+        "pydeseq2.default_inference": SimpleNamespace(
+            DefaultInference=lambda n_cpus=None: SimpleNamespace(n_cpus=n_cpus)
+        ),
     }
     monkeypatch.setattr(
         de, "require_module", lambda _package, module, *_a, **_k: modules[module]

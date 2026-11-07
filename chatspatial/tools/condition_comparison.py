@@ -29,6 +29,7 @@ from ..utils.adata_utils import (
     store_analysis_metadata,
 )
 from ..utils.dependency_manager import require_module
+from ..utils.device_utils import allocated_cpu_count
 from ..utils.exceptions import (
     DataError,
     DependencyError,
@@ -382,8 +383,18 @@ def _run_deseq2(
         "pydeseq2.ds",
         feature="Condition comparison with DESeq2",
     )
+    default_inference = require_module(
+        "pydeseq2",
+        "pydeseq2.default_inference",
+        feature="Condition comparison with DESeq2",
+    )
     DeseqDataSet = dds.DeseqDataSet
     DeseqStats = ds.DeseqStats
+
+    # PyDESeq2 otherwise starts one worker per core of the machine, which on a
+    # cluster node is far more than the job was allocated. DeseqStats builds
+    # its own default inference, so both steps receive this one.
+    inference = default_inference.DefaultInference(n_cpus=allocated_cpu_count())
 
     with suppress_output():
         # Create DESeq2 dataset
@@ -391,13 +402,18 @@ def _run_deseq2(
             counts=counts_df,
             metadata=metadata_df,
             design_factors="condition",
+            inference=inference,
         )
 
         # Run DESeq2 pipeline
         dds.deseq2()
 
         # Get results (condition1 vs condition2)
-        stat_res = DeseqStats(dds, contrast=["condition", condition1, condition2])
+        stat_res = DeseqStats(
+            dds,
+            contrast=["condition", condition1, condition2],
+            inference=inference,
+        )
         stat_res.summary()
 
     results_df = stat_res.results_df.dropna(subset=["padj"])

@@ -843,7 +843,14 @@ def test_analyze_getis_ord_fdr_branch_adds_corrected_pvalues(
 
     class _FakeGLocal:
         def __init__(
-            self, y, w, transform="R", star=True, keep_simulations=True, seed=None
+            self,
+            y,
+            w,
+            transform="R",
+            star=True,
+            keep_simulations=True,
+            n_jobs=-1,
+            seed=None,
         ):
             del w, transform, star
             y = np.asarray(y)
@@ -1303,7 +1310,14 @@ def test_analyze_getis_ord_bonferroni_branch_adds_corrected_columns(
 
     class _FakeGLocal:
         def __init__(
-            self, y, w, transform="R", star=True, keep_simulations=True, seed=None
+            self,
+            y,
+            w,
+            transform="R",
+            star=True,
+            keep_simulations=True,
+            n_jobs=-1,
+            seed=None,
         ):
             del w, transform, star
             n = len(np.asarray(y))

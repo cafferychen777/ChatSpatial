@@ -38,6 +38,41 @@ if TYPE_CHECKING:
 
 
 # =============================================================================
+# CPU Allocation
+# =============================================================================
+
+
+def allocated_cpu_count() -> int:
+    """Number of CPUs this process may use, for libraries that need a worker count.
+
+    ``os.cpu_count()`` and ``multiprocessing.cpu_count()`` report every core of
+    the machine. On a cluster node that is the whole node (for example 256)
+    even when the scheduler granted a few, and a library that starts one worker
+    per reported core then oversubscribes the allocation and multiplies its
+    memory. This count follows the process's CPU affinity (Slurm, taskset,
+    containers) and is further capped by ``SLURM_CPUS_PER_TASK`` when that is
+    set and smaller.
+    """
+    count = None
+    process_cpu_count = getattr(os, "process_cpu_count", None)  # Python >= 3.13
+    if process_cpu_count is not None:
+        count = process_cpu_count()
+    if count is None and hasattr(os, "sched_getaffinity"):
+        try:
+            count = len(os.sched_getaffinity(0))
+        except OSError:
+            count = None
+    if count is None:
+        count = os.cpu_count()
+    count = max(1, count or 1)
+
+    slurm_cpus = os.environ.get("SLURM_CPUS_PER_TASK", "").strip()
+    if slurm_cpus.isdigit() and 0 < int(slurm_cpus) < count:
+        count = int(slurm_cpus)
+    return count
+
+
+# =============================================================================
 # MPS Configuration (Apple Silicon)
 # =============================================================================
 

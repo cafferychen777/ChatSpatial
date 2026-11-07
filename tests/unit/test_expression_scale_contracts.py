@@ -406,7 +406,11 @@ def test_pydeseq2_aggregates_integer_counts(monkeypatch, state):
         captured["counts"] = counts
         raise _Stop
 
-    fake = SimpleNamespace(DeseqDataSet=_deseq_dataset, DeseqStats=None)
+    fake = SimpleNamespace(
+        DeseqDataSet=_deseq_dataset,
+        DeseqStats=None,
+        DefaultInference=lambda n_cpus=None: None,
+    )
     monkeypatch.setattr(de, "require_module", lambda *_a, **_k: fake)
     params = DifferentialExpressionParameters(
         group_key="condition",

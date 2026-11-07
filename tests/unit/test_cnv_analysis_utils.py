@@ -98,7 +98,8 @@ async def test_infer_cnv_infercnvpy_success_sparse_stats_and_metadata(
 
     fake_infercnvpy = ModuleType("infercnvpy")
 
-    def _fake_infercnv(adata_obj, **_kwargs):
+    def _fake_infercnv(adata_obj, **kwargs):
+        captured["infercnv_n_jobs"] = kwargs.get("n_jobs")
         adata_obj.obsm["X_cnv"] = sparse.csr_matrix(
             np.tile(np.array([0.0, 1.0, 0.0, 2.0]), (adata_obj.n_obs, 1))
         )
@@ -107,6 +108,8 @@ async def test_infer_cnv_infercnvpy_success_sparse_stats_and_metadata(
     fake_infercnvpy.tl = SimpleNamespace(infercnv=_fake_infercnv)
     monkeypatch.setitem(__import__("sys").modules, "infercnvpy", fake_infercnvpy)
     monkeypatch.setattr(cnv, "require", _required_dependency)
+    # infercnvpy's own default is multiprocessing.cpu_count() workers.
+    monkeypatch.setattr(cnv, "allocated_cpu_count", lambda: 7)
     monkeypatch.setattr(
         cnv,
         "store_analysis_metadata",
@@ -128,6 +131,7 @@ async def test_infer_cnv_infercnvpy_success_sparse_stats_and_metadata(
     )
 
     assert out.method == "infercnvpy"
+    assert captured["infercnv_n_jobs"] == 7
     assert out.cnv_score_key == "X_cnv"
     assert out.n_chromosomes == 2
     assert "mean_cnv" in out.statistics
