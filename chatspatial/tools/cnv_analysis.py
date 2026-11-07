@@ -453,6 +453,59 @@ def _build_infercnvpy_workspace(adata: "ad.AnnData") -> "ad.AnnData":
     return adata_cnv
 
 
+def _x_holds_only_hvgs(adata: "ad.AnnData") -> bool:
+    """Whether X was cut down to its highly variable genes while raw kept all.
+
+    preprocess_data keeps every gene in X by default and only flags the
+    highly variable ones; ``subsample_genes`` subsets X to them. Then every
+    remaining gene is flagged and adata.raw still holds the genes left out.
+    """
+    if adata.raw is None or "highly_variable" not in adata.var.columns:
+        return False
+    flags = adata.var["highly_variable"].to_numpy()
+    if flags.dtype != bool or not flags.all():
+        return False
+    raw_names = pd.Index(adata.raw.var_names.astype(str))
+    return len(raw_names) > adata.n_vars and bool(
+        adata.var_names.astype(str).isin(raw_names).all()
+    )
+
+
+def _build_full_gene_cnv_workspace(
+    adata: "ad.AnnData", params: CNVParameters
+) -> tuple["ad.AnnData", dict[str, Any]]:
+    """infercnvpy workspace on every gene of adata.raw, with their positions.
+
+    infercnvpy averages expression over windows of neighbouring genes along
+    each chromosome; the highly variable genes are a sparse, biased sample of
+    them. The positions are resolved for the raw genes by the same
+    gene_positions rule as for adata.var.
+
+    Raises:
+        DataError / DataCompatibilityError: When raw has no usable expression
+            or no positions can be found for its genes.
+    """
+    import anndata as ad
+
+    expression, _source = build_nonnegative_log_view(
+        adata, feature="infercnvpy CNV inference", complete_genes=True
+    )
+    raw_var = adata.raw.var.copy()
+    raw_var.index = pd.Index(adata.raw.var_names.astype(str))
+    positions = ad.AnnData(obs=pd.DataFrame(index=adata.obs_names.copy()), var=raw_var)
+    summary = _resolve_gene_positions(positions, params)
+    if not expression.var_names.equals(positions.var_names):
+        raise DataError(
+            "The expression built from adata.raw does not align with "
+            "adata.raw.var_names; the genomic positions cannot be matched."
+        )
+    workspace = ad.AnnData(
+        X=expression.X, obs=adata.obs.copy(), var=positions.var.copy()
+    )
+    workspace.obs_names = adata.obs_names.copy()
+    return workspace, summary
+
+
 async def infer_cnv(
     data_id: str,
     ctx: "ToolContext",
@@ -554,7 +607,29 @@ async def _infer_cnv_infercnvpy(
 
     # Note: adata is already validated in infer_cnv() before dispatch.
     # Build a minimal workspace to avoid copying unrelated layers/obsm/uns.
-    adata_cnv = _build_infercnvpy_workspace(adata)
+    # By default X holds every gene and CNV reads them; when X was subset to
+    # its highly variable genes, read all of raw's genes instead.
+    gene_scope = "adata.var_names"
+    adata_cnv = None
+    if _x_holds_only_hvgs(adata):
+        try:
+            adata_cnv, position_summary = _build_full_gene_cnv_workspace(adata, params)
+            gene_scope = "adata.raw.var_names"
+            await ctx.warning(
+                f"adata.X holds only its {adata.n_vars} highly variable genes; "
+                f"inferring CNV from all {adata_cnv.n_vars} genes in adata.raw, "
+                "since infercnvpy averages neighbouring genes along each "
+                "chromosome."
+            )
+        except (DataError, DataCompatibilityError) as exc:
+            await ctx.warning(
+                f"adata.X holds only its {adata.n_vars} highly variable genes, "
+                f"and the genes of adata.raw could not be used ({exc}). CNV is "
+                "inferred from the highly variable genes, a sparse sample of "
+                "each chromosome."
+            )
+    if adata_cnv is None:
+        adata_cnv = _build_infercnvpy_workspace(adata)
 
     has_complete_position = (
         adata_cnv.var[["chromosome", "start", "end"]].notna().all(axis=1)
@@ -742,6 +817,8 @@ async def _infer_cnv_infercnvpy(
     statistics["n_reference_cells"] = int(is_reference.sum())
     statistics["n_non_reference_cells"] = int((~is_reference).sum())
     statistics["n_genes_excluded"] = n_genes_excluded
+    if gene_scope != "adata.var_names":
+        statistics["gene_scope"] = gene_scope
 
     # Get chromosome information
     if "chromosome" in adata_cnv.var.columns:
@@ -754,7 +831,11 @@ async def _infer_cnv_infercnvpy(
     # Transfer CNV results from the method workspace to the publication candidate.
     if cnv_score_key == "X_cnv" and "X_cnv" in adata_cnv.obsm:
         adata.obsm["X_cnv"] = adata_cnv.obsm["X_cnv"]
-    elif cnv_score_key == "cnv" and "cnv" in adata_cnv.layers:
+    elif (
+        cnv_score_key == "cnv"
+        and "cnv" in adata_cnv.layers
+        and gene_scope == "adata.var_names"
+    ):
         cnv_layer = adata_cnv.layers["cnv"]
         if adata_cnv.var_names.equals(adata.var_names):
             # No gene filtering — direct copy
@@ -799,6 +880,8 @@ async def _infer_cnv_infercnvpy(
         "exclude_gene_patterns": list(params.exclude_gene_patterns),
         "n_genes_excluded": n_genes_excluded,
     }
+    if gene_scope != "adata.var_names":
+        adata.uns[cnv_summary_key]["gene_scope"] = gene_scope
     if params.query_categories is not None:
         adata.uns[cnv_summary_key]["query_categories"] = list(params.query_categories)
 
@@ -900,7 +983,8 @@ def _infer_cnv_numbat(
     # Get raw integer count matrix (required by Numbat)
     from ..utils.adata_utils import get_raw_data_source
 
-    raw_result = get_raw_data_source(adata, require_integer_counts=True)
+    # Read-only: handed to R, which converts it into its own matrix.
+    raw_result = get_raw_data_source(adata, require_integer_counts=True, copy_raw=False)
     count_mat = raw_result.X
 
     # Prepare metadata — gene names must match count_mat dimensions

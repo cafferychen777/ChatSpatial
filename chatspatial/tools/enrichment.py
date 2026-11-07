@@ -746,6 +746,92 @@ def _validate_gsea_ranking_key(adata: "ad.AnnData", ranking_key: str) -> None:
     )
 
 
+def _signal_to_noise_ranking(
+    adata: "ad.AnnData", reference_group: Optional[str]
+) -> Optional[tuple[dict[str, float], str]]:
+    """GSEA's signal-to-noise ranking of the non-reference group against the reference.
+
+    The groups are the two observed levels of ``adata.obs['condition']`` (or
+    ``'group'`` when there is no condition column). S2N = (mu_test - mu_ref) /
+    (sigma_test + sigma_ref), so a positive score, and a positive NES, means
+    higher in the non-reference group. The reference is ``reference_group`` or,
+    when None, the first category: a fixed order, because the order in which
+    the groups first appear follows the row order and would flip every sign.
+
+    Sigma is the sample standard deviation (n - 1) with GSEA's small-sigma
+    correction (GSEA.GeneRanking, sigma.correction = "GeneCluster"): sigma is
+    raised to 0.2 * |mu| when smaller, then a sigma still equal to 0 becomes
+    0.2, so a gene not expressed in a group does not divide by zero.
+
+    Returns:
+        The ranking and the comparison as "test vs reference (reference)", or
+        None when the column does not hold exactly two groups.
+
+    Raises:
+        ParameterError: If ``reference_group`` is given but there are not
+            exactly two groups, or it is not one of them.
+    """
+    group_key = "condition" if "condition" in adata.obs else "group"
+    groups: list[Any] = []
+    if group_key in adata.obs:
+        labels = adata.obs[group_key].astype("category").cat.remove_unused_categories()
+        groups = list(labels.cat.categories)
+
+    if len(groups) != 2:
+        if reference_group is not None:
+            raise ParameterError(
+                "gsea_reference_group needs a two-group adata.obs['condition'] "
+                f"(or 'group') column for the signal-to-noise ranking; found "
+                f"{len(groups)} group(s) in '{group_key}'."
+                if groups
+                else "gsea_reference_group needs a two-group adata.obs['condition'] "
+                "(or 'group') column for the signal-to-noise ranking; neither "
+                "column exists."
+            )
+        return None
+
+    if reference_group is None:
+        reference, test = groups
+    else:
+        matches = [group for group in groups if str(group) == str(reference_group)]
+        if not matches:
+            raise ParameterError(
+                f"gsea_reference_group '{reference_group}' is not a level of "
+                f"adata.obs['{group_key}']: {[str(group) for group in groups]}."
+            )
+        reference = matches[0]
+        test = groups[1] if reference == groups[0] else groups[0]
+
+    labels_array = labels.to_numpy()
+    test_mask = labels_array == test
+    reference_mask = labels_array == reference
+
+    # S2N compares expression levels between groups (Subramanian et al. 2005
+    # rank a normalized expression dataset). The counts in adata.raw are not
+    # normalized for sequencing depth, so a group sequenced more deeply would
+    # rank every gene up. Use log-normalized expression, as for the scanpy
+    # rank tests.
+    expression, _expression_source = build_nonnegative_log_view(
+        adata, feature="GSEA signal-to-noise ranking"
+    )
+    X_expr = expression.X
+
+    mean_test = np.array(X_expr[test_mask, :].mean(axis=0)).flatten()
+    mean_ref = np.array(X_expr[reference_mask, :].mean(axis=0)).flatten()
+    std_test = _compute_std_sparse_compatible(X_expr[test_mask, :], axis=0, ddof=1)
+    std_ref = _compute_std_sparse_compatible(X_expr[reference_mask, :], axis=0, ddof=1)
+
+    min_std_factor = 0.2
+    std_test = np.maximum(std_test, min_std_factor * np.abs(mean_test))
+    std_ref = np.maximum(std_ref, min_std_factor * np.abs(mean_ref))
+    std_test = np.where(std_test == 0, min_std_factor, std_test)
+    std_ref = np.where(std_ref == 0, min_std_factor, std_ref)
+
+    s2n = (mean_test - mean_ref) / (std_test + std_ref)
+    ranking = dict(zip(expression.var_names, s2n, strict=True))
+    return ranking, f"{test} vs {reference} (reference)"
+
+
 def perform_gsea(
     adata: "ad.AnnData",
     gene_sets: dict[str, list[str]],
@@ -759,6 +845,7 @@ def perform_gsea(
     database: Optional[str] = None,
     ctx: Optional["ToolContext"] = None,
     data_id: Optional[str] = None,
+    reference_group: Optional[str] = None,
 ) -> "EnrichmentResult":
     """Perform Gene Set Enrichment Analysis (GSEA).
 
@@ -774,11 +861,24 @@ def perform_gsea(
         database: Gene set database used ('KEGG_Pathways', 'GO_Biological_Process').
         ctx: MCP tool context for logging.
         data_id: Dataset identifier for result tracking.
+        reference_group: Reference level of the two-group signal-to-noise
+            ranking; NES > 0 means enriched in the other group. None takes
+            the first category of the group column.
 
     Returns:
         EnrichmentResult with enrichment scores and statistics.
     """
     ranking_method = method.strip().lower()
+    # "test vs reference (reference)" when the ranking compares two groups.
+    comparison: Optional[str] = None
+    if reference_group is not None and (
+        ranking_key or ranking_method != "signal_to_noise"
+    ):
+        raise ParameterError(
+            "gsea_reference_group sets the direction of the signal-to-noise "
+            "ranking ChatSpatial computes; it does not apply to a precomputed "
+            "ranking (score_keys) or another ranking method."
+        )
 
     # Prepare ranking
     if ranking_key:
@@ -787,7 +887,10 @@ def perform_gsea(
     else:
         # Compute ranking from expression data
         # Use get_raw_data_source (single source of truth) for complete gene coverage
-        raw_result = get_raw_data_source(adata, prefer_complete_genes=True)
+        # Read-only: the rankings below take means and variances.
+        raw_result = get_raw_data_source(
+            adata, prefer_complete_genes=True, copy_raw=False
+        )
         X = raw_result.X
         var_names = raw_result.var_names
 
@@ -809,48 +912,9 @@ def perform_gsea(
             )
 
         if ranking_method == "signal_to_noise":
-            group_key = "condition" if "condition" in adata.obs else "group"
-            groups = adata.obs[group_key].unique() if group_key in adata.obs else []
-
-            if len(groups) == 2:
-                # Binary comparison: Use Signal-to-Noise Ratio (GSEA default)
-                # S2N = (μ1 - μ2) / (σ1 + σ2)
-                # This captures both differential expression AND expression stability
-                group1_mask = (adata.obs[group_key] == groups[0]).to_numpy()
-                group2_mask = (adata.obs[group_key] == groups[1]).to_numpy()
-
-                # S2N compares expression levels between groups (Subramanian
-                # et al. 2005 rank a normalized expression dataset). The counts
-                # in adata.raw are not normalized for sequencing depth, so a
-                # group sequenced more deeply would rank every gene up. Use
-                # log-normalized expression, as for the scanpy rank tests.
-                expression, _expression_source = build_nonnegative_log_view(
-                    adata, feature="GSEA signal-to-noise ranking"
-                )
-                X_expr = expression.X
-                var_names = expression.var_names
-
-                # Compute means
-                mean1 = np.array(X_expr[group1_mask, :].mean(axis=0)).flatten()
-                mean2 = np.array(X_expr[group2_mask, :].mean(axis=0)).flatten()
-
-                # Compute standard deviations (sparse-compatible)
-                std1 = _compute_std_sparse_compatible(
-                    X_expr[group1_mask, :], axis=0, ddof=1
-                )
-                std2 = _compute_std_sparse_compatible(
-                    X_expr[group2_mask, :], axis=0, ddof=1
-                )
-
-                # Apply minimum std threshold (GSEA standard: 0.2 * |mean|)
-                # This prevents division by zero and reduces noise from low-variance genes
-                min_std_factor = 0.2
-                std1 = np.maximum(std1, min_std_factor * np.abs(mean1))
-                std2 = np.maximum(std2, min_std_factor * np.abs(mean2))
-
-                # Compute Signal-to-Noise Ratio
-                s2n = (mean1 - mean2) / (std1 + std2)
-                ranking = dict(zip(var_names, s2n, strict=True))
+            s2n = _signal_to_noise_ranking(adata, reference_group)
+            if s2n is not None:
+                ranking, comparison = s2n
             else:
                 # S2N requires exactly 2 groups; fall back to CV when unavailable.
                 ranking = _compute_cv_ranking(X, var_names)
@@ -959,6 +1023,7 @@ def perform_gsea(
                 "min_size": min_size,
                 "max_size": max_size,
                 "ranking_key": ranking_key,
+                "ranking_comparison": comparison,
             },
             statistics={
                 "n_gene_sets": len(gene_sets),
@@ -996,6 +1061,7 @@ def perform_gsea(
             gene_set_statistics=filtered_statistics,
             top_gene_sets=top_enriched,
             top_depleted_sets=top_depleted,
+            comparison=comparison,
         )
 
     except Exception as e:
@@ -1109,7 +1175,8 @@ def perform_ora(
     # Background genes
     # Use get_raw_data_source (single source of truth) to get complete gene set
     # This handles gene name casing differences between raw and filtered data
-    bg_result = get_raw_data_source(adata, prefer_complete_genes=True)
+    # Only the gene names are read; the matrix is not copied.
+    bg_result = get_raw_data_source(adata, prefer_complete_genes=True, copy_raw=False)
     background_genes = set(bg_result.var_names)
 
     # Both sides of the hypergeometric test are matched against the dataset the
@@ -1118,6 +1185,7 @@ def perform_ora(
     # title case, so a literal intersection is empty).
     matcher = _GeneNameMatcher(background_genes, species or "unknown")
     query_genes = set(matcher.match(list(gene_list)))
+    n_background = len(background_genes)
 
     # Perform hypergeometric test for each gene set
     enrichment_scores = {}
@@ -1137,9 +1205,11 @@ def perform_ora(
         # d: genes in neither
 
         a = len(query_genes & gs_genes_set)
-        b = len(query_genes - gs_genes_set)
-        c = len(gs_genes_set - query_genes)
-        d = len(background_genes - query_genes - gs_genes_set)
+        b = len(query_genes) - a
+        c = len(gs_genes_set) - a
+        # Both sets come out of the matcher as background names, so the genes
+        # in neither are counted without scanning the background per gene set.
+        d = n_background - a - b - c
 
         # Fisher's exact test
         odds_ratio, p_value = stats.fisher_exact(
@@ -2399,6 +2469,12 @@ async def analyze_enrichment(
                 "Provide custom gene_sets to score specific signatures."
             )
 
+    if params.gsea_reference_group is not None and params.method != "pathway_gsea":
+        await ctx.warning(
+            f"gsea_reference_group applies to pathway_gsea only; {params.method} "
+            "ignores it."
+        )
+
     # All enrichment backends may publish result tables or score columns.
     # Keep those writes on one candidate and commit only after success.
     adata = source_adata.copy()
@@ -2433,6 +2509,7 @@ async def analyze_enrichment(
             database=params.gene_set_database,
             ctx=ctx,
             data_id=data_id,
+            reference_group=params.gsea_reference_group,
         )
 
     elif params.method == "pathway_ora":

@@ -1069,3 +1069,48 @@ def test_depth_difference_alone_does_not_produce_differential_genes():
     # And the fold change stops being log2(expm1(mean count)).
     assert np.nanmax(np.abs(counts_fc.replace([np.inf, -np.inf], np.nan))) > 20
     assert np.nanmax(np.abs(expression_fc.replace([np.inf, -np.inf], np.nan))) < 5
+
+
+@pytest.mark.asyncio
+async def test_differential_fold_change_reads_first_matching_raw_gene(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """log2FC uses the first raw column of each top gene, as list.index did."""
+    adata = _make_de_adata()
+    ctx = DummyCtx(adata)
+    raw_X = np.asarray(adata.raw.X, dtype=float)
+    # A duplicated name after the real column must not be read.
+    raw_X = np.column_stack([raw_X, np.full(adata.n_obs, 500.0)])
+    raw_names = pd.Index(["gene_0", "gene_1", "gene_2", "gene_0"])
+
+    monkeypatch.setattr(
+        differential_mod.sc.tl,
+        "rank_genes_groups",
+        _fake_rank_genes_groups_factory({"A": ["gene_0", "gene_1"]}),
+    )
+    monkeypatch.setattr(
+        differential_mod,
+        "get_raw_data_source",
+        lambda *_a, **_k: SimpleNamespace(
+            source="raw", X=raw_X, var_names=raw_names, is_integer_counts=True
+        ),
+    )
+    monkeypatch.setattr(
+        differential_mod, "store_analysis_metadata", lambda *a, **k: None
+    )
+    monkeypatch.setattr(
+        differential_mod, "export_analysis_result", lambda *a, **k: None
+    )
+
+    params = DifferentialExpressionParameters(
+        group_key="cluster", group1="A", group2="B", n_top_genes=2
+    )
+    result = await differential_expression("d", ctx, params)
+
+    library = raw_X.sum(axis=1)
+    normalized = raw_X * (np.median(library) / library)[:, None]
+    groups = adata.obs["cluster"].to_numpy()
+    mean_a = normalized[groups == "A"][:, [0, 1]].mean(axis=0)
+    mean_b = normalized[groups == "B"][:, [0, 1]].mean(axis=0)
+    expected = np.log2((mean_a + 1.0) / (mean_b + 1.0)).mean()
+    assert result.statistics["mean_log2fc"] == pytest.approx(expected)

@@ -842,7 +842,9 @@ def test_analyze_getis_ord_fdr_branch_adds_corrected_pvalues(
     )
 
     class _FakeGLocal:
-        def __init__(self, y, w, transform="R", star=True, seed=None):
+        def __init__(
+            self, y, w, transform="R", star=True, keep_simulations=True, seed=None
+        ):
             del w, transform, star
             y = np.asarray(y)
             self.Zs = np.where(y >= np.median(y), 2.5, -2.5)
@@ -965,6 +967,8 @@ def test_analyze_spatial_centrality_handles_missing_node_keys(
     fake_nx.betweenness_centrality = lambda _g: {0: 0.2}
 
     monkeypatch.setitem(__import__("sys").modules, "networkx", fake_nx)
+    # Without igraph the networkx path runs; it backfills missing nodes.
+    monkeypatch.setitem(__import__("sys").modules, "igraph", None)
     monkeypatch.setattr(ss, "require", _required_dependency)
 
     with pytest.warns(UserWarning, match="Centrality computation incomplete"):
@@ -1298,7 +1302,9 @@ def test_analyze_getis_ord_bonferroni_branch_adds_corrected_columns(
     )
 
     class _FakeGLocal:
-        def __init__(self, y, w, transform="R", star=True, seed=None):
+        def __init__(
+            self, y, w, transform="R", star=True, keep_simulations=True, seed=None
+        ):
             del w, transform, star
             n = len(np.asarray(y))
             self.Zs = np.tile(np.array([2.2, -2.2, 0.0, 1.2]), int(np.ceil(n / 4)))[:n]
@@ -1584,7 +1590,10 @@ def test_analyze_join_count_success_and_wraps_runtime_error(
             self.ww = 7.0
             self.bw = 5.0
             self.J = 23.0
-            self.p_sim = 0.04
+            # esda's attribute names; Join_Counts has no plain p_sim.
+            self.p_sim_autocorr_pos = 0.04
+            self.p_sim_bb = 0.03
+            self.p_sim_bw = 0.97
 
     fake_esda_join_counts = ModuleType("esda.join_counts")
     fake_esda_join_counts.Join_Counts = _FakeJoinCounts
@@ -1604,7 +1613,15 @@ def test_analyze_join_count_success_and_wraps_runtime_error(
         analysis_type="join_count", cluster_key="binary", n_neighbors=4
     )
     out = ss._analyze_join_count(adata, jc_params, DummyCtx(adata))
-    assert out == {"bb": 11.0, "ww": 7.0, "bw": 5.0, "J": 23.0, "p_value": 0.04}
+    assert out == {
+        "bb": 11.0,
+        "ww": 7.0,
+        "bw": 5.0,
+        "J": 23.0,
+        "p_value": 0.04,
+        "p_value_bb": 0.03,
+        "p_value_bw": 0.97,
+    }
 
     class _BrokenJoinCounts:
         def __init__(self, *_args, **_kwargs):
@@ -1716,6 +1733,8 @@ def test_analyze_spatial_centrality_fallback_kneighbors_graph_path(
     fake_nx.closeness_centrality = lambda _g: {i: 0.2 for i in range(n_nodes)}
     fake_nx.betweenness_centrality = lambda _g: {i: 0.3 for i in range(n_nodes)}
     monkeypatch.setattr(ss, "require", lambda *_args, **_kwargs: fake_nx)
+    # The networkx path, which runs when igraph is unavailable.
+    monkeypatch.setitem(__import__("sys").modules, "igraph", None)
 
     fake_sklearn_neighbors = ModuleType("sklearn.neighbors")
     fake_sklearn_neighbors.kneighbors_graph = lambda *_args, **_kwargs: eye(
@@ -1760,7 +1779,7 @@ def test_analyze_local_moran_success_with_fdr_and_persists_obs_uns(
             self.weights = weights
 
     class _FakeMoranLocal:
-        def __init__(self, expr, w, permutations, seed=None):
+        def __init__(self, expr, w, permutations, seed=None, keep_simulations=True):
             del w, permutations
             n = len(expr)
             self.Is = np.linspace(0.0, 1.0, n)
@@ -1826,7 +1845,7 @@ def test_analyze_local_moran_dense_connectivity_and_no_fdr_branch(
             self.weights = weights
 
     class _FakeMoranLocal:
-        def __init__(self, expr, w, permutations, seed=None):
+        def __init__(self, expr, w, permutations, seed=None, keep_simulations=True):
             del expr, w, permutations
             n = adata.n_obs
             self.Is = np.linspace(0.1, 1.0, n)
@@ -1876,7 +1895,9 @@ def test_analyze_local_moran_preserves_fdr_dependency_error(
             pass
 
     class _FakeMoranLocal:
-        def __init__(self, expr, _weights, permutations, seed=None):
+        def __init__(
+            self, expr, _weights, permutations, seed=None, keep_simulations=True
+        ):
             del permutations
             n = len(expr)
             self.Is = np.zeros(n)
@@ -1998,6 +2019,7 @@ def test_analyze_spatial_centrality_wraps_internal_errors(
     fake_nx.closeness_centrality = lambda *_args, **_kwargs: {}
     fake_nx.betweenness_centrality = lambda *_args, **_kwargs: {}
     monkeypatch.setattr(ss, "require", lambda *_args, **_kwargs: fake_nx)
+    monkeypatch.setitem(__import__("sys").modules, "igraph", None)
 
     with pytest.raises(
         ProcessingError, match="Spatial centrality analysis failed: centrality failed"

@@ -499,7 +499,7 @@ async def test_validate_ccc_params_cellphonedb_warns_low_gene_and_cell_counts(
     monkeypatch.setattr(
         ccc,
         "get_raw_data_source",
-        lambda _adata, prefer_complete_genes=True: type(
+        lambda _adata, prefer_complete_genes=True, copy_raw=True: type(
             "Raw", (), {"var_names": list(range(300))}
         )(),
     )
@@ -588,10 +588,14 @@ async def test_analyze_cell_communication_spatial_writes_obsm_scores(
     assert out.analysis_type == "spatial"
     committed = ctx.committed
     assert committed is not adata
-    # Shared keys still written for viz backward compatibility
-    assert ccc.CCC_SPATIAL_SCORES_KEY in committed.obsm
-    assert ccc.CCC_SPATIAL_PVALS_KEY in committed.obsm
-    # Per-method keys also written
+    # One copy per matrix: the per-method obsm keys, named in method_data.
+    assert ccc.CCC_SPATIAL_SCORES_KEY not in committed.obsm
+    assert ccc.CCC_SPATIAL_PVALS_KEY not in committed.obsm
+    for key in ("ccc", "ccc_liana"):
+        method_data = committed.uns[key]["method_data"]
+        assert "spatial_scores" not in method_data
+        assert method_data["spatial_scores_obsm_key"] == "ccc_spatial_scores_liana"
+    # The per-method keys hold them
     assert "ccc_spatial_scores_liana" in committed.obsm
     assert "ccc_spatial_pvals_liana" in committed.obsm
     # Metadata points to per-method keys (not shared)
@@ -1127,8 +1131,10 @@ def test_integrate_autocrine_detection_cellchat_prob_matrix_branch():
 
     ccc._integrate_autocrine_detection(storage, n_top=2)
 
+    # Without p-values every nonzero autocrine probability is a loop, ranked
+    # by that probability (L3^R3 at 2.0 before L1^R1 at 1.0).
     assert storage.autocrine.n_loops == 2
-    assert storage.autocrine.top_pairs == ["L1^R1", "L3^R3"]
+    assert storage.autocrine.top_pairs == ["L3^R3", "L1^R1"]
 
 
 def _install_fake_cellphonedb_download(
@@ -1650,6 +1656,82 @@ async def test_analyze_communication_cellphonedb_success_with_correction_stats(
     else:
         assert captured_kwargs["debug_seed"] == debug_seed
         assert captured_kwargs["threads"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("correction", ["fdr_bh", "none"])
+async def test_cellphonedb_autocrine_loops_need_the_autocrine_entry_called(
+    minimal_spatial_adata, monkeypatch: pytest.MonkeyPatch, correction
+):
+    """A loop is an L-R pair whose sender == receiver entry is itself called
+    significant, with the threshold and correction behind n_significant."""
+    import types
+
+    adata = minimal_spatial_adata.copy()
+    adata.obs["cell_type"] = pd.Categorical(
+        ["T"] * (adata.n_obs // 2) + ["B"] * (adata.n_obs - adata.n_obs // 2)
+    )
+    pairs = ["L1^R1", "L2^R2", "L3^R3"]
+    columns = ["B|B", "B|T", "T|B", "T|T"]
+    means = pd.DataFrame(
+        np.full((3, 4), 0.5), index=["p1", "p2", "p3"], columns=columns
+    )
+    means.insert(0, "interacting_pair", pairs)
+    pvals = pd.DataFrame(
+        [
+            # Significant through T|B only. T|T passes 0.05 uncorrected but
+            # not after BH over the four cell-type pairs (0.04 * 4 / 2).
+            [0.9, 0.9, 0.001, 0.04],
+            # The autocrine entry itself is significant.
+            [0.5, 0.5, 0.5, 0.001],
+            # B|B sits exactly at the threshold, which p < 0.05 excludes.
+            [0.05, 0.9, 0.01, 0.9],
+        ],
+        index=["p1", "p2", "p3"],
+        columns=columns,
+    )
+
+    def _call(**_kwargs):
+        return {
+            "deconvoluted": pd.DataFrame(),
+            "means": means,
+            "pvalues": pvals,
+            "significant_means": means.copy(),
+        }
+
+    _patch_required_module(
+        monkeypatch,
+        "cellphonedb.src.core.methods.cpdb_statistical_analysis_method",
+        types.SimpleNamespace(call=_call),
+    )
+    monkeypatch.setattr(ccc, "require", _required_dependency)
+    monkeypatch.setattr(
+        ccc, "_ensure_cellphonedb_database", lambda *_a, **_k: "/tmp/fake_cpdb.zip"
+    )
+    params = CellCommunicationParameters(
+        method="cellphonedb",
+        species="human",
+        cell_type_key="cell_type",
+        cellphonedb_use_microenvironments=False,
+        cellphonedb_pvalue=0.05,
+        cellphonedb_correction_method=correction,
+    )
+
+    out = await ccc._analyze_communication_cellphonedb(adata, params, DummyCtx())
+    ccc._integrate_autocrine_detection(out, n_top=10)
+
+    calls = out.method_data["significant_pair_mask"]
+    assert list(calls.columns) == columns
+    # The per-entry call is what n_significant counts.
+    assert out.n_significant == int(calls.to_numpy().any(axis=1).sum())
+    if correction == "fdr_bh":
+        assert not calls.loc["p1", "T|T"]
+        assert out.autocrine.top_pairs == ["L2^R2"]
+    else:
+        # Uncorrected, L1's T|T (0.04) is called; L3's B|B (0.05) is not.
+        assert calls.loc["p1", "T|T"] and not calls.loc["p3", "B|B"]
+        assert set(out.autocrine.top_pairs) == {"L1^R1", "L2^R2"}
+    assert out.autocrine.n_loops == len(out.autocrine.top_pairs)
 
 
 @pytest.mark.asyncio

@@ -596,7 +596,9 @@ async def test_compare_conditions_min_samples_guard_for_condition2(
             self.X = X
             self.var_names = var_names
 
-    def _raw_source(_adata, *, prefer_complete_genes, require_integer_counts):
+    def _raw_source(
+        _adata, *, prefer_complete_genes, require_integer_counts, copy_raw=True
+    ):
         assert prefer_complete_genes is True
         assert require_integer_counts is True
         return _RawStub(adata.X, adata.var_names)
@@ -628,7 +630,9 @@ async def test_compare_conditions_min_samples_guard_for_condition1(
             self.X = X
             self.var_names = var_names
 
-    def _raw_source(_adata, *, prefer_complete_genes, require_integer_counts):
+    def _raw_source(
+        _adata, *, prefer_complete_genes, require_integer_counts, copy_raw=True
+    ):
         assert prefer_complete_genes is True
         assert require_integer_counts is True
         return _RawStub(adata.X, adata.var_names)

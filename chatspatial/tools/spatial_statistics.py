@@ -187,15 +187,23 @@ async def _warn_about_groups_without_a_neighbourhood(
     if connectivities is None:
         return
 
-    labels = adata.obs[cluster_key].to_numpy()
-    isolated: list[tuple[str, int]] = []
-    for group in pd.unique(labels):
-        members = labels == group
-        size = int(members.sum())
-        if size == 0:
-            continue
-        if connectivities[members][:, members].sum() == 0:
-            isolated.append((str(group), size))
+    # One pass over the edges instead of slicing the graph once per group.
+    # Codes follow order of appearance (pd.unique's order); missing labels
+    # get -1 and belong to no group.
+    codes, groups = pd.factorize(adata.obs[cluster_key].to_numpy())
+    edges = connectivities.tocoo()
+    internal = (codes[edges.row] == codes[edges.col]) & (codes[edges.row] >= 0)
+    internal_weight = np.bincount(
+        codes[edges.row][internal],
+        weights=np.abs(edges.data[internal]),
+        minlength=len(groups),
+    )
+    sizes = np.bincount(codes[codes >= 0], minlength=len(groups))
+    isolated: list[tuple[str, int]] = [
+        (str(group), int(size))
+        for group, size, weight in zip(groups, sizes, internal_weight, strict=True)
+        if size > 0 and weight == 0
+    ]
 
     if not isolated:
         return
@@ -1163,6 +1171,7 @@ def _analyze_gearys_c(
         mode="geary",
         genes=genes,
         n_perms=params.moran_n_perms,
+        two_tailed=params.moran_two_tailed,
         n_jobs=_get_optimal_n_jobs(adata.n_obs, params.n_jobs),
         backend=params.backend,
         seed=_ANALYSIS_SEEDS["geary"],
@@ -1445,8 +1454,15 @@ def _analyze_getis_ord(
             # OPTIMIZATION: Direct indexing from pre-extracted dense matrix (fast!)
             y = y_all_genes[:, i].astype(np.float64)
 
+            # keep_simulations=False: p_sim and Zs do not depend on it, and
+            # keeping them stores an n_spots x permutations array per gene.
             local_g = getisord.G_Local(
-                y, w, transform="R", star=True, seed=_ANALYSIS_SEEDS["getis_ord"]
+                y,
+                w,
+                transform="R",
+                star=True,
+                keep_simulations=False,
+                seed=_ANALYSIS_SEEDS["getis_ord"],
             )
 
             # Collect results (don't assign to obs yet - causes fragmentation)
@@ -1691,7 +1707,7 @@ def _analyze_bivariate_moran(
         raise ProcessingError(f"Bivariate Moran's I failed: {e}") from e
 
     # Build result dict
-    result_dict = {
+    result_dict: dict[str, Any] = {
         "n_pairs_analyzed": len(results),
         "bivariate_morans_i": results,
         "mean_bivariate_i": float(np.mean(list(results.values()))) if results else 0,
@@ -1700,6 +1716,22 @@ def _analyze_bivariate_moran(
     # Store results in adata.uns for persistence and export
     adata.uns["bivariate_moran"] = result_dict
 
+    # Pairs naming a gene that is not in the matrix were skipped; say so
+    # rather than returning fewer pairs than were asked for.
+    skipped = [
+        f"{gene1}_vs_{gene2}"
+        for gene1, gene2 in gene_pairs
+        if gene1 not in adata.var_names or gene2 not in adata.var_names
+    ]
+    if skipped:
+        return {
+            **result_dict,
+            "skipped_pairs": skipped,
+            "warnings": [
+                f"Bivariate Moran's I skipped {len(skipped)} gene pair(s) with a "
+                f"gene absent from the expression matrix: {skipped[:5]}."
+            ],
+        }
     return result_dict
 
 
@@ -1734,7 +1766,14 @@ def _analyze_join_count(
             - ww: Number of White-White joins
             - bw: Number of Black-White joins
             - J: Total number of joins
-            - p_value: Significance level from permutation test
+            - p_value: One-sided permutation p-value for positive spatial
+              autocorrelation, esda's ``p_sim_autocorr_pos``: the share of
+              permutations with at least as many like-with-like joins
+              (BB + WW) as observed, (count + 1) / (permutations + 1). It does
+              not depend on which label is coded 1.
+            - p_value_bb: esda's ``p_sim_bb``, upper tail of the BB joins alone
+            - p_value_bw: esda's ``p_sim_bw``, upper tail of the BW joins, a
+              test of negative autocorrelation (dispersion)
 
     Raises:
         ParameterError: If cluster_key has more or less than 2 categories.
@@ -1767,10 +1806,17 @@ def _analyze_join_count(
 
     try:
         coords = require_spatial_coords(adata)
-        w = weights.KNN.from_array(coords, k=params.n_neighbors)
 
-        # Get categorical data (now guaranteed to be 0/1)
-        y = adata.obs[cluster_key].cat.codes.values
+        # Codes of the observed categories: 0/1. The column's own codes number
+        # every declared category, so an unused one (left behind by subsetting)
+        # turns the second label into 2, and a missing label is -1; Join_Counts
+        # needs a 0/1 indicator. Unlabelled spots have no colour to join, so
+        # the weights are built over the labelled spots only.
+        labelled = observed.notna().to_numpy()
+        y = observed.cat.codes.to_numpy()[labelled]
+        if not labelled.all():
+            coords = coords[labelled]
+        w = weights.KNN.from_array(coords, k=params.n_neighbors)
 
         # Compute join counts
         # Join_Counts draws its permutations from NumPy's global RNG and
@@ -1778,13 +1824,26 @@ def _analyze_join_count(
         with _seeded_numpy_global_rng(_ANALYSIS_SEEDS["join_count"]):
             jc = join_counts.Join_Counts(y, w)
 
-        return {
+        result = {
             "bb": float(jc.bb),  # Black-Black joins
             "ww": float(jc.ww),  # White-White joins
             "bw": float(jc.bw),  # Black-White joins
             "J": float(jc.J),  # Total joins
-            "p_value": float(jc.p_sim) if hasattr(jc, "p_sim") else None,
+            # esda names its permutation p-values per statistic; it has no
+            # p_sim, so this field used to be None. Clustering of like labels
+            # is the upper tail of BB + WW joins (p_sim_autocorr_pos).
+            "p_value": float(jc.p_sim_autocorr_pos),
+            "p_value_bb": float(jc.p_sim_bb),
+            "p_value_bw": float(jc.p_sim_bw),
         }
+        n_unlabelled = int((~labelled).sum())
+        if n_unlabelled:
+            result["n_unlabelled_excluded"] = n_unlabelled
+            result["warnings"] = [
+                f"Join Count excluded {n_unlabelled} spots with no label in "
+                f"'{cluster_key}'."
+            ]
+        return result
 
     except ChatSpatialError:
         raise
@@ -1985,8 +2044,10 @@ def _analyze_network_properties(
 
         # Additional metrics for connected graphs
         if properties["is_connected"]:
-            properties["diameter"] = nx.diameter(G)
-            properties["radius"] = nx.radius(G)
+            # usebounds computes the same exact values from a few BFS sweeps
+            # instead of one BFS from every spot.
+            properties["diameter"] = nx.diameter(G, usebounds=True)
+            properties["radius"] = nx.radius(G, usebounds=True)
         else:
             # Analyze largest component
             largest_cc = max(nx.connected_components(G), key=len)
@@ -2018,6 +2079,92 @@ def _analyze_network_properties(
         raise ProcessingError(f"Network properties analysis failed: {e}") from e
 
 
+def _graph_centralities(
+    connectivities: Any,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Degree, closeness and betweenness centrality of every spot, in spot order.
+
+    The values are networkx's (degree_centrality, closeness_centrality with
+    the Wasserman-Faust correction for disconnected graphs, and
+    betweenness_centrality normalized without endpoints), all unweighted.
+    They are computed with igraph's C implementation and converted to those
+    conventions: igraph's closeness averages over the reachable spots only, so
+    it is scaled by (component size - 1) / (n - 1), and isolated spots get 0;
+    igraph counts each unordered pair once, so betweenness is scaled by
+    2 / ((n - 1)(n - 2)). Without igraph, networkx computes them directly.
+    """
+    try:
+        import igraph
+    except ImportError:
+        return _networkx_centralities(connectivities)
+
+    from scipy import sparse
+
+    matrix = sparse.csr_matrix(connectivities)
+    n = matrix.shape[0]
+    # networkx reads the matrix as an undirected graph: an edge wherever
+    # either direction is nonzero, self-loops included.
+    structure = (matrix != 0).astype(np.int8)
+    structure = sparse.triu(structure.maximum(structure.T), k=0).tocoo()
+    graph = igraph.Graph(
+        n=n,
+        edges=np.column_stack([structure.row, structure.col]).tolist(),
+        directed=False,
+    )
+
+    if n <= 1:
+        return np.ones(n), np.zeros(n), np.zeros(n)
+    degree = np.asarray(graph.degree(), dtype=float) / (n - 1)
+
+    closeness = np.asarray(graph.closeness(normalized=True), dtype=float)
+    components = graph.connected_components()
+    component_size = np.asarray(components.sizes())[np.asarray(components.membership)]
+    closeness = np.where(
+        np.isnan(closeness), 0.0, closeness * (component_size - 1) / (n - 1)
+    )
+
+    betweenness = np.asarray(graph.betweenness(directed=False), dtype=float)
+    if n > 2:
+        betweenness = betweenness * 2.0 / ((n - 1) * (n - 2))
+    return degree, closeness, betweenness
+
+
+def _networkx_centralities(
+    connectivities: Any,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """The networkx computation :func:`_graph_centralities` reproduces."""
+    nx = require("networkx", feature="spatial centrality analysis")
+    G = nx.from_scipy_sparse_array(connectivities)
+    degree_centrality = nx.degree_centrality(G)
+    closeness_centrality = nx.closeness_centrality(G)
+    betweenness_centrality = nx.betweenness_centrality(G)
+
+    # networkx keys nodes by integer position, not by obs name.
+    n_nodes = connectivities.shape[0]
+    expected_keys = set(range(n_nodes))
+    missing_degree = expected_keys - set(degree_centrality.keys())
+    missing_closeness = expected_keys - set(closeness_centrality.keys())
+    missing_betweenness = expected_keys - set(betweenness_centrality.keys())
+    if missing_degree or missing_closeness or missing_betweenness:
+        warnings.warn(
+            f"Centrality computation incomplete: "
+            f"missing degree={len(missing_degree)}, "
+            f"closeness={len(missing_closeness)}, "
+            f"betweenness={len(missing_betweenness)} nodes. "
+            f"Graph may have disconnected components.",
+            stacklevel=3,
+        )
+
+    def _ordered(values: dict) -> np.ndarray:
+        return np.array([values.get(i, 0.0) for i in range(n_nodes)], dtype=float)
+
+    return (
+        _ordered(degree_centrality),
+        _ordered(closeness_centrality),
+        _ordered(betweenness_centrality),
+    )
+
+
 def _analyze_spatial_centrality(
     adata: ad.AnnData,
     params: SpatialStatisticsParameters,
@@ -2025,7 +2172,6 @@ def _analyze_spatial_centrality(
 ) -> dict[str, Any]:
     """Compute various centrality measures for spatial network."""
     cluster_key = params.cluster_key
-    nx = require("networkx", feature="spatial centrality analysis")
 
     try:
         # Get connectivity matrix
@@ -2039,44 +2185,7 @@ def _analyze_spatial_centrality(
                 coords, n_neighbors=params.n_neighbors, mode="connectivity"
             )
 
-        # Convert to networkx
-        G = nx.from_scipy_sparse_array(conn_matrix)
-
-        # Compute centrality measures (returns dict with integer keys)
-        degree_centrality = nx.degree_centrality(G)
-        closeness_centrality = nx.closeness_centrality(G)
-        betweenness_centrality = nx.betweenness_centrality(G)
-
-        # FIX: NetworkX returns {0: val0, 1: val1, ...} with integer keys,
-        # but adata.obs_names are strings. We need to extract values in order.
-        # Bug: pd.Series(dict) cannot align integer keys to string obs_names
-        n_nodes = adata.n_obs
-
-        # Validate that all expected node keys exist in centrality results
-        # This catches edge cases like disconnected graphs or isolated nodes
-        expected_keys = set(range(n_nodes))
-        missing_degree = expected_keys - set(degree_centrality.keys())
-        missing_closeness = expected_keys - set(closeness_centrality.keys())
-        missing_betweenness = expected_keys - set(betweenness_centrality.keys())
-
-        if missing_degree or missing_closeness or missing_betweenness:
-            warnings.warn(
-                f"Centrality computation incomplete: "
-                f"missing degree={len(missing_degree)}, "
-                f"closeness={len(missing_closeness)}, "
-                f"betweenness={len(missing_betweenness)} nodes. "
-                f"Graph may have disconnected components.",
-                stacklevel=2,
-            )
-
-        # Use .get() with default 0.0 for missing nodes (isolated/disconnected)
-        degree_vals = np.array([degree_centrality.get(i, 0.0) for i in range(n_nodes)])
-        closeness_vals = np.array(
-            [closeness_centrality.get(i, 0.0) for i in range(n_nodes)]
-        )
-        betweenness_vals = np.array(
-            [betweenness_centrality.get(i, 0.0) for i in range(n_nodes)]
-        )
+        degree_vals, closeness_vals, betweenness_vals = _graph_centralities(conn_matrix)
 
         # Store in adata.obs (directly as numpy array)
         adata.obs["degree_centrality"] = degree_vals
@@ -2102,11 +2211,9 @@ def _analyze_spatial_centrality(
             "centrality_computed": True,
             "cluster_centrality": centrality_stats,
             "global_stats": {
-                "mean_degree": float(np.mean(list(degree_centrality.values()))),
-                "mean_closeness": float(np.mean(list(closeness_centrality.values()))),
-                "mean_betweenness": float(
-                    np.mean(list(betweenness_centrality.values()))
-                ),
+                "mean_degree": float(np.mean(degree_vals)),
+                "mean_closeness": float(np.mean(closeness_vals)),
+                "mean_betweenness": float(np.mean(betweenness_vals)),
             },
         }
         adata.uns["spatial_centrality"] = result
@@ -2116,6 +2223,28 @@ def _analyze_spatial_centrality(
         raise
     except Exception as e:
         raise ProcessingError(f"Spatial centrality analysis failed: {e}") from e
+
+
+def _exact_permutation_pvalues(p_values: Any, permutations: int) -> np.ndarray:
+    """Restore permutation p-values to the exact float64 multiples they are.
+
+    A permutation p-value is (count + 1) / (permutations + 1), a multiple of
+    1 / (permutations + 1). esda returns it in float32 when the simulations are
+    not kept, about 1e-8 off the float64 value it computes when they are.
+    Rounding to the nearest multiple recovers that value bit for bit. If the
+    values are not on that grid (another esda p-value definition), they are
+    returned unchanged in float64.
+    """
+    values = np.asarray(p_values, dtype=np.float64)
+    if not permutations:
+        return values
+    scaled = values * (permutations + 1)
+    finite = np.isfinite(scaled)
+    if not np.allclose(scaled[finite], np.round(scaled[finite]), rtol=0, atol=1e-3):
+        return values
+    exact = values.copy()
+    exact[finite] = np.round(scaled[finite]) / (permutations + 1)
+    return exact
 
 
 def _analyze_local_moran(
@@ -2221,19 +2350,22 @@ def _analyze_local_moran(
             # consistent dtypes (float64) for matrix operations
             expr = expr.astype(np.float64, copy=False)
 
-            # Run PySAL Local Moran's I with permutation testing
+            # Run PySAL Local Moran's I with permutation testing. Not keeping
+            # the simulations saves an n_spots x permutations float64 array
+            # per gene; esda then returns p_sim in float32, restored below.
             lisa = moran.Moran_Local(
                 expr,
                 w,
                 permutations=permutations,
                 seed=_ANALYSIS_SEEDS["local_moran"],
+                keep_simulations=False,
             )
 
             # Store local I values in adata.obs
             adata.obs[f"{gene}_local_morans"] = lisa.Is
 
             # Get p-values from permutation test
-            p_values = lisa.p_sim
+            p_values = _exact_permutation_pvalues(lisa.p_sim, permutations)
 
             # Apply FDR correction if requested
             if use_fdr and permutations > 0:

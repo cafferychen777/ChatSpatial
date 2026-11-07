@@ -82,8 +82,12 @@ logger = logging.getLogger(__name__)
 
 # Storage keys (single source of truth)
 CCC_UNS_KEY = "ccc"  # Main storage in adata.uns
-CCC_SPATIAL_SCORES_KEY = "ccc_spatial_scores"  # Spatial scores in adata.obsm
-CCC_SPATIAL_PVALS_KEY = "ccc_spatial_pvals"  # Spatial p-values in adata.obsm
+# Shared obsm keys written before 1.7.0; read only for files saved then.
+CCC_SPATIAL_SCORES_KEY = "ccc_spatial_scores"
+CCC_SPATIAL_PVALS_KEY = "ccc_spatial_pvals"
+# method_data fields naming the obsm keys that hold a spatial run's matrices.
+SPATIAL_SCORES_OBSM_FIELD = "spatial_scores_obsm_key"
+SPATIAL_PVALS_OBSM_FIELD = "spatial_pvals_obsm_key"
 # Run-scoped LIANA kernel graph built from liana_bandwidth/liana_cutoff
 _LIANA_CONNECTIVITY_KEY = "liana_kernel_connectivities"
 # Options the FastCCC Cauchy combination merges (its upstream defaults)
@@ -364,6 +368,34 @@ def _normalize_fastccc_matrix(
     return normalized
 
 
+def spatial_ccc_obsm_keys(
+    adata: Any, storage: "CCCStorage", method: Optional[str] = None
+) -> tuple[str, str]:
+    """obsm keys holding the per-observation scores and p-values of a spatial run.
+
+    Runs since 1.7.0 name them in ``method_data``; earlier files carry them
+    under ``ccc_spatial_*_{method}`` or, for the latest run, the shared
+    ``ccc_spatial_scores`` / ``ccc_spatial_pvals`` keys.
+    """
+    scores_key = storage.method_data.get(SPATIAL_SCORES_OBSM_FIELD)
+    pvals_key = storage.method_data.get(SPATIAL_PVALS_OBSM_FIELD)
+    if scores_key is None:
+        if method:
+            scores_key = f"ccc_spatial_scores_{method}"
+        elif CCC_SPATIAL_SCORES_KEY in adata.obsm:
+            scores_key = CCC_SPATIAL_SCORES_KEY
+        else:
+            scores_key = f"ccc_spatial_scores_{storage.method}"
+    if pvals_key is None:
+        if method:
+            pvals_key = f"ccc_spatial_pvals_{method}"
+        elif CCC_SPATIAL_PVALS_KEY in adata.obsm:
+            pvals_key = CCC_SPATIAL_PVALS_KEY
+        else:
+            pvals_key = f"ccc_spatial_pvals_{storage.method}"
+    return str(scores_key), str(pvals_key)
+
+
 def store_ccc_results(adata: Any, storage: CCCStorage) -> None:
     """Store CCC results in unified structure.
 
@@ -468,30 +500,32 @@ async def analyze_cell_communication(
         # === Extract autocrine loops and integrate into storage ===
         _integrate_autocrine_detection(storage, params.plot_top_pairs)
 
+        # === Per-observation spatial matrices: one copy, in obsm ===
+        # Dense n_obs x n_LR scores and p-values are stored once, under the
+        # per-method obsm keys the metadata points to. The uns snapshots keep
+        # only those key names: storing the arrays there too, and under the
+        # shared obsm keys, wrote every matrix four times to h5ad.
+        spatial_scores = storage.method_data.pop("spatial_scores", None)
+        spatial_pvals = storage.method_data.pop("spatial_pvals", None)
+        if storage.analysis_type == "spatial" and spatial_scores is not None:
+            method_scores_key = f"ccc_spatial_scores_{params.method}"
+            adata.obsm[method_scores_key] = spatial_scores
+            storage.method_data[SPATIAL_SCORES_OBSM_FIELD] = method_scores_key
+            if spatial_pvals is not None:
+                method_pvals_key = f"ccc_spatial_pvals_{params.method}"
+                adata.obsm[method_pvals_key] = spatial_pvals
+                storage.method_data[SPATIAL_PVALS_OBSM_FIELD] = method_pvals_key
+            # Matrices of an earlier run under the shared keys would now
+            # describe a different analysis than uns['ccc'].
+            for legacy_key in (CCC_SPATIAL_SCORES_KEY, CCC_SPATIAL_PVALS_KEY):
+                adata.obsm.pop(legacy_key, None)
+
         # === Store results in unified structure ===
         store_ccc_results(adata, storage)
 
         # Per-method snapshot so earlier metadata remains valid
         method_ccc_key = f"ccc_{params.method}"
         adata.uns[method_ccc_key] = storage.to_dict()
-
-        # === Store spatial data in obsm if applicable ===
-        if (
-            storage.analysis_type == "spatial"
-            and "spatial_scores" in storage.method_data
-        ):
-            # Shared keys for viz backward compatibility
-            adata.obsm[CCC_SPATIAL_SCORES_KEY] = storage.method_data["spatial_scores"]
-            if "spatial_pvals" in storage.method_data:
-                adata.obsm[CCC_SPATIAL_PVALS_KEY] = storage.method_data["spatial_pvals"]
-
-            # Per-method copies for provenance (metadata points here)
-            method_scores_key = f"ccc_spatial_scores_{params.method}"
-            adata.obsm[method_scores_key] = storage.method_data["spatial_scores"]
-            method_pvals_key: str | None = None
-            if "spatial_pvals" in storage.method_data:
-                method_pvals_key = f"ccc_spatial_pvals_{params.method}"
-                adata.obsm[method_pvals_key] = storage.method_data["spatial_pvals"]
 
         # === Store scientific metadata for reproducibility ===
         from ..utils.adata_utils import store_analysis_metadata
@@ -674,7 +708,10 @@ async def _validate_ccc_params(
     elif params.method == "cellphonedb":
         validate_obs_column(adata, params.cell_type_key, "Cell type")
         _reject_pipe_in_labels(adata, params)
-        raw_result = get_raw_data_source(adata, prefer_complete_genes=True)
+        # Only the gene count is read; the matrix is not copied.
+        raw_result = get_raw_data_source(
+            adata, prefer_complete_genes=True, copy_raw=False
+        )
         if len(raw_result.var_names) < 5000:
             await ctx.warning(
                 f"Gene count ({len(raw_result.var_names)}) is relatively low. "
@@ -760,7 +797,21 @@ def _integrate_autocrine_detection(storage: CCCStorage, n_top: int) -> None:
             # significance -- not "strength > 0" -- decides what is a loop.
             pvalues = storage.pvalues
             pvalue_cols = _cell_pair_columns(pvalues, self_only=True)
-            if pvalues is not None and pvalue_cols and len(pvalues) == len(results):
+            pair_calls = storage.method_data.get("significant_pair_mask")
+            self_calls = (
+                [
+                    column
+                    for column in pair_calls.columns
+                    if str(column).partition("|")[0] == str(column).partition("|")[2]
+                ]
+                if isinstance(pair_calls, pd.DataFrame)
+                else []
+            )
+            if self_calls and len(pair_calls) == len(results):
+                # The backend's own call on the autocrine entry itself: same
+                # threshold and multiple-testing correction as n_significant.
+                mask = pair_calls[self_calls].to_numpy(dtype=bool).any(axis=1).copy()
+            elif pvalues is not None and pvalue_cols and len(pvalues) == len(results):
                 threshold = float(storage.statistics.get("pvalue_threshold", 0.05))
                 significant = (pvalues[pvalue_cols] <= threshold).any(axis=1)
                 # Pandas 3 may expose a read-only NumPy view under copy-on-write.
@@ -799,20 +850,31 @@ def _integrate_autocrine_detection(storage: CCCStorage, n_top: int) -> None:
         # CellChat: extract diagonal from 3D probability matrix
         prob_matrix = storage.method_data["prob_matrix"]
         if prob_matrix is not None and len(prob_matrix.shape) == 3:
-            n_cell_types = prob_matrix.shape[0]
             if len(storage.lr_pairs) != prob_matrix.shape[2]:
                 raise ProcessingError(
                     "CellChat LR pair metadata does not match the probability matrix: "
                     f"received {len(storage.lr_pairs)} pairs for shape "
                     f"{prob_matrix.shape}."
                 )
-            # Sum diagonal probabilities
-            autocrine_probs = np.sum(
-                [prob_matrix[i, i, :] for i in range(n_cell_types)], axis=0
-            )
-            autocrine_mask = autocrine_probs > 0
+            # Diagonal (sender == receiver) entries, interactions last.
+            diagonal_probs = np.einsum("iij->ij", prob_matrix)
+            # A loop is an autocrine entry CellChat itself calls significant
+            # (p < 0.05 with nonzero probability, as for n_significant), not
+            # any entry with a probability above zero.
+            pval_matrix = storage.method_data.get("pval_matrix")
+            if pval_matrix is not None and np.shape(pval_matrix) == prob_matrix.shape:
+                called = (np.einsum("iij->ij", pval_matrix) < 0.05) & (
+                    diagonal_probs > 0
+                )
+            else:
+                called = diagonal_probs > 0
+            autocrine_mask = called.any(axis=0)
             if autocrine_mask.any():
-                autocrine_pairs = np.asarray(storage.lr_pairs)[autocrine_mask].tolist()
+                # Strongest first, by the autocrine probability that was called.
+                strength = np.where(called, diagonal_probs, 0.0).sum(axis=0)
+                order = np.argsort(-strength, kind="stable")
+                order = order[autocrine_mask[order]]
+                autocrine_pairs = np.asarray(storage.lr_pairs)[order].tolist()
                 unique_pairs = _unique_standardized_lr_pairs(autocrine_pairs)
                 storage.autocrine = CCCAutocrine(
                     n_loops=len(unique_pairs),
@@ -910,6 +972,15 @@ def _get_liana_resource_name(species: str, resource_preference: str) -> str:
         return resource_preference
 
 
+def _liana_pair_labels(liana_res: pd.DataFrame) -> list[str]:
+    """``LIGAND^RECEPTOR`` label of every row of a LIANA result table, in order."""
+    return (
+        liana_res["ligand_complex"].astype(str)
+        + "^"
+        + liana_res["receptor_complex"].astype(str)
+    ).tolist()
+
+
 def _run_liana_cluster_analysis(
     adata: Any,
     params: CellCommunicationParameters,
@@ -963,21 +1034,15 @@ def _run_liana_cluster_analysis(
     top_lr_pairs: list[str] = []
 
     if "magnitude_rank" in liana_res.columns and len(liana_res) > 0:
-        # All LR pairs
-        lr_pairs = [
-            f"{row['ligand_complex']}^{row['receptor_complex']}"
-            for _, row in liana_res.iterrows()
-        ]
+        # All LR pairs. One vectorized concatenation instead of iterrows, which
+        # builds a Series per row of a table with one row per cell-type pair.
+        lr_pairs = _liana_pair_labels(liana_res)
         # Top pairs by magnitude rank. The same pair is scored once per
         # cell-type pair, so rank everything and then keep the best distinct
         # pairs -- truncating first would return fewer pairs than requested.
         ranked = liana_res.sort_values("magnitude_rank")
         top_lr_pairs = _top_unique_lr_pairs(
-            (
-                f"{row['ligand_complex']}^{row['receptor_complex']}"
-                for _, row in ranked.iterrows()
-            ),
-            params.plot_top_pairs,
+            _liana_pair_labels(ranked), params.plot_top_pairs
         )
 
     # Build unified storage structure
@@ -1309,6 +1374,58 @@ def _restore_cellphonedb_labels(table: Any, code_to_label: dict[str, str]) -> An
     return table.rename(columns=_rename)
 
 
+# Characters that make the csv module quote a field (delimiter, quote character
+# and line terminator of the excel-tab dialect used below).
+_CSV_QUOTED_CHARACTERS = ("\t", '"', "\r", "\n")
+
+
+def _write_cellphonedb_counts(
+    path: str, X: Any, var_names: Iterable[str], cell_codes: list[str]
+) -> None:
+    """Write CellPhoneDB's genes x cells counts table, one gene per row.
+
+    Expression is streamed one gene at a time, so the matrix is never
+    densified. Every value is written as ``str()`` of its NumPy scalar, but only
+    the stored non-zero entries are formatted: a spatial matrix is mostly
+    zeros, whose text is the same string every time.
+    """
+    import csv
+
+    import scipy.sparse as sp
+
+    is_sparse = sp.issparse(X)
+    matrix = sp.csc_matrix(X) if is_sparse else np.asarray(X)
+    if is_sparse:
+        # Per-column slices of the buffers must hold each cell once.
+        matrix.sum_duplicates()
+    zero_text = str(matrix.dtype.type(0))
+    n_cells = matrix.shape[0]
+
+    row_text = np.empty(n_cells, dtype=object)
+    with open(path, "w", newline="") as f:
+        writer = csv.writer(f, delimiter="\t")
+        writer.writerow([""] + list(cell_codes))
+        for i, gene_name in enumerate(var_names):
+            if is_sparse:
+                start, end = matrix.indptr[i], matrix.indptr[i + 1]
+                rows = matrix.indices[start:end]
+                values = matrix.data[start:end]
+            else:
+                column = matrix[:, i]
+                # -0.0 compares equal to 0 but is written "-0.0".
+                rows = np.flatnonzero((column != 0) | np.signbit(column))
+                values = column[rows]
+            row_text[:] = zero_text
+            row_text[rows] = values.astype(str)
+            name = str(gene_name)
+            if any(char in name for char in _CSV_QUOTED_CHARACTERS):
+                # Let the csv module quote the name exactly as before.
+                writer.writerow([name, *row_text])
+            else:
+                # Numbers never need quoting, so this is the csv module's line.
+                f.write("\t".join([name, *row_text]) + "\r\n")
+
+
 async def _analyze_communication_cellphonedb(
     adata: Any, params: CellCommunicationParameters, ctx: "ToolContext"
 ) -> CCCStorage:
@@ -1359,13 +1476,7 @@ async def _analyze_communication_cellphonedb(
         )
 
         # Import pandas for DataFrame operations
-        import csv
-
         import pandas as pd
-        import scipy.sparse as sp
-
-        # Check if data is sparse (used for efficient matrix access)
-        is_sparse = sp.issparse(adata_for_analysis.X)
 
         # CellPhoneDB reads its text inputs back with pandas type inference,
         # which turns barcodes such as "0001" into integers that no longer
@@ -1416,25 +1527,12 @@ async def _analyze_communication_cellphonedb(
                 counts_file = os.path.join(temp_dir, "counts.txt")
                 meta_file = os.path.join(temp_dir, "meta.txt")
 
-                # Direct file writing: Stream sparse matrix to CSV without creating DataFrame
-                # Memory-efficient approach: write gene-by-gene instead of toarray()
-                with open(counts_file, "w", newline="") as f:
-                    writer = csv.writer(f, delimiter="\t")
-
-                    # Write header: empty first column + cell codes
-                    header = [""] + cell_codes
-                    writer.writerow(header)
-
-                    # Convert to CSC for efficient column access (genes)
-                    if is_sparse:
-                        X_csc = adata_for_analysis.X.tocsc()
-                    else:
-                        X_csc = adata_for_analysis.X
-
-                    # Write gene-by-gene (memory constant)
-                    for i, gene_name in enumerate(adata_for_analysis.var_names):
-                        gene_expression = to_dense(X_csc[:, i]).flatten()
-                        writer.writerow([gene_name] + list(gene_expression))
+                _write_cellphonedb_counts(
+                    counts_file,
+                    adata_for_analysis.X,
+                    adata_for_analysis.var_names,
+                    cell_codes,
+                )
 
                 meta_df.to_csv(meta_file, sep="\t", index=False)
 
@@ -1566,10 +1664,17 @@ async def _analyze_communication_cellphonedb(
         n_cell_type_pairs = pval_array.shape[1]
         n_lr_pairs_total = pval_array.shape[0]
 
+        # Which (L-R pair, cell-type pair) entries are called significant; an
+        # L-R pair is significant when any of its entries is. Autocrine loops
+        # read the sender == receiver entries of this same call.
+        significant_entries = np.zeros(pval_array.shape, dtype=bool)
+
         if correction_method == "none":
             # No correction: use minimum p-value (not recommended)
             min_pvals = np.nanmin(pval_array, axis=1)
             mask = min_pvals < threshold
+            with np.errstate(invalid="ignore"):
+                significant_entries = pval_array < threshold
 
             await ctx.warning(
                 f"Multiple testing correction disabled. With {n_cell_type_pairs} cell type pairs, consider using 'fdr_bh' or 'bonferroni'."
@@ -1618,6 +1723,8 @@ async def _analyze_communication_cellphonedb(
                         ctx=ctx,
                         feature="CellPhoneDB interaction p-value correction",
                     )
+
+                significant_entries[i, valid_mask_lr] = reject_this_lr
 
                 # This L-R pair is significant if ANY cell type pair
                 # is significant after correction
@@ -1716,6 +1823,16 @@ async def _analyze_communication_cellphonedb(
                 # Row-aligned with `results`; lets autocrine detection reuse the
                 # correction applied here instead of re-deriving it.
                 "significant_lr_mask": np.asarray(mask, dtype=bool),
+                # The same call per cell-type pair (columns of `pvalues`).
+                "significant_pair_mask": (
+                    pd.DataFrame(
+                        significant_entries,
+                        index=pvalues.index,
+                        columns=ct_pair_cols,
+                    )
+                    if ct_pair_cols
+                    else None
+                ),
             },
         )
 
