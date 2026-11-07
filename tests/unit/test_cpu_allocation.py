@@ -56,8 +56,11 @@ def test_spatial_statistics_all_cores_means_the_allocation(
     monkeypatch: pytest.MonkeyPatch,
 ):
     monkeypatch.setattr(st, "allocated_cpu_count", lambda: 8)
+    monkeypatch.setattr(os, "cpu_count", lambda: 256)
     assert st._get_optimal_n_jobs(100_000, -1) == 8
     assert st._get_optimal_n_jobs(100_000, 3) == 3
+    # The size-based default stays a fixed number: squidpy's permutation
+    # p-values depend on the worker count.
     assert st._get_optimal_n_jobs(100_000, None) == 4
-    monkeypatch.setattr(st, "allocated_cpu_count", lambda: 1)
-    assert st._get_optimal_n_jobs(3_000, None) == 1
+    assert st._get_optimal_n_jobs(3_000, None) == 2
+    assert st._get_optimal_n_jobs(500, None) == 1

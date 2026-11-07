@@ -172,6 +172,8 @@ def test_getis_ord_matches_esda_with_simulations_kept():
             w,
             transform="R",
             star=True,
+            # esda's default n_jobs=-1 starts a process per machine core.
+            n_jobs=1,
             seed=ss._ANALYSIS_SEEDS["getis_ord"],
         )
         np.testing.assert_array_equal(

@@ -1012,21 +1012,24 @@ def _seeded_numpy_global_rng(seed: int):
 
 def _get_optimal_n_jobs(n_obs: int, requested_n_jobs: Optional[int] = None) -> int:
     """Determine optimal number of parallel jobs based on data size."""
-    # "All cores" means the CPUs this process was allocated, not every core of
-    # the machine (os.cpu_count() reports a whole cluster node).
-    n_cpus = allocated_cpu_count()
+    import os
+
     if requested_n_jobs is not None:
         if requested_n_jobs == -1:
-            return n_cpus
+            # "All cores" means the CPUs this process was allocated, not every
+            # core of the machine (os.cpu_count() reports a whole cluster node).
+            return allocated_cpu_count()
         return requested_n_jobs
 
-    # Smart defaults based on data size
+    # Smart defaults based on data size. squidpy's permutation p-values depend
+    # on the worker count, so these stay fixed numbers rather than following
+    # the allocation.
     if n_obs < 1000:
         return 1  # Single thread for small data
     elif n_obs < 5000:
-        return min(2, n_cpus)
+        return min(2, os.cpu_count() or 1)
     else:
-        return min(4, n_cpus)
+        return min(4, os.cpu_count() or 1)
 
 
 # ============================================================================
@@ -1443,6 +1446,9 @@ def _analyze_getis_ord(
         coords = require_spatial_coords(adata)
         w = weights.KNN.from_array(coords, k=params.n_neighbors)
         w.transform = "r"
+        # n_jobs=None picks by size; Getis-Ord's per-gene worker start-up costs
+        # more than it saves on Visium-sized data, so 1 stays the default.
+        n_jobs = _get_optimal_n_jobs(adata.n_obs, params.n_jobs)
 
         # OPTIMIZATION: Extract all genes at once before loop (batch extraction)
         # This provides 50-150x speedup by avoiding repeated AnnData slicing overhead
@@ -1464,9 +1470,10 @@ def _analyze_getis_ord(
                 transform="R",
                 star=True,
                 keep_simulations=False,
-                # esda's default n_jobs=-1 means os.cpu_count() worker
-                # processes: every core of the machine, not of the allocation.
-                n_jobs=allocated_cpu_count(),
+                # esda's own default n_jobs=-1 means os.cpu_count() worker
+                # processes: every core of a cluster node, however few the job
+                # was allocated. The seeded permutations do not depend on it.
+                n_jobs=n_jobs,
                 seed=_ANALYSIS_SEEDS["getis_ord"],
             )
 

@@ -614,11 +614,13 @@ async def test_own_knn_analyses_report_the_graph_they_used(
 
 
 @pytest.mark.asyncio
-async def test_getis_ord_runs_esda_on_the_allocated_cpus(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(("n_jobs", "expected"), [(1, 1), (3, 3), (-1, 6)])
+async def test_getis_ord_runs_esda_with_the_requested_workers(
+    n_jobs, expected, monkeypatch: pytest.MonkeyPatch
 ):
     # esda's own default (n_jobs=-1) means os.cpu_count(): every core of a
-    # cluster node, however few the job was allocated.
+    # cluster node, however few the job was allocated. ChatSpatial passes the
+    # tool's n_jobs instead, with -1 meaning the allocated CPUs.
     recorded: dict = {}
     _install_fake_esda(monkeypatch, recorded)
     monkeypatch.setattr(st, "allocated_cpu_count", lambda: 6)
@@ -626,10 +628,12 @@ async def test_getis_ord_runs_esda_on_the_allocated_cpus(
     await st.analyze_spatial_statistics(
         "d",
         _Ctx(_adata(n_obs=80)),
-        SpatialStatisticsParameters(analysis_type="getis_ord", genes=["G0"]),
+        SpatialStatisticsParameters(
+            analysis_type="getis_ord", genes=["G0"], n_jobs=n_jobs
+        ),
     )
 
-    assert recorded["getis_n_jobs"] == 6
+    assert recorded["getis_n_jobs"] == expected
 
 
 @pytest.mark.asyncio

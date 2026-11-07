@@ -1039,7 +1039,7 @@ class SpatialStatisticsParameters(StrictParameters):
     # Parallel processing parameters
     n_jobs: Optional[int] = Field(
         1,
-        description="Parallel jobs. 1=none, None=auto, -1=all cores.",
+        description="Parallel jobs. 1=none, None=auto, -1=all allocated CPUs.",
     )
     backend: Literal["loky", "threading", "multiprocessing"] = Field(
         "threading",
