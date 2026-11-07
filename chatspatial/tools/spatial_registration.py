@@ -19,6 +19,7 @@ if TYPE_CHECKING:
 from ..models.analysis import SpatialRegistrationResult
 from ..models.data import RegistrationParameters
 from ..utils.adata_utils import (
+    annotation_candidate,
     ensure_unique_var_names,
     find_common_genes,
     get_spatial_key,
@@ -282,20 +283,33 @@ def _prepare_paste_slices(
     below-expectation value into a zero count and PASTE's KL cost then
     compares the wrong distributions.
     """
+    import anndata as ad_module
     import scanpy as sc
     from scipy import sparse
 
     slices: list["ad.AnnData"] = []
     for i, adata in enumerate(adata_list):
-        s = adata[:, common_genes].copy()
-        if "counts" in s.layers:
-            s.X = s.layers["counts"].copy()
+        # PASTE reads X, the gene names and obsm["spatial"]; the slice holds
+        # only those rather than a copy of every layer and adata.raw.
+        view = adata[:, common_genes]
+        if "counts" in adata.layers:
+            matrix = view.layers["counts"]
             source = "layers['counts']"
-        elif s.raw is not None and pd.Index(common_genes).isin(s.raw.var_names).all():
-            s.X = s.raw[:, common_genes].X.copy()
+        elif (
+            adata.raw is not None
+            and pd.Index(common_genes).isin(adata.raw.var_names).all()
+        ):
+            matrix = adata.raw[:, common_genes].X
             source = "adata.raw"
         else:
+            matrix = view.X
             source = "adata.X"
+        s = ad_module.AnnData(
+            X=matrix.copy(),
+            obs=pd.DataFrame(index=adata.obs_names.copy()),
+            var=pd.DataFrame(index=pd.Index(common_genes)),
+            obsm={"spatial": np.array(adata.obsm[spatial_key], copy=True)},
+        )
         values = s.X.data if sparse.issparse(s.X) else np.asarray(s.X)
         if values.size and np.nanmin(values) < 0:
             raise DataError(
@@ -307,9 +321,6 @@ def _prepare_paste_slices(
             )
         if not sparse.issparse(s.X):
             s.X = np.asarray(s.X)
-        # Guarantee PASTE can read obsm["spatial"]
-        if spatial_key != "spatial":
-            s.obsm["spatial"] = s.obsm[spatial_key]
         sc.pp.normalize_total(s, target_sum=1e4)
         sc.pp.log1p(s)
         slices.append(s)
@@ -722,8 +733,10 @@ async def register_spatial_slices_mcp(
     target_adata = await ctx.get_adata(target_id)
 
     try:
-        source_candidate = source_adata.copy()
-        target_candidate = target_adata.copy()
+        # Registration adds obsm and uns entries (and may make gene names
+        # unique); nothing writes into the matrices, which are shared.
+        source_candidate = annotation_candidate(source_adata)
+        target_candidate = annotation_candidate(target_adata)
 
         expression_sources = None
         if params.method == "stalign" and params.stalign_use_expression:

@@ -13,7 +13,12 @@ import numpy as np
 import pandas as pd
 
 from ...utils.dependency_manager import validate_r_environment
-from ...utils.exceptions import ChatSpatialError, DataError, ProcessingError
+from ...utils.exceptions import (
+    ChatSpatialError,
+    DataError,
+    ParameterError,
+    ProcessingError,
+)
 from .base import (
     R_RANDOM_SEED,
     PreparedDeconvolutionData,
@@ -69,7 +74,13 @@ def deconvolve(
         sc_meta = reference_data.obs[[data.cell_type_key]].copy()
         sc_meta.columns = ["cellType"]
 
-        if sample_key and sample_key in reference_data.obs:
+        if sample_key:
+            if sample_key not in reference_data.obs:
+                raise ParameterError(
+                    f"card_sample_key '{sample_key}' is not a column of the "
+                    "reference data. Available: "
+                    f"{', '.join(map(str, list(reference_data.obs.columns)[:10]))}"
+                )
             sc_meta["sampleInfo"] = reference_data.obs[sample_key]
         else:
             sc_meta["sampleInfo"] = "sample1"

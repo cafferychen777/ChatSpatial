@@ -15,6 +15,7 @@ from ...utils.adata_utils import ensure_categorical
 from ...utils.dependency_manager import require_module
 from ...utils.device_utils import get_accelerator
 from ...utils.exceptions import ChatSpatialError, ProcessingError
+from ..model_seeds import SCVI_RANDOM_SEED, scvi_seed
 from .base import PreparedDeconvolutionData, create_deconvolution_stats
 
 
@@ -65,32 +66,34 @@ def deconvolve(
         plan_kwargs = {"lr": learning_rate}
         accelerator = get_accelerator(prefer_gpu=use_gpu)
 
-        # ===== Stage 1: Train RNAStereoscope =====
-        rna_stereoscope.setup_anndata(ref_data, labels_key=data.cell_type_key)
-        rna_model = rna_stereoscope(ref_data)
+        # Weights, minibatches and splits come from scvi-tools' seed.
+        with scvi_seed():
+            # ===== Stage 1: Train RNAStereoscope =====
+            rna_stereoscope.setup_anndata(ref_data, labels_key=data.cell_type_key)
+            rna_model = rna_stereoscope(ref_data)
 
-        train_kwargs: dict[str, Any] = {
-            "max_epochs": rna_epochs,
-            "batch_size": batch_size,
-            "plan_kwargs": plan_kwargs,
-        }
-        if accelerator == "gpu":
-            train_kwargs["accelerator"] = accelerator
-        rna_model.train(**train_kwargs)
+            train_kwargs: dict[str, Any] = {
+                "max_epochs": rna_epochs,
+                "batch_size": batch_size,
+                "plan_kwargs": plan_kwargs,
+            }
+            if accelerator == "gpu":
+                train_kwargs["accelerator"] = accelerator
+            rna_model.train(**train_kwargs)
 
-        # ===== Stage 2: Train SpatialStereoscope =====
-        spatial_stereoscope.setup_anndata(spatial_data)
-        spatial_model = spatial_stereoscope.from_rna_model(spatial_data, rna_model)
+            # ===== Stage 2: Train SpatialStereoscope =====
+            spatial_stereoscope.setup_anndata(spatial_data)
+            spatial_model = spatial_stereoscope.from_rna_model(spatial_data, rna_model)
 
-        train_kwargs["max_epochs"] = spatial_epochs
-        spatial_model.train(**train_kwargs)
+            train_kwargs["max_epochs"] = spatial_epochs
+            spatial_model.train(**train_kwargs)
 
-        # Extract proportions
-        proportions = pd.DataFrame(
-            spatial_model.get_proportions(),
-            index=spatial_data.obs_names,
-            columns=cell_types,
-        )
+            # Extract proportions
+            proportions = pd.DataFrame(
+                spatial_model.get_proportions(),
+                index=spatial_data.obs_names,
+                columns=cell_types,
+            )
 
         # Create statistics
         stats = create_deconvolution_stats(
@@ -102,6 +105,7 @@ def deconvolve(
             rna_epochs=rna_epochs,
             spatial_epochs=spatial_epochs,
             learning_rate=learning_rate,
+            random_seed=SCVI_RANDOM_SEED,
         )
 
         # Memory cleanup

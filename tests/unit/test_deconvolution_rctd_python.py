@@ -348,3 +348,26 @@ def test_rctd_python_normalizes_full_fit_weights_per_spot(
     assert proportions.iloc[0].tolist() == [0.0, 0.0]  # filtered spot
     assert stats["weights_normalization"]["n_zero_weight_spots"] == 1
     assert stats["weights_normalization"]["raw_row_sum_max"] == pytest.approx(0.48)
+
+
+def test_rctd_python_reports_filtered_rare_types_to_the_client(
+    minimal_spatial_adata,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data = _prepared_data(minimal_spatial_adata)
+    data.reference.obs["cell_type"] = ["A"] * 28 + ["B"] * 27 + ["C"] * 5
+    result = SimpleNamespace(
+        weights=np.tile([0.75, 0.25], (data.n_spots, 1)),
+        cell_type_names=["A", "B"],
+        converged=np.ones(data.n_spots, dtype=bool),
+        pixel_mask=np.ones(data.n_spots, dtype=bool),
+    )
+    monkeypatch.setattr(
+        rctd_python, "require", lambda _name, **_kw: _fake_module(result, {})
+    )
+    monkeypatch.setattr(rctd_python, "_ensure_likelihood_cache", lambda _module: None)
+
+    with pytest.warns(UserWarning, match="Filtering 1 rare types"):
+        _proportions, stats = rctd_python.deconvolve(data, mode="full")
+
+    assert any("['C']" in message for message in stats["_ctx_warnings"])

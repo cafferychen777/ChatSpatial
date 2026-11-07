@@ -38,6 +38,7 @@ from ..utils.adata_utils import (
     validate_adata_basics,
 )
 from ..utils.results_export import export_analysis_result
+from .model_seeds import SCVI_RANDOM_SEED, scvi_seed
 
 logger = logging.getLogger(__name__)
 
@@ -379,7 +380,11 @@ def _run_scvi_integration(
         combined,
         method="scvi",
         batch_key=batch_key,
-        parameters={"batch_key": batch_key, **settings},
+        parameters={
+            "batch_key": batch_key,
+            **settings,
+            "random_seed": SCVI_RANDOM_SEED,
+        },
         results_keys={"obsm": ["X_scvi"]},
     )
     return combined
@@ -454,8 +459,19 @@ def _compute_integration_pca(combined: ad.AnnData, n_pcs: int) -> None:
     )
 
 
-def _prepare_classical_integration(combined: ad.AnnData, n_pcs: int) -> ad.AnnData:
-    """Select HVGs, remove constant genes, scale, and compute PCA."""
+def _prepare_classical_integration(
+    combined: ad.AnnData, n_pcs: int, *, owns_input: bool = False
+) -> ad.AnnData:
+    """Select HVGs, remove constant genes, scale, and compute PCA.
+
+    ``owns_input`` says that ``combined`` was built here (by concatenation)
+    and is discarded afterwards. Its adata.raw is then handed to the result
+    instead of being copied by every scaling candidate; raw is only read.
+    """
+    raw = None
+    if owns_input and combined.raw is not None:
+        raw = combined.raw
+        combined._raw = None
     if "highly_variable" in combined.var:
         hvg_mask = combined.var["highly_variable"].astype(bool).to_numpy()
         if not hvg_mask.any():
@@ -473,6 +489,10 @@ def _prepare_classical_integration(combined: ad.AnnData, n_pcs: int) -> ad.AnnDa
         combined = combined[:, nonzero_variance]
 
     combined = _scale_integration_data(combined)
+    if raw is not None:
+        combined._raw = ad.Raw(
+            combined, X=raw.X, var=raw.var, varm=dict(raw.varm.items())
+        )
     _compute_integration_pca(combined, n_pcs)
     return combined
 
@@ -500,6 +520,18 @@ def _integrate_harmony(combined: ad.AnnData, batch_key: str, theta: float) -> No
         ) from exc
 
 
+def _batch_contiguous_order(batches: pd.Series) -> np.ndarray | None:
+    """Return a stable order that groups each batch's cells, or None if they are.
+
+    Codes follow the order of first appearance, so the cells are grouped
+    exactly when the codes never decrease.
+    """
+    codes, _uniques = pd.factorize(batches.to_numpy(), use_na_sentinel=False)
+    if (np.diff(codes) >= 0).all():
+        return None
+    return np.argsort(codes, kind="stable")
+
+
 def _integrate_scanorama(
     combined: ad.AnnData, batch_key: str, n_pcs: int, *, knn: int, sigma: float
 ) -> None:
@@ -509,14 +541,38 @@ def _integrate_scanorama(
         import scanpy.external as sce
 
         if hasattr(sce.pp, "scanorama_integrate"):
-            sce.pp.scanorama_integrate(
-                combined,
-                key=batch_key,
-                basis="X_pca",
-                adjusted_basis="X_scanorama",
-                knn=knn,
-                sigma=sigma,
-            )
+            order = _batch_contiguous_order(combined.obs[batch_key])
+            if order is None:
+                sce.pp.scanorama_integrate(
+                    combined,
+                    key=batch_key,
+                    basis="X_pca",
+                    adjusted_basis="X_scanorama",
+                    knn=knn,
+                    sigma=sigma,
+                )
+            else:
+                # The wrapper requires each batch's cells to be stored
+                # together; run it on the PCA rows grouped by batch and put
+                # the result back in the original cell order.
+                grouped = ad.AnnData(
+                    X=sparse.csr_matrix((combined.n_obs, 1), dtype=np.float32),
+                    obs=pd.DataFrame(
+                        {batch_key: combined.obs[batch_key].to_numpy()[order]}
+                    ),
+                    obsm={"X_pca": np.asarray(combined.obsm["X_pca"])[order]},
+                )
+                sce.pp.scanorama_integrate(
+                    grouped,
+                    key=batch_key,
+                    basis="X_pca",
+                    adjusted_basis="X_scanorama",
+                    knn=knn,
+                    sigma=sigma,
+                )
+                restored = np.empty_like(grouped.obsm["X_scanorama"])
+                restored[order] = grouped.obsm["X_scanorama"]
+                combined.obsm["X_scanorama"] = restored
         else:
             batch_indices = [
                 np.flatnonzero((combined.obs[batch_key] == batch).to_numpy())
@@ -693,7 +749,9 @@ def integrate_multiple_samples(
     # CLASSICAL METHODS: Continue with scale → PCA → integration
     # ========================================================================
 
-    combined = _prepare_classical_integration(combined, n_pcs)
+    combined = _prepare_classical_integration(
+        combined, n_pcs, owns_input=isinstance(adatas, list)
+    )
 
     method_settings = _classical_method_settings(method, params)
     _apply_classical_batch_correction(
@@ -741,7 +799,10 @@ def concatenate_samples_without_correction(
     for adata in adatas:
         source = get_raw_data_source(adata, prefer_complete_genes=False)
         if not source.is_integer_counts:
-            complete = get_raw_data_source(adata, prefer_complete_genes=True)
+            # Read-only: the parts are concatenated into new matrices.
+            complete = get_raw_data_source(
+                adata, prefer_complete_genes=True, copy_raw=False
+            )
             if complete.is_integer_counts:
                 source = complete
         sources.append(source)
@@ -1026,39 +1087,42 @@ def integrate_with_scvi(
                     "which work with normalized data"
                 ) from None
 
-    # Setup AnnData for scVI
-    scvi.model.SCVI.setup_anndata(
-        combined,
-        batch_key=batch_key,
-        layer=layer_for_scvi,
-    )
+    # Weights, minibatches and the validation split come from scvi-tools'
+    # seed, so training runs under a fixed one.
+    with scvi_seed(scvi):
+        # Setup AnnData for scVI
+        scvi.model.SCVI.setup_anndata(
+            combined,
+            batch_key=batch_key,
+            layer=layer_for_scvi,
+        )
 
-    # Initialize scVI model
-    model = scvi.model.SCVI(
-        combined,
-        n_hidden=n_hidden,
-        n_latent=n_latent,
-        n_layers=n_layers,
-        dropout_rate=dropout_rate,
-        gene_likelihood=gene_likelihood,
-    )
+        # Initialize scVI model
+        model = scvi.model.SCVI(
+            combined,
+            n_hidden=n_hidden,
+            n_latent=n_latent,
+            n_layers=n_layers,
+            dropout_rate=dropout_rate,
+            gene_likelihood=gene_likelihood,
+        )
 
-    # Auto-determine epochs based on dataset size if not specified
-    if n_epochs is None:
-        n_cells = combined.n_obs
-        if n_cells < 1000:
-            n_epochs = 400
-        elif n_cells < 10000:
-            n_epochs = 200
-        else:
-            n_epochs = 100
+        # Auto-determine epochs based on dataset size if not specified
+        if n_epochs is None:
+            n_cells = combined.n_obs
+            if n_cells < 1000:
+                n_epochs = 400
+            elif n_cells < 10000:
+                n_epochs = 200
+            else:
+                n_epochs = 100
 
-    # Train model
-    accelerator = get_accelerator(prefer_gpu=use_gpu)
-    model.train(max_epochs=n_epochs, early_stopping=True, accelerator=accelerator)
+        # Train model
+        accelerator = get_accelerator(prefer_gpu=use_gpu)
+        model.train(max_epochs=n_epochs, early_stopping=True, accelerator=accelerator)
 
-    # Get latent representation
-    combined.obsm["X_scvi"] = model.get_latent_representation()
+        # Get latent representation
+        combined.obsm["X_scvi"] = model.get_latent_representation()
 
     # Compute neighbors using scVI embedding
     sc.pp.neighbors(combined, use_rep="X_scvi")
@@ -1176,6 +1240,11 @@ async def integrate_samples(
         batch_key=params.batch_key,
         embedding_key=embedding_keys[0] if embedding_keys else None,
         n_genes=int(combined_adata.n_vars),
+        random_seed=(
+            SCVI_RANDOM_SEED
+            if params.batch_correction and params.method == "scvi"
+            else None
+        ),
     )
     await ctx.add_dataset(
         combined_adata,

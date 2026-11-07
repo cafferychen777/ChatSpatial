@@ -9,6 +9,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+from scipy import sparse
 
 from ...utils.adata_utils import to_dense
 from ...utils.dependency_manager import validate_r_environment
@@ -19,6 +20,51 @@ from .base import (
     create_deconvolution_stats,
     seeded_r_code,
 )
+
+# Sparse counts arrive as their CSC slots and are written straight into the
+# integer genes x cells matrix the dense path sends, so SPOTlight sees the same
+# input without a dense copy on the Python side or a double one in R.
+_R_INTEGER_COUNTS = """
+for (counts_name in c("spatial_counts", "reference_counts")) {
+    counts_value <- get(counts_name)
+    if (is.list(counts_value)) {
+        dims <- as.integer(counts_value$dim)
+        dense <- matrix(0L, nrow = dims[[1L]], ncol = dims[[2L]])
+        columns <- rep.int(seq_len(dims[[2L]]) - 1L, diff(counts_value$indptr))
+        # Linear indices in double precision: genes x cells may exceed 2^31.
+        dense[counts_value$indices + 1 + as.numeric(dims[[1L]]) * columns] <-
+            counts_value$data
+        assign(counts_name, dense)
+        rm(dense, columns, dims)
+    }
+}
+rm(counts_name, counts_value)
+"""
+
+
+def _counts_for_r(matrix: Any, ro: Any) -> Any:
+    """Return cells x genes counts as genes x cells for the R side.
+
+    Dense input becomes an int32 matrix. Sparse input is sent as the int32
+    slots of its genes x cells CSC form, which ``_R_INTEGER_COUNTS`` expands
+    in R, instead of being densified in Python and copied again into R.
+    """
+    if sparse.issparse(matrix):
+        csc = sparse.csc_matrix(matrix.T)
+        if not csc.has_canonical_format:
+            csc = csc.copy()
+            csc.sum_duplicates()
+        return ro.ListVector(
+            {
+                "dim": ro.IntVector(csc.shape),
+                "indptr": np.asarray(csc.indptr, dtype=np.int32),
+                "indices": np.asarray(csc.indices, dtype=np.int32),
+                "data": np.asarray(csc.data).astype(np.int32, copy=False),
+            }
+        )
+    dense = to_dense(matrix)
+    counts = dense.astype(np.int32, copy=False) if dense.dtype != np.int32 else dense
+    return counts.T
 
 
 def deconvolve(
@@ -57,17 +103,6 @@ def deconvolve(
         spatial_data = data.spatial
         reference_data = data.reference
 
-        # Ensure integer counts for R interface
-        dense = to_dense(spatial_data.X)
-        spatial_counts = (
-            dense.astype(np.int32, copy=False) if dense.dtype != np.int32 else dense
-        )
-
-        dense = to_dense(reference_data.X)
-        reference_counts = (
-            dense.astype(np.int32, copy=False) if dense.dtype != np.int32 else dense
-        )
-
         # R factors support arbitrary string values; preserve biological labels.
         cell_types = reference_data.obs[data.cell_type_key].astype(str)
 
@@ -89,8 +124,9 @@ def deconvolve(
         ro = r_env.robjects
 
         with r_env.local_context(pandas=True, numpy=True) as r_context:
-            r_context["spatial_counts"] = spatial_counts.T
-            r_context["reference_counts"] = reference_counts.T
+            # Genes x cells; sparse counts are expanded in R, not in Python.
+            r_context["spatial_counts"] = _counts_for_r(spatial_data.X, ro)
+            r_context["reference_counts"] = _counts_for_r(reference_data.X, ro)
             r_context["spatial_coords"] = spatial_coords
             r_context["gene_names"] = ro.StrVector(data.common_genes)
             r_context["spatial_names"] = ro.StrVector(list(spatial_data.obs_names))
@@ -102,6 +138,7 @@ def deconvolve(
             r_context["weight_id"] = weight_id
             r_context["n_top_genes"] = n_top_genes
 
+            ro.r(_R_INTEGER_COUNTS)
             ro.r(
                 seeded_r_code(
                     """
@@ -134,9 +171,10 @@ def deconvolve(
 
                         mgs_df <- data.frame(
                             gene = rownames(top_markers),
-                            cluster = ct,
-                            mean.AUC = -log10(top_markers$p.value + 1e-10)
+                            cluster = ct
                         )
+                        # SPOTlight reads the marker weights from weight_id.
+                        mgs_df[[weight_id]] <- -log10(top_markers$p.value + 1e-10)
                         mgs_list[[ct]] <- mgs_df
                     }
 

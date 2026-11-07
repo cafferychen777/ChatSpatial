@@ -32,6 +32,7 @@ if TYPE_CHECKING:
 from ...models.analysis import DeconvolutionResult
 from ...models.data import DeconvolutionParameters
 from ...utils.adata_utils import (
+    annotation_candidate,
     ensure_unique_var_names,
     store_analysis_metadata,
     validate_obs_column,
@@ -127,6 +128,7 @@ METHOD_REGISTRY: dict[str, MethodConfig] = {
             ("destvi_train_size", "train_size"),
             ("destvi_vamp_prior_p", "vamp_prior_p"),
             ("destvi_l1_reg", "l1_reg"),
+            ("destvi_deterministic", "deterministic"),
         ),
     ),
     "stereoscope": MethodConfig(
@@ -297,7 +299,9 @@ async def deconvolve_spatial_data(
     # Publish onto a fresh copy only after the backend has completed. This keeps
     # preparation, backend, metadata, and export failures from contaminating the
     # managed dataset while avoiding another full copy during model execution.
-    result_adata = await run_sync(spatial_adata.copy)
+    # Only obs columns and obsm/uns entries are added (and gene names made
+    # unique), so the candidate shares the source matrices.
+    result_adata = annotation_candidate(spatial_adata)
     ensure_unique_var_names(result_adata, "spatial data")
 
     # Store results in AnnData
@@ -534,6 +538,7 @@ _RCTD_AUX_OBSM_KEYS = frozenset(
         "rctd_sub_weights",
         "rctd_cell_type_indices",
         "rctd_confident_assignments",
+        "rctd_full_weights",
     }
 )
 
@@ -660,6 +665,19 @@ async def _store_results(
     if method == "rctd":
         _clear_rctd_backend_outputs(spatial_adata)
 
+    # A previous run of this method (e.g. with another reference) left one obs
+    # column per cell type; those of types absent now would look like results.
+    previous_types = spatial_adata.uns.get(f"{proportions_key}_cell_types")
+    if previous_types is not None:
+        stale = [
+            f"{proportions_key}_{ct}"
+            for ct in map(str, previous_types)
+            if ct not in set(cell_types)
+        ]
+        spatial_adata.obs.drop(
+            columns=[c for c in stale if c in spatial_adata.obs], inplace=True
+        )
+
     # Store in obsm
     spatial_adata.obsm[proportions_key] = full_proportions
 
@@ -718,11 +736,11 @@ async def _store_results(
         analysis_name=analysis_key,
         method=method,
         # Method-specific params are in stats; the seed is a run parameter.
-        parameters=(
-            {"r_random_seed": result_stats["r_random_seed"]}
-            if result_stats.get("r_random_seed") is not None
-            else {}
-        ),
+        parameters={
+            key: result_stats[key]
+            for key in ("r_random_seed", "random_seed")
+            if result_stats.get(key) is not None
+        },
         results_keys={
             "obsm": [proportions_key, *auxiliary_keys["obsm"]],
             "obs": obs_keys,
@@ -762,7 +780,11 @@ async def _store_results(
         proportions_key=proportions_key,
         n_spots=len(full_proportions),
         genes_used=result_stats.get("genes_used", result_stats.get("common_genes", 0)),
-        random_seed=result_stats.get("r_random_seed"),
+        random_seed=(
+            result_stats["r_random_seed"]
+            if result_stats.get("r_random_seed") is not None
+            else result_stats.get("random_seed")
+        ),
         statistics=result_stats,
     )
     await ctx.set_adata(data_id, spatial_adata)

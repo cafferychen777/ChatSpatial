@@ -359,6 +359,17 @@ number to choose the strength explicitly (`0` disables smoothing).
 embedding dimension. Results report the backend version, resolved regularization,
 selected gene count, and solver convergence.
 
+**Reproducibility of the trained models**: Tangram (seed 42) and every
+scvi-tools model (cell2location, Stereoscope, DestVI, scANVI, CellAssign, scVI
+integration and normalization, VELOVI; seed 0) train under a fixed seed,
+reported as `random_seed` in the result and the analysis metadata, so repeated
+runs return identical results. Two residual exceptions come from multithreaded
+CPU reductions: Stereoscope proportions can differ at the 1e-8 level, and DestVI
+proportions differ slightly more (in a short test 85-88% of spots kept their
+dominant type). Set `destvi_deterministic=True` to train DestVI with torch
+deterministic algorithms, which made repeated runs identical without a
+measurable slowdown in that test.
+
 **RCTD backend options**:
 
 | Parameter | Default | Description |
@@ -370,6 +381,18 @@ selected gene count, and solver convergence.
 | `rctd_dtype` | `float64` | `float64` for parity or `float32` to reduce GPU memory; Python backend only |
 | `rctd_sigma_override` | None | Fix sigma instead of estimating it; Python backend only |
 | `rctd_max_cores` | 4 | Worker limit; R backend only |
+
+**What `deconvolution_rctd` holds in each mode** (both backends, row-normalized
+to sum to one per spot, as `spacexr::normalize_weights`):
+
+| `rctd_mode` | Main proportions |
+|-------------|------------------|
+| `full` | The unconstrained full fit (`results$weights`). |
+| `doublet` | Singlets: 1 on the first type. Doublets (`doublet_certain`, `doublet_uncertain`): the two doublet weights on the first and second types. Spots classified `reject`, or whose first or second type is unresolved: the full fit. |
+| `multi` | Each spot's `sub_weights` on its selected cell types, zero elsewhere. |
+
+The rctd-py backend also stores the full fit in `obsm["rctd_full_weights"]` in
+doublet and multi mode.
 
 Install the Python backend with
 `uv pip install 'chatspatial[rctd-python]'`. It preserves the main

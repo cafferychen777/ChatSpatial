@@ -721,7 +721,7 @@ class AnnotationParameters(StrictParameters):
         None  # For Tangram method - genes to use for mapping
     )
     n_epochs: int = (
-        100  # For Tangram/ScanVI methods - number of training epochs (reduced for faster training)
+        100  # Tangram mapping epochs; scANVI uses it for SCANVI training only when set explicitly (else scanvi_scanvi_epochs)
     )
     tangram_mode: Literal["cells", "clusters"] = (
         "cells"  # Tangram mapping mode: 'cells' (cell-level) or 'clusters' (cluster-level)
@@ -750,9 +750,6 @@ class AnnotationParameters(StrictParameters):
     # Tangram regularization parameters (optional)
     tangram_lambda_r: Optional[float] = (
         None  # Regularization parameter for entropy term in Tangram loss
-    )
-    tangram_lambda_neighborhood: Optional[float] = (
-        None  # Neighborhood regularization parameter for spatial smoothness
     )
 
     # General parameters for batch effect and data handling
@@ -1454,7 +1451,10 @@ class DeconvolutionParameters(StrictParameters):
     # DestVI parameters
     destvi_n_epochs: Annotated[int, Field(gt=0)] = Field(
         2000,
-        description="Training epochs. DestVI only.",
+        description=(
+            "Base epochs: CondSCVI trains max(400, n/5) and DestVI max(200, n/10) "
+            "(400 + 200 at the default). DestVI only."
+        ),
     )
     destvi_n_hidden: int = Field(128, gt=0)
     destvi_n_latent: int = Field(10, gt=0)
@@ -1474,6 +1474,14 @@ class DeconvolutionParameters(StrictParameters):
     destvi_l1_reg: Annotated[float, Field(ge=0.0)] = Field(
         default=10.0,
         description="L1 regularization for sparsity. DestVI only.",
+    )
+    destvi_deterministic: bool = Field(
+        default=False,
+        description=(
+            "Train with torch deterministic algorithms so repeated runs give "
+            "identical proportions; seeded runs otherwise differ slightly "
+            "between runs (multithreaded CPU reductions). DestVI only."
+        ),
     )
 
     # Stereoscope parameters
@@ -1554,9 +1562,9 @@ class DeconvolutionParameters(StrictParameters):
         1000,
         description="Spatial mapping epochs. Tangram only.",
     )
-    tangram_mode: Literal["cells", "clusters", "constrained"] = Field(
+    tangram_mode: Literal["cells", "clusters"] = Field(
         "cells",
-        description="'cells' for cell-level, 'clusters' requires cluster_label. Tangram only.",
+        description="'cells' maps each reference cell; 'clusters' maps cell-type means. Tangram only.",
     )
     tangram_learning_rate: Annotated[float, Field(gt=0)] = Field(
         0.1,

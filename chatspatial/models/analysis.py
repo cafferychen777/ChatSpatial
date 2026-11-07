@@ -140,6 +140,14 @@ class AnnotationResult(BaseAnalysisResult):
         default=None,
         description="marker_score: marker genes found in the data for each label.",
     )
+    random_seed: Optional[int] = Field(
+        default=None,
+        description=(
+            "Seed of the model's random initialization and training (Tangram, "
+            "scANVI, CellAssign); the same seed replays the same labels."
+        ),
+        exclude_if=lambda value: value is None,
+    )
 
 
 class SpatialStatisticsResult(BaseAnalysisResult):
@@ -204,6 +212,11 @@ class RNAVelocityResult(BaseAnalysisResult):
     velocity_computed: bool
     velocity_graph_key: Optional[str] = None  # Key for velocity graph in adata.uns
     mode: str  # RNA velocity computation mode
+    random_seed: Optional[int] = Field(
+        default=None,
+        description="Seed of VELOVI training and sampling; the same seed replays the same velocities.",
+        exclude_if=lambda value: value is None,
+    )
 
 
 class TrajectoryResult(BaseAnalysisResult):
@@ -229,6 +242,11 @@ class IntegrationResult(BaseAnalysisResult):
     # corrects the neighbor graph instead of producing an embedding.
     embedding_key: Optional[str] = None
     n_genes: Optional[int] = Field(default=None, ge=0)
+    random_seed: Optional[int] = Field(
+        default=None,
+        description="Seed of scVI training; the same seed replays the same embedding.",
+        exclude_if=lambda value: value is None,
+    )
 
 
 class SpatialRegistrationResult(BaseAnalysisResult):
@@ -273,7 +291,9 @@ class DeconvolutionResult(BaseAnalysisResult):
         default=None,
         description=(
             "Seed of R's random number generator for R backends (RCTD, CARD, "
-            "SPOTlight); the same seed replays the same proportions."
+            "SPOTlight), of Tangram's initial mapping, or of scvi-tools training "
+            "(cell2location, Stereoscope, DestVI); the same seed replays the "
+            "same proportions."
         ),
         exclude_if=lambda value: value is None,
     )

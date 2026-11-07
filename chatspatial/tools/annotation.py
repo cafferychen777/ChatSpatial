@@ -31,6 +31,7 @@ from ..config import get_cache_dir
 from ..models.analysis import AnnotationResult
 from ..models.data import AnnotationParameters
 from ..utils.adata_utils import (
+    annotation_candidate,
     build_log_normalized_view,
     ensure_categorical,
     ensure_counts_layer,
@@ -63,6 +64,10 @@ from ..utils.exceptions import (
     ProcessingError,
 )
 from ..utils.path_utils import atomic_output_path
+from .model_seeds import SCVI_RANDOM_SEED, TANGRAM_RANDOM_SEED
+from .model_seeds import fix_tangram_gene_order as _fix_tangram_gene_order
+from .model_seeds import scvi_seed
+from .model_seeds import tangram_rng as _tangram_rng
 
 logger = logging.getLogger(__name__)
 
@@ -199,6 +204,32 @@ def _summarize_confidence(
         if finite_values.size > 0:
             summary[cell_type] = round(float(finite_values.mean()), digits)
     return summary
+
+
+def _predicted_class_confidence(
+    probabilities: Any,
+    labels: Any,
+    *,
+    digits: int,
+) -> np.ndarray:
+    """Per-cell probability of the predicted class, rounded like ``round``.
+
+    ``probabilities`` is a cells x classes DataFrame, in which case ``labels``
+    names each cell's class (cells whose label is not a column stay NaN), or a
+    2-D array, in which case the most probable class is taken.
+    """
+    if isinstance(probabilities, pd.DataFrame):
+        values = probabilities.to_numpy(dtype=float)
+        columns = probabilities.columns.get_indexer(np.asarray(labels, dtype=object))
+    else:
+        values = np.asarray(probabilities, dtype=float)
+        columns = values.argmax(axis=1)
+    confidence = np.full(values.shape[0], np.nan, dtype=float)
+    known = np.flatnonzero(columns >= 0)
+    picked = values[known, columns[known]]
+    # Python's round, value by value, so the result equals the per-cell loop.
+    confidence[known] = [round(float(value), digits) for value in picked]
+    return confidence
 
 
 def _store_confidence_if_available(
@@ -546,7 +577,8 @@ def _rna_count_density(adata: "ad.AnnData") -> Optional[np.ndarray]:
     after log-normalization is nearly flat, so the prior is computed from the
     counts here. Returns None when no counts are available.
     """
-    source = get_raw_data_source(adata, prefer_complete_genes=True)
+    # Read-only: the counts are only summed.
+    source = get_raw_data_source(adata, prefer_complete_genes=True, copy_raw=False)
     if not source.is_integer_counts:
         return None
     totals = np.asarray(source.X.sum(axis=1), dtype=np.float64).ravel()
@@ -554,6 +586,11 @@ def _rna_count_density(adata: "ad.AnnData") -> Optional[np.ndarray]:
     if grand_total <= 0:
         return None
     return totals / grand_total
+
+
+def _scvi_seed(scvi_module: Any, seed: int = SCVI_RANDOM_SEED):
+    """scvi_seed for an scvi module obtained through validate_scvi_tools."""
+    return scvi_seed(scvi_module, seed)
 
 
 def _resolve_tangram_training_genes(
@@ -629,14 +666,10 @@ def _tangram_mapping_arguments(
         "device": device,
         "density_prior": params.tangram_density_prior,
         "learning_rate": params.tangram_learning_rate,
+        "random_state": TANGRAM_RANDOM_SEED,
     }
-    optional = {
-        "lambda_r": params.tangram_lambda_r,
-        "lambda_neighborhood": params.tangram_lambda_neighborhood,
-    }
-    arguments.update(
-        {key: value for key, value in optional.items() if value is not None}
-    )
+    if params.tangram_lambda_r is not None:
+        arguments["lambda_r"] = params.tangram_lambda_r
     if params.tangram_mode == "clusters":
         arguments["cluster_label"] = cluster_label
     return arguments
@@ -829,6 +862,7 @@ async def _annotate_with_tangram(
 
     # Preprocess data for Tangram
     tg.pp_adatas(adata_sc, adata_sp, genes=training_genes)
+    _fix_tangram_gene_order(adata_sc, adata_sp)
     if params.tangram_density_prior == "rna_count_based":
         density = _rna_count_density(adata)
         if density is not None:
@@ -850,7 +884,8 @@ async def _annotate_with_tangram(
         cluster_label=cluster_label,
     )
 
-    ad_map = tg.map_cells_to_space(adata_sc, adata_sp, **mapping_args)
+    with _tangram_rng():
+        ad_map = tg.map_cells_to_space(adata_sc, adata_sp, **mapping_args)
 
     try:
         tangram_mapping_score = _extract_tangram_mapping_score(ad_map)
@@ -943,6 +978,29 @@ async def _annotate_with_tangram(
     )
 
 
+def _scanvi_training_epochs(params: AnnotationParameters) -> int:
+    """Epochs of the SCANVI training step.
+
+    scanvi_scanvi_epochs sets them. n_epochs is the generic epoch count that
+    Tangram also reads, and it was silently ignored by scANVI; when a caller
+    sets it explicitly and leaves scanvi_scanvi_epochs at its default, it is
+    used. The defaults are unchanged (20 epochs).
+    """
+    explicit = params.model_fields_set
+    if "n_epochs" not in explicit:
+        return params.scanvi_scanvi_epochs
+    if (
+        "scanvi_scanvi_epochs" in explicit
+        and params.scanvi_scanvi_epochs != params.n_epochs
+    ):
+        raise ParameterError(
+            f"n_epochs={params.n_epochs} and scanvi_scanvi_epochs="
+            f"{params.scanvi_scanvi_epochs} both set the scANVI training epochs; "
+            "set only scanvi_scanvi_epochs."
+        )
+    return params.n_epochs
+
+
 async def _annotate_with_scanvi(
     adata: "ad.AnnData",
     params: AnnotationParameters,
@@ -983,7 +1041,8 @@ async def _annotate_with_scanvi(
         Training Strategy:
             - scanvi_use_scvi_pretrain (default: True): Use SCVI pretraining
             - scanvi_scvi_epochs (default: 200): SCVI pretraining epochs
-            - n_epochs (default: 100): SCANVI training epochs
+            - scanvi_scanvi_epochs (default: 20): SCANVI training epochs; an
+              explicitly set n_epochs is used instead when this one is not set
             - scanvi_query_epochs (default: 100): Query data training epochs
 
         Advanced:
@@ -996,7 +1055,7 @@ async def _annotate_with_scanvi(
         - scanvi_n_layers: 2
         - scanvi_n_latent: 30
         - scanvi_scvi_epochs: 300 (SCVI pretraining)
-        - n_epochs: 100 (SCANVI training)
+        - scanvi_scanvi_epochs: 100 (SCANVI training)
         - scanvi_query_epochs: 100
         - Gene selection: 1000-10000 HVGs recommended
 
@@ -1005,7 +1064,7 @@ async def _annotate_with_scanvi(
         - scanvi_n_latent: 3-5 (may prevent NaN/gradient explosion)
         - scanvi_dropout_rate: 0.2-0.3 (may improve regularization)
         - scanvi_use_scvi_pretrain: False (may reduce complexity)
-        - n_epochs: 50 (may prevent overfitting)
+        - scanvi_scanvi_epochs: 50 (may prevent overfitting)
         - scanvi_query_epochs: 50
 
     Common Issues:
@@ -1028,7 +1087,7 @@ async def _annotate_with_scanvi(
             scanvi_n_latent=5,              # For small dataset
             scanvi_dropout_rate=0.2,        # Better regularization
             scanvi_use_scvi_pretrain=False, # Simpler training
-            n_epochs=50,                    # Prevent overfitting
+            scanvi_scanvi_epochs=50,        # Prevent overfitting
         )
     """
 
@@ -1079,129 +1138,135 @@ async def _annotate_with_scanvi(
     # Get parameters
     cell_type_key = getattr(params, "cell_type_key", "cell_type")
     batch_key = getattr(params, "batch_key", None)
+    scanvi_epochs = _scanvi_training_epochs(params)
 
-    # Optional SCVI Pretraining
-    if params.scanvi_use_scvi_pretrain:
-        # Ensure counts layer exists (consistent with direct branch)
+    # scvi-tools draws the initial weights, the train/validation split and
+    # the minibatch order from settings.seed, which is unset by default, so
+    # every run trained a different model. Training runs under a fixed seed;
+    # the process RNG state is restored afterwards.
+    with _scvi_seed(scvi, SCVI_RANDOM_SEED):
+        # Optional SCVI Pretraining
+        if params.scanvi_use_scvi_pretrain:
+            # Ensure counts layer exists (consistent with direct branch)
+            ensure_counts_layer(
+                adata_ref,
+                error_message="scANVI requires raw counts in layers['counts'].",
+            )
+
+            # Setup for SCVI with labels (required for SCANVI conversion)
+            validate_obs_column(
+                adata_ref, cell_type_key, "Cell type column (reference data)"
+            )
+
+            # SCVI needs to know about labels for later SCANVI conversion
+            scvi.model.SCVI.setup_anndata(
+                adata_ref,
+                labels_key=cell_type_key,
+                batch_key=batch_key,
+                layer="counts",
+            )
+
+            # Train SCVI
+            scvi_model = scvi.model.SCVI(
+                adata_ref,
+                n_latent=params.scanvi_n_latent,
+                n_hidden=params.scanvi_n_hidden,
+                n_layers=params.scanvi_n_layers,
+                dropout_rate=params.scanvi_dropout_rate,
+            )
+
+            scvi_model.train(
+                max_epochs=params.scanvi_scvi_epochs,
+                early_stopping=True,
+                check_val_every_n_epoch=params.scanvi_check_val_every_n_epoch,
+            )
+
+            # Convert to SCANVI (no need for setup_anndata, it uses SCVI's setup)
+            model = scvi.model.SCANVI.from_scvi_model(
+                scvi_model, params.scanvi_unlabeled_category
+            )
+
+            # Train SCANVI (fewer epochs needed after pretraining)
+            # Use configurable epochs (default: 20, official recommendation after pretraining)
+            model.train(
+                max_epochs=scanvi_epochs,
+                n_samples_per_label=params.scanvi_n_samples_per_label,
+                early_stopping=True,
+            )
+
+        else:
+            # Direct SCANVI training (existing approach)
+            # Ensure counts layer exists (create from adata.raw if needed)
+            ensure_counts_layer(
+                adata_ref,
+                error_message="scANVI requires raw counts in layers['counts'].",
+            )
+
+            # Setup AnnData for scANVI
+            scvi.model.SCANVI.setup_anndata(
+                adata_ref,
+                labels_key=cell_type_key,
+                unlabeled_category=params.scanvi_unlabeled_category,
+                batch_key=batch_key,
+                layer="counts",
+            )
+
+            # Create scANVI model
+            model = scvi.model.SCANVI(
+                adata_ref,
+                n_hidden=params.scanvi_n_hidden,
+                n_latent=params.scanvi_n_latent,
+                n_layers=params.scanvi_n_layers,
+                dropout_rate=params.scanvi_dropout_rate,
+            )
+
+            model.train(
+                max_epochs=scanvi_epochs,
+                n_samples_per_label=params.scanvi_n_samples_per_label,
+                early_stopping=True,
+                check_val_every_n_epoch=params.scanvi_check_val_every_n_epoch,
+            )
+
+        # Query data preparation
+        adata_subset.obs[cell_type_key] = params.scanvi_unlabeled_category
+
+        # Setup query data (batch handling)
+        if batch_key and batch_key not in adata_subset.obs:
+            adata_subset.obs[batch_key] = "query_batch"
+
+        # Ensure counts layer exists for query data (create from adata.raw if needed)
         ensure_counts_layer(
-            adata_ref,
+            adata_subset,
             error_message="scANVI requires raw counts in layers['counts'].",
         )
 
-        # Setup for SCVI with labels (required for SCANVI conversion)
-        validate_obs_column(
-            adata_ref, cell_type_key, "Cell type column (reference data)"
-        )
-
-        # SCVI needs to know about labels for later SCANVI conversion
-        scvi.model.SCVI.setup_anndata(
-            adata_ref,
-            labels_key=cell_type_key,
-            batch_key=batch_key,
-            layer="counts",
-        )
-
-        # Train SCVI
-        scvi_model = scvi.model.SCVI(
-            adata_ref,
-            n_latent=params.scanvi_n_latent,
-            n_hidden=params.scanvi_n_hidden,
-            n_layers=params.scanvi_n_layers,
-            dropout_rate=params.scanvi_dropout_rate,
-        )
-
-        scvi_model.train(
-            max_epochs=params.scanvi_scvi_epochs,
-            early_stopping=True,
-            check_val_every_n_epoch=params.scanvi_check_val_every_n_epoch,
-        )
-
-        # Convert to SCANVI (no need for setup_anndata, it uses SCVI's setup)
-        model = scvi.model.SCANVI.from_scvi_model(
-            scvi_model, params.scanvi_unlabeled_category
-        )
-
-        # Train SCANVI (fewer epochs needed after pretraining)
-        # Use configurable epochs (default: 20, official recommendation after pretraining)
-        model.train(
-            max_epochs=params.scanvi_scanvi_epochs,
-            n_samples_per_label=params.scanvi_n_samples_per_label,
-            early_stopping=True,
-        )
-
-    else:
-        # Direct SCANVI training (existing approach)
-        # Ensure counts layer exists (create from adata.raw if needed)
-        ensure_counts_layer(
-            adata_ref,
-            error_message="scANVI requires raw counts in layers['counts'].",
-        )
-
-        # Setup AnnData for scANVI
         scvi.model.SCANVI.setup_anndata(
-            adata_ref,
+            adata_subset,
             labels_key=cell_type_key,
             unlabeled_category=params.scanvi_unlabeled_category,
             batch_key=batch_key,
             layer="counts",
         )
 
-        # Create scANVI model
-        model = scvi.model.SCANVI(
-            adata_ref,
-            n_hidden=params.scanvi_n_hidden,
-            n_latent=params.scanvi_n_latent,
-            n_layers=params.scanvi_n_layers,
-            dropout_rate=params.scanvi_dropout_rate,
-        )
+        # Transfer model to spatial data with proper parameters
+        spatial_model = scvi.model.SCANVI.load_query_data(adata_subset, model)
 
-        model.train(
-            max_epochs=params.scanvi_scanvi_epochs,
-            n_samples_per_label=params.scanvi_n_samples_per_label,
+        # ===== Improved Query Training (NEW) =====
+        spatial_model.train(
+            max_epochs=params.scanvi_query_epochs,  # Default: 100 (was 50)
             early_stopping=True,
+            plan_kwargs=dict(weight_decay=0.0),  # Critical: preserve reference space
             check_val_every_n_epoch=params.scanvi_check_val_every_n_epoch,
         )
 
-    # Query data preparation
-    adata_subset.obs[cell_type_key] = params.scanvi_unlabeled_category
+        # Collect predictions from the model workspace.
+        predictions = spatial_model.predict()
+        adata_subset.obs[cell_type_key] = predictions
+        ensure_categorical(adata_subset, cell_type_key)
 
-    # Setup query data (batch handling)
-    if batch_key and batch_key not in adata_subset.obs:
-        adata_subset.obs[batch_key] = "query_batch"
-
-    # Ensure counts layer exists for query data (create from adata.raw if needed)
-    ensure_counts_layer(
-        adata_subset,
-        error_message="scANVI requires raw counts in layers['counts'].",
-    )
-
-    scvi.model.SCANVI.setup_anndata(
-        adata_subset,
-        labels_key=cell_type_key,
-        unlabeled_category=params.scanvi_unlabeled_category,
-        batch_key=batch_key,
-        layer="counts",
-    )
-
-    # Transfer model to spatial data with proper parameters
-    spatial_model = scvi.model.SCANVI.load_query_data(adata_subset, model)
-
-    # ===== Improved Query Training (NEW) =====
-    spatial_model.train(
-        max_epochs=params.scanvi_query_epochs,  # Default: 100 (was 50)
-        early_stopping=True,
-        plan_kwargs=dict(weight_decay=0.0),  # Critical: preserve reference space
-        check_val_every_n_epoch=params.scanvi_check_val_every_n_epoch,
-    )
-
-    # Collect predictions from the model workspace.
-    predictions = spatial_model.predict()
-    adata_subset.obs[cell_type_key] = predictions
-    ensure_categorical(adata_subset, cell_type_key)
-
-    # Extract results from adata_subset
-    cell_types = list(adata_subset.obs[cell_type_key].cat.categories)
-    counts = adata_subset.obs[cell_type_key].value_counts().to_dict()
+        # Extract results from adata_subset
+        cell_types = list(adata_subset.obs[cell_type_key].cat.categories)
+        counts = adata_subset.obs[cell_type_key].value_counts().to_dict()
 
     # Get per-cell confidence from soft predictions
     per_cell_confidence = np.full(adata_subset.n_obs, np.nan, dtype=float)
@@ -1210,16 +1275,14 @@ async def _annotate_with_scanvi(
         probs = spatial_model.predict(soft=True)
         predicted_labels = adata_subset.obs[cell_type_key].values
 
-        if isinstance(probs, pd.DataFrame):
-            # Each cell's confidence = P(predicted_class) for that cell
-            for i, ct in enumerate(predicted_labels):
-                if ct in probs.columns:
-                    per_cell_confidence[i] = round(float(probs.iloc[i][ct]), 3)
-        elif hasattr(probs, "shape") and probs.ndim == 2:
-            # Array form: use argmax index from predictions
-            pred_idx = probs.argmax(axis=1)
-            for i in range(len(pred_idx)):
-                per_cell_confidence[i] = round(float(probs[i, pred_idx[i]]), 3)
+        # Each cell's confidence = P(predicted_class) for that cell; the
+        # array form carries no labels, so its most probable class is used.
+        if isinstance(probs, pd.DataFrame) or (
+            hasattr(probs, "shape") and probs.ndim == 2
+        ):
+            per_cell_confidence = _predicted_class_confidence(
+                probs, predicted_labels, digits=3
+            )
 
     except Exception as e:
         await ctx.warning(f"Could not get confidence scores: {e}")
@@ -1319,7 +1382,8 @@ async def _annotate_with_mllmcelltype(
     marker_genes_dict = {}
     n_genes = params.mllm_n_marker_genes
 
-    for cluster in adata.obs[cluster_key].unique():
+    # Cells without a cluster label are not ranked; they end up "Unknown".
+    for cluster in adata.obs[cluster_key].dropna().unique():
         # Get top genes for this cluster
         gene_names = ranked.uns["rank_genes_groups"]["names"][str(cluster)][:n_genes]
         marker_genes_dict[f"Cluster_{cluster}"] = list(gene_names)
@@ -1332,7 +1396,30 @@ async def _annotate_with_mllmcelltype(
     base_urls = params.mllm_base_urls
     verbose = params.mllm_verbose
     force_rerun = params.mllm_force_rerun
-    clusters_to_analyze = params.mllm_clusters_to_analyze
+    # Marker lists are keyed "Cluster_<id>", so the requested cluster IDs are
+    # translated to those keys (upstream matches them against the keys).
+    clusters_to_analyze = None
+    if params.mllm_clusters_to_analyze is not None:
+        clusters_to_analyze = [
+            f"Cluster_{cluster}" for cluster in params.mllm_clusters_to_analyze
+        ]
+        unknown = [
+            str(cluster)
+            for cluster, key in zip(
+                params.mllm_clusters_to_analyze, clusters_to_analyze, strict=True
+            )
+            if key not in marker_genes_dict
+        ]
+        if len(unknown) == len(clusters_to_analyze):
+            raise ParameterError(
+                f"None of mllm_clusters_to_analyze {unknown} is a cluster of "
+                f"'{cluster_key}'."
+            )
+        if unknown:
+            await ctx.warning(
+                f"mllm_clusters_to_analyze names clusters not in '{cluster_key}': "
+                f"{unknown}."
+            )
 
     # Check if using multi-model consensus or single model
     use_consensus = params.mllm_use_consensus
@@ -1381,17 +1468,29 @@ async def _annotate_with_mllmcelltype(
             model = params.mllm_model
             api_key = params.mllm_api_key
 
-            # Call annotate_clusters (single model)
+            # annotate_clusters has no clusters_to_analyze, force_rerun or
+            # verbose argument; they are applied here with the meaning they
+            # have in consensus mode. Unanalyzed clusters become "Unknown".
+            single_markers = (
+                marker_genes_dict
+                if clusters_to_analyze is None
+                else {
+                    key: marker_genes_dict[key]
+                    for key in clusters_to_analyze
+                    if key in marker_genes_dict
+                }
+            )
             annotations = mllmcelltype.annotate_clusters(
-                marker_genes=marker_genes_dict,
+                marker_genes=single_markers,
                 species=species,
                 provider=provider,
                 model=model,
                 api_key=api_key,
                 tissue=tissue,
                 additional_context=additional_context,
-                use_cache=use_cache,
+                use_cache=use_cache and not force_rerun,
                 base_urls=base_urls,
+                log_level="INFO" if verbose else "WARNING",
             )
     except ChatSpatialError:
         raise
@@ -1401,8 +1500,9 @@ async def _annotate_with_mllmcelltype(
     # Map cluster annotations back to cells
     cluster_to_celltype = {}
     for cluster_name, cell_type in annotations.items():
-        # Extract cluster number from "Cluster_X" format
-        cluster_id = cluster_name.replace("Cluster_", "")
+        # Strip the "Cluster_" prefix added above; replace() would also strip
+        # it from inside labels such as "Cluster_3".
+        cluster_id = str(cluster_name).removeprefix("Cluster_")
         cluster_to_celltype[cluster_id] = cell_type
 
     # Apply cell type annotations to cells (key provided by caller)
@@ -1451,8 +1551,10 @@ async def _annotate_with_cellassign(
 
     # Use get_raw_data_source (single source of truth) for complete gene coverage
     # Preprocessing filters genes to HVGs, but marker genes may not be in HVGs
+    # Read-only: the marker columns are taken as a new matrix below and the
+    # size factors are sums.
     raw_result = get_raw_data_source(
-        adata, prefer_complete_genes=True, require_integer_counts=True
+        adata, prefer_complete_genes=True, require_integer_counts=True, copy_raw=False
     )
     all_genes = set(raw_result.var_names)
     gene_source = raw_result.source
@@ -1539,21 +1641,17 @@ async def _annotate_with_cellassign(
             size_factors_normalized, index=adata.obs.index
         )
 
-    # Subset data to marker genes (size factors already computed)
-    # Use raw data if available (contains all genes including markers)
-    # raw_result already provides X and var_names from get_raw_data_source above
-    if gene_source == "raw":
-        import anndata as ad_module
+    # Subset the counts to the marker genes (size factors already computed).
+    # raw_result holds the counts whichever source they came from (adata.raw,
+    # layers["counts"] or X); adata.X may be normalized when they are a layer.
+    import anndata as ad_module
 
-        # Use raw_result directly instead of accessing adata.raw again
-        gene_indices = [raw_result.var_names.get_loc(g) for g in available_marker_genes]
-        adata_subset = ad_module.AnnData(
-            X=raw_result.X[:, gene_indices],
-            obs=adata.obs.copy(),
-            var=pd.DataFrame(index=available_marker_genes),
-        )
-    else:
-        adata_subset = adata[:, available_marker_genes].copy()
+    gene_indices = [raw_result.var_names.get_loc(g) for g in available_marker_genes]
+    adata_subset = ad_module.AnnData(
+        X=raw_result.X[:, gene_indices],
+        obs=adata.obs.copy(),
+        var=pd.DataFrame(index=available_marker_genes),
+    )
 
     # Check for invalid values in the data
     X_array = to_dense(adata_subset.X)
@@ -1591,26 +1689,31 @@ async def _annotate_with_cellassign(
     # Setup CellAssign on subset data only
     CellAssign.setup_anndata(adata_subset, size_factor_key="size_factors")
 
-    # Train CellAssign model
-    try:
-        model = CellAssign(
-            adata_subset, marker_gene_matrix, n_hidden=params.cellassign_n_hidden
+    # Train CellAssign model. Initial weights and minibatch order come from
+    # scvi-tools' seed, so training runs under a fixed one.
+    without_n_hidden = False
+    with _scvi_seed(scvi, SCVI_RANDOM_SEED):
+        try:
+            model = CellAssign(
+                adata_subset, marker_gene_matrix, n_hidden=params.cellassign_n_hidden
+            )
+        except TypeError as exc:
+            if "n_hidden" not in str(exc):
+                raise
+            without_n_hidden = True
+            model = CellAssign(adata_subset, marker_gene_matrix)
+
+        model.train(
+            max_epochs=params.cellassign_max_iter, lr=params.cellassign_learning_rate
         )
-    except TypeError as exc:
-        if "n_hidden" not in str(exc):
-            raise
+
+        # Get predictions
+        predictions = model.predict()
+    if without_n_hidden:
         await ctx.warning(
             "Installed scvi-tools CellAssign does not accept n_hidden; "
             "using its default architecture."
         )
-        model = CellAssign(adata_subset, marker_gene_matrix)
-
-    model.train(
-        max_epochs=params.cellassign_max_iter, lr=params.cellassign_learning_rate
-    )
-
-    # Get predictions
-    predictions = model.predict()
 
     # Handle different prediction formats (key provided by caller)
     per_cell_confidence = np.full(adata.n_obs, np.nan, dtype=float)
@@ -1624,9 +1727,9 @@ async def _annotate_with_cellassign(
                 + ", ".join(unknown_labels)
             )
         adata.obs[output_key] = predicted_labels
-
-        for i, label in enumerate(predicted_labels):
-            per_cell_confidence[i] = round(float(predictions.iloc[i][label]), 3)
+        per_cell_confidence = _predicted_class_confidence(
+            predictions, predicted_labels, digits=3
+        )
 
     else:
         # Other models return indices directly — no probability data
@@ -1667,7 +1770,8 @@ def _log_normalized_columns(
     preprocess_data writes to X with normalization='log' and
     normalize_target_sum=1e4. Data that is not integer counts is used as is.
     """
-    source = get_raw_data_source(adata, prefer_complete_genes=True)
+    # Read-only: a column subset is taken and the totals are sums.
+    source = get_raw_data_source(adata, prefer_complete_genes=True, copy_raw=False)
     columns = source.var_names.get_indexer(genes)
     selected = to_dense(source.X[:, columns]).astype(np.float64)
     if not source.is_integer_counts:
@@ -1699,7 +1803,9 @@ async def _annotate_with_marker_score(
     if output_key == cluster_key:
         raise ParameterError("output_key must differ from cluster_label.")
 
-    available = set(get_raw_data_source(adata, prefer_complete_genes=True).var_names)
+    available = set(
+        get_raw_data_source(adata, prefer_complete_genes=True, copy_raw=False).var_names
+    )
     markers_used: dict[str, list[str]] = {}
     for label, genes in marker_genes.items():
         present = [g for g in dict.fromkeys(genes) if g in available]
@@ -1864,6 +1970,13 @@ def _build_annotation_suffix(
     return method
 
 
+# Fixed seeds of the methods that draw random numbers; reported with results.
+_MODEL_RANDOM_SEEDS = {
+    "tangram": TANGRAM_RANDOM_SEED,
+    "scanvi": SCVI_RANDOM_SEED,
+    "cellassign": SCVI_RANDOM_SEED,
+}
+
 # Methods whose model assigns each observation to exactly one cell type.
 # Tangram is excluded: it maps a reference onto spots as densities, which is
 # well defined for a mixture. mllmcelltype and scType label clusters rather
@@ -1896,13 +2009,18 @@ async def annotate_cell_types(
     # and reference candidates so failed models cannot leak partial labels,
     # confidence values, embeddings, or name repairs into managed datasets.
     source_adata = await ctx.get_adata(data_id)
-    adata = source_adata.copy()
+    # Every backend adds obs columns and obsm/uns entries to the query and
+    # writes nothing into its matrices, so the candidate shares them.
+    adata = annotation_candidate(source_adata)
 
     # Get reference data if needed for methods that require it
     reference_adata = None
     if params.method in ["tangram", "scanvi", "singler"] and params.reference_data_id:
         reference_source = await ctx.get_adata(params.reference_data_id)
-        reference_adata = reference_source.copy()
+        # The reference is only read. Its matrices are shared, while obs, var
+        # and uns are copied, so name repairs and model registration stay in
+        # this workspace; a full copy duplicated X, raw and every layer.
+        reference_adata = shallow_copy_adata(reference_source)
 
     # Generate output keys in ONE place (single-point control)
     # Suffix encodes reference_data_id for reference-sensitive methods
@@ -2019,6 +2137,7 @@ async def annotate_cell_types(
             "use_gpu": params.tangram_use_gpu,
             "n_epochs": params.n_epochs,
             "learning_rate": params.tangram_learning_rate,
+            "random_seed": TANGRAM_RANDOM_SEED,
         }
     elif params.method == "scanvi":
         parameters_dict = {
@@ -2028,9 +2147,17 @@ async def annotate_cell_types(
             "dropout_rate": params.scanvi_dropout_rate,
             "use_scvi_pretrain": params.scanvi_use_scvi_pretrain,
             "scvi_epochs": params.scanvi_scvi_epochs,
-            "scanvi_epochs": params.scanvi_scanvi_epochs,
+            "scanvi_epochs": _scanvi_training_epochs(params),
+            "random_seed": SCVI_RANDOM_SEED,
             "query_epochs": params.scanvi_query_epochs,
             "n_samples_per_label": params.scanvi_n_samples_per_label,
+        }
+    elif params.method == "cellassign":
+        parameters_dict = {
+            "n_hidden": params.cellassign_n_hidden,
+            "learning_rate": params.cellassign_learning_rate,
+            "max_iter": params.cellassign_max_iter,
+            "random_seed": SCVI_RANDOM_SEED,
         }
     elif params.method == "mllmcelltype":
         parameters_dict = {
@@ -2107,6 +2234,7 @@ async def annotate_cell_types(
         group_labels=result.group_labels,
         group_scores=result.group_scores,
         markers_used=result.markers_used,
+        random_seed=_MODEL_RANDOM_SEEDS.get(params.method),
     )
     await ctx.set_adata(data_id, adata)
     return tool_result
@@ -2795,36 +2923,40 @@ def _softmax(scores_array: np.ndarray) -> np.ndarray:
 def _assign_sctype_celltypes(
     scores_df: pd.DataFrame, ctx: "ToolContext"
 ) -> tuple[list[str], list[float]]:
-    """Assign cell types based on sc-type scores using softmax confidence."""
+    """Assign cell types based on sc-type scores using softmax confidence.
+
+    ``scores_df`` is cell types x cells. Each cell takes its highest-scoring
+    type when that score is positive, else "Unknown"; all-NaN cells are
+    "Unknown". The confidence is the type's softmax probability over the
+    cell's scores (``_softmax``), computed for all cells at once.
+    """
     if scores_df is None or scores_df.empty:
         raise DataError("Scores DataFrame is empty or None")
 
-    cell_types = []
-    confidence_scores = []
+    # Cells x types, C-contiguous, so each cell's sum below runs over one
+    # contiguous row exactly as _softmax sums one cell's vector.
+    values = np.ascontiguousarray(scores_df.to_numpy(dtype=float).T)
+    missing = np.isnan(values)
+    all_missing = missing.all(axis=1)
+    # Series.idxmax skips NaN and returns the first maximum.
+    best = np.where(missing, -np.inf, values).argmax(axis=1)
+    rows = np.arange(values.shape[0])
+    best_score = values[rows, best]
+    assigned = ~all_missing & (best_score > 0)
 
-    for col_name in scores_df.columns:
-        cell_scores = scores_df[col_name]
+    clean = np.where(missing | np.isinf(values), -np.inf, values)
+    row_max = clean.max(axis=1)
+    finite_max = np.isfinite(row_max)
+    shifted = clean - np.where(finite_max, row_max, 0.0)[:, None]
+    exp_scores = np.exp(shifted)
+    totals = exp_scores.sum(axis=1)
+    usable = finite_max & (totals != 0)
+    probability = np.zeros(values.shape[0], dtype=float)
+    probability[usable] = exp_scores[usable, best[usable]] / totals[usable]
 
-        # Guard against all-NaN columns (bad marker data)
-        if cell_scores.isna().all():
-            cell_types.append("Unknown")
-            confidence_scores.append(0.0)
-            continue
-
-        max_idx = cell_scores.idxmax()
-        max_score = cell_scores.loc[max_idx]
-
-        if max_score > 0:
-            cell_types.append(str(max_idx))
-            # Softmax gives statistically meaningful confidence
-            softmax_probs = _softmax(cell_scores.values)
-            confidence_scores.append(
-                float(softmax_probs[cell_scores.index.get_loc(max_idx)])
-            )
-        else:
-            cell_types.append("Unknown")
-            confidence_scores.append(0.0)
-
+    type_names = np.asarray([str(name) for name in scores_df.index], dtype=object)
+    cell_types = np.where(assigned, type_names[best], "Unknown").tolist()
+    confidence_scores = np.where(assigned, probability, 0.0).tolist()
     return cell_types, confidence_scores
 
 

@@ -269,8 +269,10 @@ async def prepare_deconvolution(
     # 2. Validate cell type key
     validate_obs_column(reference_adata, cell_type_key, "Cell type")
 
-    # 3. Extract cell types
-    cell_types = list(reference_adata.obs[cell_type_key].unique())
+    # 3. Extract cell types. Unlabeled cells are excluded below, so they do not
+    # count towards the minimum.
+    labels = reference_adata.obs[cell_type_key]
+    cell_types = list(labels[labels.notna()].unique())
     if len(cell_types) < 2:
         raise DataError(
             f"Reference data must have at least 2 cell types, found {len(cell_types)}"
@@ -296,6 +298,9 @@ async def prepare_deconvolution(
     # and reference datasets are inputs, not scratch buffers for deconvolution.
     await ensure_unique_var_names_async(spatial_prep, ctx, "spatial data")
     await ensure_unique_var_names_async(reference_prep, ctx, "reference data")
+    reference_prep = await _drop_unlabeled_reference_cells(
+        reference_prep, cell_type_key, ctx
+    )
 
     # 5. Optional method-specific preprocessing
     if preprocess is not None:
@@ -355,6 +360,28 @@ def _counts_for(
         raise DataError(f"{label}: {exc}") from exc
 
 
+async def _drop_unlabeled_reference_cells(
+    reference: ad.AnnData,
+    cell_type_key: str,
+    ctx: "ToolContext",
+) -> ad.AnnData:
+    """Exclude reference cells without a cell-type label.
+
+    A cell without a label belongs to no cell-type profile. Backends that cast
+    labels to text (Tangram, RCTD, SPOTlight, CARD) otherwise fit a spurious
+    'nan' cell type from them, and the rest fail on the missing value.
+    """
+    labels = reference.obs[cell_type_key]
+    unlabeled = labels.isna().to_numpy()
+    if unlabeled.any():
+        await ctx.warning(
+            f"{int(unlabeled.sum())} of {reference.n_obs} reference cells have no "
+            f"'{cell_type_key}' label and are excluded from the reference."
+        )
+        reference = reference[~unlabeled].copy()
+    return reference
+
+
 def _recover_nonnegative_source(
     adata: ad.AnnData,
     scaled: "RawDataResult",
@@ -374,6 +401,11 @@ def _recover_nonnegative_source(
             "layers['counts'] or adata.raw before deconvolving."
         )
     return recovered
+
+
+def _copy_value(value: Any) -> Any:
+    """Copy an obsm entry (array, sparse matrix or DataFrame)."""
+    return value.copy() if hasattr(value, "copy") else value
 
 
 async def _prepare_counts(
@@ -415,20 +447,23 @@ async def _prepare_counts(
             f"cannot mix; using adata.raw ({len(result.var_names)} genes) instead."
         )
 
+    # The workspace holds the counts, the observation and gene annotations
+    # and obsm (spatial coordinates); backends read nothing else. Layers,
+    # adata.raw, obsp and varm are left out rather than copied with adata.
     if len(result.var_names) == adata.n_vars and pd.Index(result.var_names).equals(
         adata.var_names
     ):
-        adata_copy = adata.copy()
-        adata_copy.X = result.X
+        var = adata.var.copy()
     else:
         # Recovered from adata.raw, which carries its own gene axis.
-        adata_copy = ad.AnnData(
-            X=result.X.copy(),
-            obs=adata.obs.copy(),
-            var=pd.DataFrame(index=pd.Index(result.var_names, dtype=str)),
-            obsm={key: value.copy() for key, value in adata.obsm.items()},
-            uns=dict(adata.uns),
-        )
+        var = pd.DataFrame(index=pd.Index(result.var_names, dtype=str))
+    adata_copy = ad.AnnData(
+        X=result.X.copy(),
+        obs=adata.obs.copy(),
+        var=var,
+        obsm={key: _copy_value(value) for key, value in adata.obsm.items()},
+        uns=dict(adata.uns),
+    )
 
     # Convert to int32 if required (R-based methods like RCTD)
     if require_int_dtype:

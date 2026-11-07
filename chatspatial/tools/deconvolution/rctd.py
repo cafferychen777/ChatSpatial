@@ -104,6 +104,29 @@ if (length(full_rows) > 0L) {
     ]
 }
 """
+# Multi-mode proportions: each spot's sub_weights on its selected types.
+_RCTD_MULTI_EXTRACTION_CODE = r"""
+results_list <- myRCTD@results
+spot_names <- colnames(myRCTD@spatialRNA@counts)
+cell_type_names <- myRCTD@cell_type_info$renorm[[2]]
+n_spots <- length(spot_names)
+n_cell_types <- length(cell_type_names)
+weights_matrix <- matrix(0, nrow = n_spots, ncol = n_cell_types)
+rownames(weights_matrix) <- spot_names
+colnames(weights_matrix) <- cell_type_names
+for(i in 1:n_spots) {
+    spot_result <- results_list[[i]]
+    predicted_types <- spot_result$cell_type_list
+    proportions <- spot_result$sub_weights
+    for(j in seq_along(predicted_types)) {
+        cell_type <- predicted_types[j]
+        if(cell_type %in% cell_type_names) {
+            col_idx <- which(cell_type_names == cell_type)
+            weights_matrix[i, col_idx] <- proportions[j]
+        }
+    }
+}
+"""
 _RCTD_SUBPROCESS_CODE = r"""
 args <- commandArgs(trailingOnly = TRUE)
 if (length(args) < 3L) {
@@ -359,12 +382,15 @@ def _deconvolve_r(
             cell_type_counts < MIN_CELLS_PER_TYPE
         ].index.tolist()
 
+        ctx_warnings: list[str] = []
         if rare_types:
-            warnings.warn(
+            message = (
                 f"RCTD requires ≥{MIN_CELLS_PER_TYPE} cells per cell type. "
-                f"Filtering {len(rare_types)} rare types: {rare_types}",
-                UserWarning,
-                stacklevel=2,
+                f"Filtering {len(rare_types)} rare types: {rare_types}"
+            )
+            warnings.warn(message, UserWarning, stacklevel=2)
+            ctx_warnings.append(
+                f"{message}. They have no proportion column in the result."
             )
             keep_mask = ~cell_types.isin(rare_types)
             reference_data = reference_data[keep_mask].copy()
@@ -551,6 +577,8 @@ def _deconvolve_r(
         )
         if renamed_cell_types:
             stats["cell_types_renamed_for_spacexr"] = renamed_cell_types
+        if ctx_warnings:
+            stats["_ctx_warnings"] = ctx_warnings
 
         return proportions, stats
 
@@ -575,30 +603,7 @@ def _extract_rctd_results(mode: str, robjects: Any) -> pd.DataFrame:
     elif mode == "doublet":
         ro.r(_RCTD_DOUBLET_EXTRACTION_CODE)
     else:  # multi mode
-        ro.r(
-            """
-            results_list <- myRCTD@results
-            spot_names <- colnames(myRCTD@spatialRNA@counts)
-            cell_type_names <- myRCTD@cell_type_info$renorm[[2]]
-            n_spots <- length(spot_names)
-            n_cell_types <- length(cell_type_names)
-            weights_matrix <- matrix(0, nrow = n_spots, ncol = n_cell_types)
-            rownames(weights_matrix) <- spot_names
-            colnames(weights_matrix) <- cell_type_names
-            for(i in 1:n_spots) {
-                spot_result <- results_list[[i]]
-                predicted_types <- spot_result$cell_type_list
-                proportions <- spot_result$sub_weights
-                for(j in seq_along(predicted_types)) {
-                    cell_type <- predicted_types[j]
-                    if(cell_type %in% cell_type_names) {
-                        col_idx <- which(cell_type_names == cell_type)
-                        weights_matrix[i, col_idx] <- proportions[j]
-                    }
-                }
-            }
-        """
-        )
+        ro.r(_RCTD_MULTI_EXTRACTION_CODE)
 
     weights_r = ro.r("as.matrix(weights_matrix)")
     cell_type_names_r = ro.r("cell_type_names")
