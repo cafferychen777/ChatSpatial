@@ -1,5 +1,7 @@
 """Shared gene-class annotations for QC and downstream gene selection."""
 
+import re
+
 import numpy as np
 import pandas as pd
 
@@ -34,3 +36,30 @@ def mitochondrial_mask(adata, gene_names=None) -> tuple[np.ndarray, str]:
             mask[present] = aligned[present].to_numpy(dtype=bool)
             source = label if present.all() else "annotations_and_gene_symbols"
     return mask, source
+
+
+# Ensembl gene IDs (ENSG, ENSMUSG, ENSDARG, ...) with an optional version.
+_ENSEMBL_GENE_ID = re.compile(r"^ENS[A-Z]*G\d{11}(\.\d+)?$")
+
+ENSEMBL_NAMES_HINT = (
+    "Gene names are Ensembl IDs, so name-based steps that match gene symbols "
+    "(MT- mitochondrial genes, ligand-receptor resources, gene sets) find no "
+    "genes. Load data whose var has a gene-symbol column (gene_symbols, "
+    "feature_name, gene_name, symbol), or set var_names to symbols."
+)
+
+
+def ensembl_id_mask(names) -> np.ndarray:
+    """Boolean mask of names that are Ensembl gene IDs."""
+    return np.fromiter(
+        (bool(_ENSEMBL_GENE_ID.match(str(name))) for name in names),
+        dtype=bool,
+        count=len(names),
+    )
+
+
+def looks_like_ensembl_ids(names, threshold: float = 0.9) -> bool:
+    """Whether at least ``threshold`` of the gene names are Ensembl IDs."""
+    if len(names) == 0:
+        return False
+    return float(ensembl_id_mask(names).mean()) >= threshold

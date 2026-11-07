@@ -435,7 +435,8 @@ def is_categorical_or_string(values: Any) -> bool:
 def shallow_copy_adata(adata: "ad.AnnData") -> "ad.AnnData":
     """Create a memory-efficient shallow copy of AnnData.
 
-    This function shares X and existing layers (read-only) but copies obs/uns/var.
+    This function shares X, layers, obsm, varm, obsp, varp and raw (read-only)
+    but copies obs/uns/var.
     Provides ~99% memory savings compared to full .copy().
 
     Safe to use when:
@@ -477,6 +478,14 @@ def shallow_copy_adata(adata: "ad.AnnData") -> "ad.AnnData":
     # Share varm arrays
     for key in adata.varm:
         adata_new.varm[key] = adata.varm[key]
+
+    # Share pairwise graphs. Neighbor-based steps on the copy (for example
+    # sc.tl.paga) read adata.obsp["connectivities"] through the uns entry that
+    # was copied above, so dropping obsp would leave that entry dangling.
+    for key in adata.obsp:
+        adata_new.obsp[key] = adata.obsp[key]
+    for key in adata.varp:
+        adata_new.varp[key] = adata.varp[key]
 
     # Share layers arrays (direct assignment shares memory)
     # NOTE: adata.layers.copy() does deep copy! Must assign individually.
@@ -1361,6 +1370,9 @@ async def ensure_unique_var_names_async(
 # =============================================================================
 
 
+_INTEGER_CHECK_BLOCK = 1 << 18
+
+
 def check_is_integer_counts(X: Any, sample_size: int = 1000) -> tuple[bool, bool, bool]:
     """Check if a matrix contains integer counts.
 
@@ -1404,11 +1416,23 @@ def check_is_integer_counts(X: Any, sample_size: int = 1000) -> tuple[bool, bool
             idx = rng.integers(0, total, size=effective_size)
             sample = flat[idx]
 
-    has_negatives = bool(np.any(sample < 0))
-    has_decimals = not np.allclose(sample, np.round(sample), atol=1e-6, rtol=0)
+    # Scan in fixed-size blocks: rounding the whole array at once allocates
+    # several temporaries of its size, which for a large count matrix costs
+    # gigabytes. The decimal test stops at the first block that fails.
+    has_negatives = False
+    has_decimals = False
+    sample = np.ravel(sample)
+    for start in range(0, sample.size, _INTEGER_CHECK_BLOCK):
+        block = sample[start : start + _INTEGER_CHECK_BLOCK]
+        if not has_negatives:
+            has_negatives = bool(np.any(block < 0))
+        if not has_decimals:
+            has_decimals = not np.allclose(block, np.round(block), atol=1e-6, rtol=0)
+        if has_negatives and has_decimals:
+            break
     is_integer = not has_negatives and not has_decimals
 
-    return is_integer, has_negatives, bool(has_decimals)
+    return is_integer, has_negatives, has_decimals
 
 
 def ensure_counts_layer(
@@ -1529,6 +1553,8 @@ def get_raw_data_source(
     prefer_complete_genes: bool = True,
     require_integer_counts: bool = False,
     sample_size: int = 1000,
+    *,
+    copy_raw: bool = True,
 ) -> RawDataResult:
     """
     Get raw count data from AnnData using a unified priority order.
@@ -1553,6 +1579,10 @@ def get_raw_data_source(
         require_integer_counts: If True, validate that data contains integer counts.
             Raises DataError if only normalized data is found.
         sample_size: Number of cells/genes to sample for validation.
+        copy_raw: When the source is adata.raw, return an independent copy of
+            raw.X (default). Pass False only when the caller never modifies
+            the returned matrix; the counts-layer and current sources are
+            always returned without copying.
 
     Returns:
         RawDataResult with data matrix, var_names, source name, and validation info.
@@ -1572,13 +1602,18 @@ def get_raw_data_source(
     # Source 1: adata.raw (complete gene set)
     if prefer_complete_genes and adata.raw is not None:
         try:
-            raw_adata = adata.raw.to_adata()
-            is_int, has_neg, has_dec = check_is_integer_counts(raw_adata.X, sample_size)
+            # Only the matrix and gene names are needed. Raw.to_adata() would
+            # also deep-copy obs, obsm, obsp and uns of the whole dataset on
+            # every call. By default the matrix is still copied, so callers
+            # keep an independent raw matrix exactly as before.
+            raw_X = adata.raw.X.copy() if copy_raw else adata.raw.X
+            raw_var_names = adata.raw.var_names.copy()
+            is_int, has_neg, has_dec = check_is_integer_counts(raw_X, sample_size)
 
             if is_int or not require_integer_counts:
                 return RawDataResult(
-                    X=raw_adata.X,
-                    var_names=raw_adata.var_names,
+                    X=raw_X,
+                    var_names=raw_var_names,
                     source="raw",
                     is_integer_counts=is_int,
                     has_negatives=has_neg,
@@ -1735,7 +1770,11 @@ def build_log_normalized_view(
     import anndata as ad_module
     import scanpy as sc_module
 
-    source = get_raw_data_source(adata, prefer_complete_genes=complete_genes)
+    # The matrix is copied exactly once here, whatever the source, because the
+    # view is normalized in place below.
+    source = get_raw_data_source(
+        adata, prefer_complete_genes=complete_genes, copy_raw=False
+    )
     # numba, which backs scanpy's rank tests, has no float16 kernels.
     matrix = source.X.copy()
     if getattr(matrix, "dtype", None) == np.float16:
@@ -1833,10 +1872,12 @@ def log_normalized_counts(
 
     for prefer_complete_genes in candidates:
         try:
+            # Read-only below: every step allocates a new matrix.
             source = get_raw_data_source(
                 adata,
                 prefer_complete_genes=prefer_complete_genes,
                 require_integer_counts=True,
+                copy_raw=False,
             )
         except DataError:
             continue

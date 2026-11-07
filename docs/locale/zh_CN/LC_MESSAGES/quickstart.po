@@ -202,6 +202,6 @@ msgstr "[示例](examples.md) — 完整工作流"
 
 #: ../../quickstart.md:80
 msgid ""
-"[Methods Reference](advanced/methods-reference.md) — All 20 tools with "
+"[Methods Reference](advanced/methods-reference.md) — All 21 tools with "
 "parameters"
-msgstr "[方法参考](advanced/methods-reference.md) — 全部 20 个工具及其参数"
+msgstr "[方法参考](advanced/methods-reference.md) — 全部 21 个工具及其参数"

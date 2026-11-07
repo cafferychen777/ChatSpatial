@@ -82,8 +82,8 @@ msgid "Methods Reference"
 msgstr "方法参考"
 
 #: ../../index.rst:77
-msgid "All 20 MCP tools with parameters"
-msgstr "全部 20 个 MCP 工具及其参数"
+msgid "All 21 MCP tools with parameters"
+msgstr "全部 21 个 MCP 工具及其参数"
 
 #: ../../index.rst:79
 msgid "Configuration"

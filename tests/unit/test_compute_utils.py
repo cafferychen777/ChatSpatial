@@ -374,3 +374,43 @@ def test_select_hvgs_by_variance_picks_the_most_variable(minimal_spatial_adata):
     compute.select_hvgs_by_variance(adata, n_hvgs=2)
 
     assert list(np.flatnonzero(adata.var["highly_variable"].to_numpy())) == [3, 7]
+
+
+def _pca_input(n_obs: int, n_vars: int, n_hvgs: int):
+    import anndata as ad
+
+    rng = np.random.default_rng(0)
+    adata = ad.AnnData(rng.poisson(2.0, (n_obs, n_vars)).astype(np.float32))
+    mask = np.zeros(n_vars, dtype=bool)
+    mask[:n_hvgs] = True
+    adata.var["highly_variable"] = mask
+    return adata
+
+
+def test_ensure_pca_clamps_to_the_highly_variable_genes():
+    adata = _pca_input(n_obs=60, n_vars=50, n_hvgs=20)
+
+    assert compute.ensure_pca(adata, n_comps=30) is True
+
+    assert adata.obsm["X_pca"].shape == (60, 19)
+
+
+def test_ensure_pca_unchanged_when_there_are_enough_hvgs():
+    import scanpy as sc
+
+    adata = _pca_input(n_obs=60, n_vars=50, n_hvgs=40)
+    reference = adata.copy()
+    sc.tl.pca(reference, n_comps=30, random_state=0, mask_var="highly_variable")
+
+    compute.ensure_pca(adata, n_comps=30)
+
+    np.testing.assert_array_equal(adata.obsm["X_pca"], reference.obsm["X_pca"])
+
+
+def test_ensure_pca_names_the_hvg_shortage():
+    from chatspatial.utils.exceptions import DataError
+
+    adata = _pca_input(n_obs=60, n_vars=50, n_hvgs=1)
+
+    with pytest.raises(DataError, match="highly variable"):
+        compute.ensure_pca(adata, n_comps=30)

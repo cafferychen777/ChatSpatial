@@ -54,3 +54,29 @@ async def test_run_sync_with_timeout_returns_result_and_validates_timeout():
 
     with pytest.raises(ValueError, match="greater than zero"):
         await run_sync_with_timeout(lambda: None, timeout=0)
+
+
+@pytest.mark.asyncio
+async def test_run_sync_with_timeout_releases_payload_while_worker_runs():
+    import tracemalloc
+
+    import numpy as np
+
+    captured = np.ones(5_000_000, dtype=np.float64)  # 40 MB closed over
+
+    def operation() -> int:
+        time.sleep(1.5)
+        return int(captured.size)
+
+    tracemalloc.start()
+    try:
+        task = asyncio.create_task(run_sync_with_timeout(operation, timeout=60))
+        # Sample parent-side allocations while the worker is still running.
+        await asyncio.sleep(0.8)
+        while_running, _ = tracemalloc.get_traced_memory()
+        assert not task.done()
+        assert await task == captured.size
+    finally:
+        tracemalloc.stop()
+
+    assert while_running < captured.nbytes // 2

@@ -46,7 +46,9 @@ async def test_real_qc_and_filtering(symbol, sparse_matrix):
     ctx = Context()
     result = await _filter_and_subsample(
         adata,
-        PreprocessingParameters(filter_genes_min_cells=None, filter_cells_min_genes=1),
+        PreprocessingParameters(
+            filter_genes_min_cells=None, filter_cells_min_genes=1, filter_mito_pct=20.0
+        ),
         ctx,
         metrics,
         column,
@@ -67,7 +69,9 @@ async def test_unknown_gene_set_is_unavailable_and_filtering_is_skipped():
     ctx = Context()
     result = await _filter_and_subsample(
         adata,
-        PreprocessingParameters(filter_genes_min_cells=None, filter_cells_min_genes=1),
+        PreprocessingParameters(
+            filter_genes_min_cells=None, filter_cells_min_genes=1, filter_mito_pct=20.0
+        ),
         ctx,
         metrics,
         column,
@@ -119,3 +123,24 @@ def test_invalid_annotation_does_not_silently_cast_to_boolean(annotation):
     adata.var["mt"] = annotation
     with pytest.raises(DataError, match="boolean values"):
         mitochondrial_mask(adata)
+
+
+async def test_default_reports_mito_distribution_and_removes_no_spot():
+    adata = make_data("MT-CO1")
+    column, metrics = _calculate_qc_metrics(adata)
+    assert metrics["p90_mito_pct"] == pytest.approx(np.percentile([80, 5, 0], 90))
+    assert metrics["n_spots_mito_pct_above_10"] == 1
+    assert metrics["n_spots_mito_pct_above_50"] == 1
+    assert metrics["n_spots_mito_pct_above_20"] == 1
+    ctx = Context()
+    result = await _filter_and_subsample(
+        adata,
+        PreprocessingParameters(filter_genes_min_cells=None, filter_cells_min_genes=1),
+        ctx,
+        metrics,
+        column,
+    )
+    assert PreprocessingParameters().filter_mito_pct is None
+    assert result.n_obs == 3
+    assert metrics["mito_filter_applied"] is False
+    assert not ctx.warnings

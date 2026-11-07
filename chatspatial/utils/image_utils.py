@@ -29,7 +29,10 @@ if TYPE_CHECKING:
 # =============================================================================
 
 _PLOTTING_STATE_LOCK = threading.RLock()
-_ASYNC_PLOTTING_LOCK = anyio.Lock()
+# Held for a complete figure lifecycle. It is a thread lock because tool bodies
+# run on separate worker loops; it is acquired without blocking (see below) so
+# coroutines that share one loop still interleave while waiting for it.
+_FIGURE_LIFECYCLE_LOCK = threading.Lock()
 
 
 @contextmanager
@@ -88,13 +91,19 @@ def isolated_figure_scope() -> Generator[None, None, None]:
 async def serialized_figure_scope() -> AsyncIterator[None]:
     """Serialize complete Matplotlib lifecycles across async tool calls.
 
-    Matplotlib state is process-global. A thread lock cannot distinguish
-    coroutines running on the same event-loop thread, so async callers must
-    hold this lock from figure creation through export and cleanup.
+    Matplotlib state is process-global. Callers hold this lock from figure
+    creation through export and cleanup. Tool bodies may run on different
+    threads and event loops, so the lock is a thread lock; it is polled rather
+    than waited on, which keeps a shared event loop free for other coroutines,
+    including the holder.
     """
-    async with _ASYNC_PLOTTING_LOCK:
+    while not _FIGURE_LIFECYCLE_LOCK.acquire(blocking=False):
+        await anyio.sleep(0.01)
+    try:
         with isolated_figure_scope():
             yield
+    finally:
+        _FIGURE_LIFECYCLE_LOCK.release()
 
 
 if TYPE_CHECKING:

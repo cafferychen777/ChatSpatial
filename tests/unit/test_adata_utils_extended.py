@@ -225,6 +225,26 @@ def test_shallow_copy_adata_shares_expression_but_copies_metadata(
     assert shallow.uns is not adata.uns
 
 
+def test_shallow_copy_adata_keeps_neighbor_graph_for_paga():
+    import scanpy as sc
+
+    rng = np.random.default_rng(0)
+    adata = ad.AnnData(rng.poisson(1.0, (60, 12)).astype(np.float32))
+    sc.pp.pca(adata, n_comps=4)
+    sc.pp.neighbors(adata, n_neighbors=5)
+    adata.obs["cluster"] = pd.Categorical(np.repeat(["a", "b", "c"], 20))
+    adata.varp["gene_graph"] = sparse.eye(adata.n_vars, format="csr")
+
+    shallow = au.shallow_copy_adata(adata)
+
+    assert shallow.obsp["connectivities"] is adata.obsp["connectivities"]
+    assert shallow.obsp["distances"] is adata.obsp["distances"]
+    assert shallow.varp["gene_graph"] is adata.varp["gene_graph"]
+    sc.tl.paga(shallow, groups="cluster")
+    assert "paga" in shallow.uns
+    assert "paga" not in adata.uns
+
+
 def _make_velovi_workspace(adata, *, velocity_key: str = "velocity_velovi"):
     vel = adata[:, :6].copy()
     vel.layers[velocity_key] = np.arange(
@@ -834,9 +854,10 @@ def test_get_raw_data_source_raw_error_and_counts_skip_path(
     )  # non-integer, skip
     adata.X = np.asarray(adata.X, dtype=float)  # integer-valued floats -> valid current
 
-    monkeypatch.setattr(
-        adata.raw, "to_adata", lambda: (_ for _ in ()).throw(RuntimeError("raw bad"))
-    )
+    def broken_raw_matrix(self):
+        raise RuntimeError("raw bad")
+
+    monkeypatch.setattr(type(adata.raw), "X", property(broken_raw_matrix))
     out = au.get_raw_data_source(
         adata, prefer_complete_genes=True, require_integer_counts=True
     )
@@ -1059,3 +1080,129 @@ class TestLogNormalizedView:
 
         assert complete.n_vars == 3
         assert current.n_vars == 2
+
+
+def _integer_check_reference(values: np.ndarray) -> tuple[bool, bool, bool]:
+    has_negatives = bool(np.any(values < 0))
+    has_decimals = not np.allclose(values, np.round(values), atol=1e-6, rtol=0)
+    return (not has_negatives and not has_decimals, has_negatives, has_decimals)
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0],
+        [1.0, 2.5, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, -1.0],
+        [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 0.5],
+        [1.0, 2.0, 3.0, -4.0, 5.0, 6.0, 7.0, 8.0, 9.0],
+        [1.0, np.nan, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0],
+        [1.0, np.inf, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0],
+        [1.0, 2.0000001, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0],
+    ],
+)
+def test_check_is_integer_counts_blocks_match_whole_array_scan(
+    monkeypatch: pytest.MonkeyPatch, values
+):
+    monkeypatch.setattr(au, "_INTEGER_CHECK_BLOCK", 4)
+    data = np.asarray(values, dtype=np.float64)
+    matrix = sparse.csr_matrix(data.reshape(3, 3))
+    matrix.data = data  # keep explicit entries, including NaN and inf
+    assert au.check_is_integer_counts(matrix) == _integer_check_reference(data)
+    assert au.check_is_integer_counts(data.reshape(3, 3)) == (
+        _integer_check_reference(data)
+    )
+
+
+def test_check_is_integer_counts_memory_does_not_scale_with_matrix():
+    import tracemalloc
+
+    n_values = 1 << 22
+    data = np.full(n_values, 3.0, dtype=np.float32)
+    indptr = np.linspace(0, n_values, 1025).astype(np.int64)
+    indices = np.tile(np.arange(n_values // 1024, dtype=np.int32), 1024)
+    matrix = sparse.csr_matrix((data, indices, indptr), shape=(1024, n_values // 1024))
+
+    tracemalloc.start()
+    try:
+        result = au.check_is_integer_counts(matrix)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert result == (True, False, False)
+    assert peak < data.nbytes // 2
+
+
+def test_get_raw_data_source_copies_only_the_raw_matrix():
+    import tracemalloc
+
+    rng = np.random.default_rng(0)
+    n_obs = 1000
+    counts = sparse.csr_matrix(rng.poisson(1.0, (n_obs, 40)).astype(np.float32))
+    adata = ad.AnnData(counts.copy())
+    adata.raw = adata.copy()
+    # Whole-dataset containers far larger than the raw matrix itself.
+    adata.obsp["connectivities"] = sparse.csr_matrix(
+        rng.random((n_obs, n_obs), dtype=np.float32)
+    )
+    adata.obsm["X_pca"] = rng.random((n_obs, 500), dtype=np.float32)
+
+    tracemalloc.start()
+    try:
+        result = au.get_raw_data_source(adata, prefer_complete_genes=True)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert result.source == "raw"
+    assert result.is_integer_counts
+    assert list(result.var_names) == list(adata.raw.var_names)
+    assert (result.X != adata.raw.X).nnz == 0
+    assert result.X is not adata.raw.X
+    assert result.X.data is not adata.raw.X.data
+    raw_bytes = counts.data.nbytes + counts.indices.nbytes + counts.indptr.nbytes
+    assert peak < 3 * raw_bytes
+
+
+def _processed_with_raw(n_obs: int = 400, n_raw_genes: int = 2000):
+    rng = np.random.default_rng(1)
+    counts = sparse.random(
+        n_obs, n_raw_genes, density=0.2, format="csr", random_state=2, dtype=np.float32
+    )
+    counts.data = np.ceil(counts.data * 10)
+    adata = ad.AnnData(counts.copy())
+    adata.var_names = [f"g{i}" for i in range(n_raw_genes)]
+    adata.raw = adata.copy()
+    processed = adata[:, :200].copy()
+    processed.X.data = np.log1p(processed.X.data)
+    processed.obs["group"] = pd.Categorical(rng.integers(0, 3, n_obs).astype(str))
+    return processed, counts
+
+
+def test_log_views_copy_the_raw_matrix_at_most_once():
+    import tracemalloc
+
+    processed, counts = _processed_with_raw()
+    raw_before = processed.raw.X.copy()
+    raw_bytes = counts.data.nbytes + counts.indices.nbytes + counts.indptr.nbytes
+    # Warm up so one-time imports and caches do not enter the measurement.
+    au.log_normalized_counts(processed)
+    au.build_log_normalized_view(processed)
+
+    tracemalloc.start()
+    try:
+        au.log_normalized_counts(processed)
+        _, counts_peak = tracemalloc.get_traced_memory()
+        tracemalloc.reset_peak()
+        view, _ = au.build_log_normalized_view(processed)
+        _, view_peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    # log_normalized_counts only reads the raw matrix (the gene subset it
+    # returns is the only large allocation); the view needs one raw copy to
+    # normalize in place, not two.
+    assert counts_peak < 2.5 * raw_bytes
+    assert view_peak < 2.5 * raw_bytes
+    assert view.X.data is not processed.raw.X.data
+    assert (processed.raw.X != raw_before).nnz == 0

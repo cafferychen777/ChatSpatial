@@ -155,11 +155,26 @@ def ensure_pca(
     if "X_pca" in adata.obsm:
         return False
 
-    # Adjust n_comps if necessary
-    max_comps = min(adata.n_obs, adata.n_vars) - 1
+    use_hvg_mask = use_highly_variable and "highly_variable" in adata.var
+
+    # PCA runs on the masked genes, so the highly variable genes bound the
+    # number of components as much as the full gene count does.
+    n_features = (
+        int(np.asarray(adata.var["highly_variable"], dtype=bool).sum())
+        if use_hvg_mask
+        else adata.n_vars
+    )
+    max_comps = min(adata.n_obs, n_features) - 1
     n_comps = min(n_comps, max_comps)
 
     if n_comps < 1:
+        if use_hvg_mask:
+            raise DataError(
+                f"Cannot compute PCA: only {n_features} genes are marked highly "
+                f"variable for {adata.n_obs} cells (need at least 2 of each). "
+                "Select more highly variable genes, or set "
+                "use_highly_variable=False."
+            )
         raise DataError(
             f"Cannot compute PCA: dataset has {adata.n_obs} cells and "
             f"{adata.n_vars} genes (need at least 2 of each)."
@@ -169,7 +184,6 @@ def ensure_pca(
         "n_comps": n_comps,
         "random_state": random_state,
     }
-    use_hvg_mask = use_highly_variable and "highly_variable" in adata.var
     if "mask_var" in inspect.signature(sc.tl.pca).parameters:
         pca_kwargs["mask_var"] = "highly_variable" if use_hvg_mask else None
     else:

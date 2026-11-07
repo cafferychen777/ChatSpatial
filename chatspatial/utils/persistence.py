@@ -10,6 +10,7 @@ Design Principles:
 - Symmetric: export_data and reload_data use same paths
 """
 
+import logging
 from pathlib import Path
 from threading import RLock
 from typing import TYPE_CHECKING, Any
@@ -19,6 +20,8 @@ from pandas.api.types import is_object_dtype
 
 from .exceptions import DataError
 from .path_utils import atomic_output_path, validate_path_component
+
+logger = logging.getLogger(__name__)
 
 # AnnData's settings override is process-global; serialize our scoped writes.
 _H5AD_WRITE_LOCK = RLock()
@@ -87,18 +90,120 @@ def _sanitize_value_for_h5ad(value: Any) -> Any:
     if isinstance(value, list):
         return [_sanitize_value_for_h5ad(item) for item in value]
     if isinstance(value, tuple):
-        return tuple(_sanitize_value_for_h5ad(item) for item in value)
+        # The h5ad format has no tuple encoding; anndata refuses to write one.
+        return [_sanitize_value_for_h5ad(item) for item in value]
     return value
 
 
-def _prepare_export_adata(adata: "AnnData") -> "AnnData":
-    export_adata_obj = adata.copy()
-    for key in list(export_adata_obj.uns.keys()):
-        export_adata_obj.uns[key] = _sanitize_value_for_h5ad(export_adata_obj.uns[key])
+def _sanitize_annotation_columns(
+    frame: pd.DataFrame, label: str, messages: list[str] | None
+) -> pd.DataFrame:
+    """Make object columns of an export copy writable, naming what changed.
+
+    ``write_h5ad`` stores an object column only when every value is a string
+    (as a categorical) and rejects any other object column: strings mixed
+    with numbers, booleans with missing values, or nothing but missing
+    values. Only those columns are converted; booleans with missing values
+    become nullable booleans, the rest get the ``uns`` table coercion
+    (nullable strings, or numbers when every value is numeric). Columns that
+    already write keep their stored type. ``frame`` must be a copy.
+    """
+    from pandas.api.types import infer_dtype
+
+    changed = []
+    for column in frame.columns:
+        series = frame[column]
+        if not is_object_dtype(series.dtype):
+            continue
+        kind = infer_dtype(series, skipna=True)
+        if kind == "string":
+            continue
+        if kind == "boolean":
+            frame[column] = series.astype("boolean")
+        else:
+            frame[column] = _coerce_object_series_for_h5ad(series)
+        changed.append(str(column))
+    if changed and messages is not None:
+        messages.append(
+            f"Exported {label} columns {changed} held mixed or non-string "
+            "values; they were written as nullable booleans, numbers or "
+            "strings (missing values kept). The loaded dataset is unchanged."
+        )
+    return frame
+
+
+def _writable_obsm_value(value: Any, key: str, messages: list[str] | None) -> Any:
+    """Sanitized copy of an obsm DataFrame with unwritable columns, else value."""
+    if isinstance(value, pd.DataFrame) and any(
+        is_object_dtype(dtype) for dtype in value.dtypes
+    ):
+        return _sanitize_annotation_columns(value.copy(), f"obsm['{key}']", messages)
+    return value
+
+
+def _prepare_export_adata(
+    adata: "AnnData", messages: list[str] | None = None
+) -> "AnnData":
+    """Build the object to write without duplicating the expression matrices.
+
+    ``write_h5ad`` mutates only ``obs``, ``var`` and ``raw.var`` of the object
+    it writes (string columns become categoricals), and the uns entries are
+    replaced by sanitized copies. Those containers are therefore copied, while
+    X, layers, obsm, varm, obsp, varp and raw.X are shared read-only: a full
+    ``adata.copy()`` would double peak memory during every export.
+    """
+    import anndata as ad
+
+    if adata.is_view or adata.isbacked:
+        export_adata_obj = adata.copy()
+        for key in list(export_adata_obj.uns.keys()):
+            export_adata_obj.uns[key] = _sanitize_value_for_h5ad(
+                export_adata_obj.uns[key]
+            )
+        _sanitize_annotation_columns(export_adata_obj.obs, "obs", messages)
+        _sanitize_annotation_columns(export_adata_obj.var, "var", messages)
+        if export_adata_obj.raw is not None:
+            _sanitize_annotation_columns(export_adata_obj.raw.var, "raw.var", messages)
+        for key in list(export_adata_obj.obsm.keys()):
+            export_adata_obj.obsm[key] = _writable_obsm_value(
+                export_adata_obj.obsm[key], key, messages
+            )
+        return export_adata_obj
+
+    export_adata_obj = ad.AnnData(
+        X=adata.X,
+        obs=_sanitize_annotation_columns(adata.obs.copy(), "obs", messages),
+        var=_sanitize_annotation_columns(adata.var.copy(), "var", messages),
+        uns={key: _sanitize_value_for_h5ad(value) for key, value in adata.uns.items()},
+    )
+    for key in adata.obsm:
+        export_adata_obj.obsm[key] = _writable_obsm_value(
+            adata.obsm[key], key, messages
+        )
+    for target, source in (
+        (export_adata_obj.layers, adata.layers),
+        (export_adata_obj.varm, adata.varm),
+        (export_adata_obj.obsp, adata.obsp),
+        (export_adata_obj.varp, adata.varp),
+    ):
+        for key in source:
+            target[key] = source[key]
+    if adata.raw is not None:
+        export_adata_obj.raw = ad.AnnData(
+            X=adata.raw.X,
+            var=_sanitize_annotation_columns(adata.raw.var.copy(), "raw.var", messages),
+            varm={key: adata.raw.varm[key] for key in adata.raw.varm},
+        )
     return export_adata_obj
 
 
-def export_adata(data_id: str, adata: "AnnData", path: Path | None = None) -> Path:
+def export_adata(
+    data_id: str,
+    adata: "AnnData",
+    path: Path | None = None,
+    *,
+    messages: list[str] | None = None,
+) -> Path:
     """
     Export AnnData object to disk.
 
@@ -106,6 +211,8 @@ def export_adata(data_id: str, adata: "AnnData", path: Path | None = None) -> Pa
         data_id: Dataset identifier
         adata: AnnData object to export
         path: Optional custom path. If None, uses active directory.
+        messages: Optional list that receives a note for every conversion
+            applied to the exported copy (the in-memory object is unchanged).
 
     Returns:
         Path where data was exported
@@ -118,7 +225,12 @@ def export_adata(data_id: str, adata: "AnnData", path: Path | None = None) -> Pa
     export_path = get_active_path(data_id) if path is None else Path(path).expanduser()
 
     try:
-        export_adata_obj = _prepare_export_adata(adata)
+        notes: list[str] = []
+        export_adata_obj = _prepare_export_adata(adata, notes)
+        for note in notes:
+            logger.warning(note)
+        if messages is not None:
+            messages.extend(notes)
         # Nullable strings have been supported since our minimum AnnData 0.11.
         # Older releases require opt-in even when reading this encoding works.
         with (

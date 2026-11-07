@@ -333,3 +333,134 @@ async def test_load_records_the_platform_on_the_dataset(
     result = await dl.load_spatial_data(str(path), platform)
 
     assert get_spatial_platform(result["adata"]) == platform
+
+
+def test_counts_from_raw_copy_only_the_raw_matrix():
+    import tracemalloc
+
+    import anndata as ad
+    from scipy import sparse
+
+    rng = np.random.default_rng(0)
+    n_obs = 1000
+    raw_counts = sparse.csr_matrix(rng.poisson(1.0, (n_obs, 40)).astype(np.float32))
+    adata = ad.AnnData(raw_counts.copy())
+    adata.raw = adata.copy()
+    adata.X = sparse.csr_matrix(np.log1p(raw_counts.toarray()))
+    # Whole-dataset containers far larger than the raw matrix itself.
+    adata.obsp["connectivities"] = sparse.csr_matrix(
+        rng.random((n_obs, n_obs), dtype=np.float32)
+    )
+    adata.obsm["X_pca"] = rng.random((n_obs, 500), dtype=np.float32)
+
+    tracemalloc.start()
+    try:
+        dl._ensure_raw_count_sources(adata)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert (adata.layers["counts"] != raw_counts).nnz == 0
+    raw_bytes = (
+        raw_counts.data.nbytes + raw_counts.indices.nbytes + raw_counts.indptr.nbytes
+    )
+    assert peak < 3 * raw_bytes
+
+
+def _ensembl_adata(with_symbols: bool = True, species_prefix: str = "ENSG"):
+    import anndata as ad
+
+    ids = [f"{species_prefix}{i:011d}" for i in range(6)]
+    ids[2] = ids[2] + ".7"  # versioned ID
+    adata = ad.AnnData(np.ones((3, 6), dtype=np.float32))
+    adata.var_names = ids
+    if with_symbols:
+        adata.var["gene_name"] = pd.Categorical(
+            ["MT-CO1", "ACTB", "DUP", "DUP", None, "GAPDH"]
+        )
+    return adata, ids
+
+
+def test_ensembl_names_become_symbols_and_ids_are_kept():
+    from chatspatial.utils.gene_annotations import mitochondrial_mask
+
+    adata, ids = _ensembl_adata()
+
+    note = dl._promote_gene_symbols(adata)
+
+    assert list(adata.var_names) == [
+        "MT-CO1",
+        "ACTB",
+        "DUP",
+        "DUP-1",
+        ids[4],
+        "GAPDH",
+    ]
+    assert list(adata.var["gene_ids"]) == ids
+    assert "var['gene_name']" in note and "1 genes without a symbol" in note
+    mask, _ = mitochondrial_mask(adata)
+    assert mask.tolist() == [True, False, False, False, False, False]
+
+
+def test_ensembl_promotion_renames_raw_consistently():
+    import anndata as ad
+
+    adata, ids = _ensembl_adata()
+    raw = ad.AnnData(np.ones((3, 7), dtype=np.float32))
+    raw.var_names = ids + ["ENSG99999999999"]
+    raw.var["gene_name"] = pd.Categorical(
+        ["MT-CO1", "ACTB", "DUP", "DUP", None, "GAPDH", "EXTRA"]
+    )
+    adata.raw = raw
+    subset = adata[:, [0, 1, 3, 5]].copy()
+
+    dl._promote_gene_symbols(subset)
+
+    assert list(subset.var_names) == ["MT-CO1", "ACTB", "DUP-1", "GAPDH"]
+    assert list(subset.raw.var_names) == [
+        "MT-CO1",
+        "ACTB",
+        "DUP",
+        "DUP-1",
+        ids[4],
+        "GAPDH",
+        "EXTRA",
+    ]
+    assert set(subset.var_names) <= set(subset.raw.var_names)
+    assert list(subset.raw.var["gene_ids"])[-1] == "ENSG99999999999"
+
+
+def test_ensembl_names_without_symbol_column_are_kept_with_a_message():
+    adata, ids = _ensembl_adata(with_symbols=False, species_prefix="ENSMUSG")
+
+    note = dl._promote_gene_symbols(adata)
+
+    assert list(adata.var_names) == ids
+    assert "no gene-symbol column" in note and "Ensembl IDs" in note
+
+
+def test_symbol_names_are_left_alone():
+    import anndata as ad
+
+    adata = ad.AnnData(np.ones((2, 3), dtype=np.float32))
+    adata.var_names = ["Actb", "Gapdh", "mt-Co1"]
+    adata.var["gene_ids"] = ["ENSMUSG00000029580", "x", "y"]
+
+    assert dl._promote_gene_symbols(adata) is None
+    assert list(adata.var_names) == ["Actb", "Gapdh", "mt-Co1"]
+
+
+@pytest.mark.asyncio
+async def test_load_data_reports_the_gene_name_conversion(reset_data_manager, tmp_path):
+    from chatspatial import server
+
+    adata, _ = _ensembl_adata()
+    adata.obsm["spatial"] = np.zeros((3, 2))
+    path = tmp_path / "ensembl.h5ad"
+    adata.write_h5ad(path)
+
+    result = await server.load_data(str(path), "generic")
+
+    assert any("var_names were Ensembl IDs" in w for w in result.warnings)
+    stored = (await reset_data_manager.get_dataset(result.id))["adata"]
+    assert "MT-CO1" in stored.var_names

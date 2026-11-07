@@ -985,13 +985,20 @@ _ANALYSIS_SEEDS = {
 
 @contextmanager
 def _seeded_numpy_global_rng(seed: int):
-    """Seed NumPy's global RNG for a call that offers no seed, then restore it."""
-    state = np.random.get_state()
-    np.random.seed(seed)
-    try:
-        yield
-    finally:
-        np.random.set_state(state)
+    """Seed NumPy's global RNG for a call that offers no seed, then restore it.
+
+    The process-wide lock keeps a concurrent tool body from drawing from, or
+    reseeding, the global RNG in between.
+    """
+    from ..utils.async_utils import GLOBAL_RNG_LOCK
+
+    with GLOBAL_RNG_LOCK:
+        state = np.random.get_state()
+        np.random.seed(seed)
+        try:
+            yield
+        finally:
+            np.random.set_state(state)
 
 
 def _get_optimal_n_jobs(n_obs: int, requested_n_jobs: Optional[int] = None) -> int:

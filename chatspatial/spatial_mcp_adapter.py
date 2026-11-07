@@ -21,6 +21,7 @@ from pydantic import BaseModel
 
 from . import __version__
 from .utils.adata_utils import get_spatial_key, has_tissue_image
+from .utils.async_utils import run_coroutine_off_loop, run_on_session_loop
 from .utils.exceptions import DataNotFoundError, ParameterError
 from .utils.mcp_utils import expose_anticipated_errors
 
@@ -246,6 +247,18 @@ class DefaultSpatialDataManager:
                 }
             )
         return listed
+
+    async def remove_dataset(self, data_id: str) -> list[str]:
+        """Remove a dataset and return the IDs that remain loaded.
+
+        The store holds the only managed reference to a dataset, so after this
+        call its AnnData is released as soon as no running tool still uses it.
+        Callers serialize on the dataset lock, so no tool is using it here.
+        """
+        if data_id not in self.data_store:
+            raise DataNotFoundError(f"Dataset {data_id} not found")
+        del self.data_store[data_id]
+        return list(self.data_store)
 
     def dataset_exists(self, data_id: str) -> bool:
         """Check if a dataset exists.
@@ -525,9 +538,13 @@ class ToolContext:
             return
         self._progress_step += 1
         try:
-            await self._mcp_context.report_progress(
-                float(self._progress_step),
-                message=msg,
+            # Tool bodies run on a worker loop; the session's streams belong
+            # to the MCP loop, so the notification is sent from there.
+            await run_on_session_loop(
+                self._mcp_context.report_progress(
+                    float(self._progress_step),
+                    message=msg,
+                )
             )
         except Exception:
             if self._logger:
@@ -608,6 +625,20 @@ def serialize_dataset_access(
     return decorator
 
 
+def run_off_event_loop(func: Callable[P, Any]) -> Callable[P, Any]:
+    """Run an async MCP tool body on a worker thread with its own event loop.
+
+    Apply it below :func:`serialize_dataset_access`, so that the dataset locks
+    are taken on the session loop and held until the body has finished.
+    """
+
+    @wraps(func)
+    async def wrapper(*args: P.args, **kwargs: P.kwargs) -> Any:
+        return await run_coroutine_off_loop(lambda: func(*args, **kwargs))
+
+    return wrapper
+
+
 def create_spatial_mcp_server(
     server_name: str = "ChatSpatial",
     data_manager: Optional[DefaultSpatialDataManager] = None,
@@ -658,7 +689,8 @@ TOOL RELATIONSHIPS:
 PARAMETER GUIDANCE:
 All tools include comprehensive parameter documentation in their schemas. Refer to tool descriptions for default values, platform-specific optimizations, and method-specific requirements.
 
-For multi-step analyses, preserve data_id across operations to maintain analysis continuity."""
+For multi-step analyses, preserve data_id across operations to maintain analysis continuity.
+Datasets stay in server memory until unload_data() removes them; unload datasets that are no longer needed (export_data() first to keep their state)."""
 
     # Tool definitions are process-global and identical for every caller, so a
     # public cache hint is safe and improves client prompt-cache stability.
@@ -666,7 +698,7 @@ For multi-step analyses, preserve data_id across operations to maintain analysis
         server_name,
         title="ChatSpatial",
         description=(
-            "Schema-enforced spatial transcriptomics analysis with 20 tools "
+            "Schema-enforced spatial transcriptomics analysis with 21 tools "
             "covering 67 methods across 13 analytical categories."
         ),
         instructions=instructions,

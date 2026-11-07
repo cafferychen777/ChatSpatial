@@ -154,7 +154,7 @@ async def test_export_data_does_not_emit_duplicate_error_status(
 
         return {"adata": FakeAdata()}
 
-    def fake_export_adata(data_id, adata, path):
+    def fake_export_adata(data_id, adata, path, **_kwargs):
         raise BoomError("boom")
 
     monkeypatch.setattr(data_manager, "get_dataset", fake_get_dataset)
@@ -208,6 +208,13 @@ async def test_reload_data_does_not_emit_duplicate_generic_error_status(
         ),
     )
 
+    # reload_data resolves the dataset before reading the file.
+    import anndata as ad
+    import numpy as np
+
+    await reset_data_manager.create_dataset(
+        ad.AnnData(np.ones((2, 2), dtype=np.float32)), data_id="d_fail"
+    )
     ctx = DummyContext()
     with pytest.raises(RuntimeError, match="unexpected reload failure"):
         await reload_data("d_fail", path="/tmp/not_used.h5ad", context=ctx)

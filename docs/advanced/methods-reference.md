@@ -5,7 +5,7 @@ method names, common defaults, accepted values, and user-facing parameter
 behavior. MCP clients expose the full schema for method-specific advanced
 options.
 
-ChatSpatial's public interface is a set of 20 schema-validated MCP tools. Those
+ChatSpatial's public interface is a set of 21 schema-validated MCP tools. Those
 tools orchestrate 67 spatial transcriptomics methods across 13 analytical
 categories. In this page, **tool** means the MCP entry point you or an AI client
 can call; **method** means an algorithm or analysis backend selected through a
@@ -17,7 +17,7 @@ parameter such as `method`, `analysis_type`, `plot_type`, or `subtype`.
 
 | Category | Tools |
 |----------|-------|
-| Data | `load_data`, `preprocess_data`, `compute_embeddings`, `export_data`, `reload_data` |
+| Data | `load_data`, `preprocess_data`, `compute_embeddings`, `export_data`, `reload_data`, `unload_data` |
 | Spatial | `analyze_spatial_statistics`, `find_spatial_genes`, `identify_spatial_domains` |
 | Cells | `annotate_cell_types`, `deconvolve_data`, `analyze_cell_communication` |
 | Genes | `find_markers`, `compare_conditions`, `analyze_enrichment` |
@@ -53,7 +53,7 @@ Normalize, filter, and prepare data.
 | `n_hvgs` | 2000 | Highly variable genes |
 | `filter_genes_min_cells` | 3 | Min cells per gene |
 | `filter_cells_min_genes` | 30 | Min genes per cell |
-| `filter_mito_pct` | 20.0 | Max mitochondrial % |
+| `filter_mito_pct` | None | Max mitochondrial %; None computes and reports the percentage without removing spots |
 | `scale` | False | Scale to unit variance before PCA |
 
 **Advanced options**:
@@ -67,9 +67,18 @@ Normalize, filter, and prepare data.
 
 Mitochondrial QC uses a boolean `adata.var["mt"]` annotation when supplied,
 including for Ensembl identifiers. Without annotations, gene symbols beginning
-with `MT-` or `MT.` are recognized case-insensitively. Gene identifiers are not
-renamed. The same annotations govern HVG exclusion and spatial-gene filtering;
-raw-layer annotations cover genes absent from the active matrix.
+with `MT-` or `MT.` are recognized case-insensitively. When a dataset is loaded
+with Ensembl IDs as gene names and `var` holds a gene-symbol column
+(`gene_symbols`, `gene_symbol`, `feature_name`, `gene_name`, `gene_names`,
+`symbol`), `load_data` switches the names to the symbols and keeps the IDs in
+`var["gene_ids"]`. The same annotations govern HVG exclusion and spatial-gene
+filtering; raw-layer annotations cover genes absent from the active matrix.
+
+`filter_mito_pct` has no default threshold because suitable values depend on
+the tissue (about 20 for many tissues, 30-50 for brain, neurons and muscle).
+`qc_metrics` reports `median_mito_pct`, `p90_mito_pct`, `max_mito_pct` and
+`n_spots_mito_pct_above_{10,20,30,50}`; choose a threshold from that
+distribution and rerun with it.
 
 If no mitochondrial genes are identified, mitochondrial percentages are
 unavailable, not zero. Requested mitochondrial filtering is skipped with a
@@ -110,6 +119,19 @@ Export dataset for external scripts, reload after modifications.
 |-----------|---------|-------------|
 | `data_id` | required | Dataset ID |
 | `path` | auto | Custom path (default: `~/.chatspatial/active/{data_id}.h5ad`) |
+
+### unload_data
+
+Remove a dataset from server memory. Datasets otherwise stay loaded for the
+lifetime of the server process. Reference datasets loaded for annotation or
+deconvolution are unloaded the same way. Run `export_data` first to keep the
+current state on disk; the `data_id` cannot be used afterwards.
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `data_id` | required | Dataset ID |
+
+Returns the unloaded `data_id` and the IDs of the datasets still loaded.
 
 ---
 

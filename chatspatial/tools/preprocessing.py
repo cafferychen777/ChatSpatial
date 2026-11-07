@@ -88,6 +88,9 @@ def _counts_beside_x(adata) -> tuple[Any, str] | None:
 _QC_COUNTS_LAYER = "_qc_counts"
 
 
+_MITO_SUMMARY_THRESHOLDS = (10, 20, 30, 50)
+
+
 def _calculate_qc_metrics(
     adata,
 ) -> tuple[str | None, dict[str, int | float | bool | str]]:
@@ -149,10 +152,17 @@ def _calculate_qc_metrics(
         metrics.update(
             {
                 "median_mito_pct": float(np.median(mito_pct)),
+                "p90_mito_pct": float(np.percentile(mito_pct, 90)),
                 "max_mito_pct": float(np.max(mito_pct)),
                 "n_mt_genes": int(adata.var["mt"].sum()),
             }
         )
+        # How many spots common thresholds would remove, so a threshold can
+        # be chosen from the distribution (filter_mito_pct defaults to None).
+        for threshold in _MITO_SUMMARY_THRESHOLDS:
+            metrics[f"n_spots_mito_pct_above_{threshold}"] = int(
+                np.count_nonzero(mito_pct > threshold)
+            )
     return mito_pct_col, metrics
 
 
@@ -178,13 +188,23 @@ async def _filter_and_subsample(
             adata = adata[~high_mito_mask].copy()
             qc_metrics["n_spots_filtered_mito"] = n_high_mito
     elif params.filter_mito_pct is not None:
+        from ..utils.gene_annotations import ENSEMBL_NAMES_HINT, looks_like_ensembl_ids
+
+        ensembl_hint = (
+            f" {ENSEMBL_NAMES_HINT}" if looks_like_ensembl_ids(adata.var_names) else ""
+        )
         await ctx.warning(
             "Mitochondrial filtering requested but mitochondrial QC is unavailable. "
             "Filtering was skipped; an unidentified gene set does not mean 0% "
             "mitochondrial expression. Supply a boolean adata.var['mt'] annotation "
             "for non-standard identifiers, or disable filter_mito_pct for panels "
-            "that do not measure mitochondrial genes."
+            f"that do not measure mitochondrial genes.{ensembl_hint}"
         )
+    elif mito_pct_col is None:
+        from ..utils.gene_annotations import ENSEMBL_NAMES_HINT, looks_like_ensembl_ids
+
+        if looks_like_ensembl_ids(adata.var_names):
+            await ctx.warning(f"Mitochondrial QC is unavailable. {ENSEMBL_NAMES_HINT}")
 
     if adata.n_obs == 0 or adata.n_vars == 0:
         raise DataError(

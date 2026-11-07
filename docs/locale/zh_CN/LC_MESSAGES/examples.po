@@ -343,8 +343,8 @@ msgstr "[概念](concepts.md) — 了解何时该用哪种方法"
 #: ../../examples.md:360
 msgid ""
 "[Methods Reference](advanced/methods-reference.md) — Full parameter details "
-"for all 20 tools"
-msgstr "[方法参考](advanced/methods-reference.md) — 全部 20 个工具的完整参数说明"
+"for all 21 tools"
+msgstr "[方法参考](advanced/methods-reference.md) — 全部 21 个工具的完整参数说明"
 
 #: ../../examples.md:361
 msgid ""

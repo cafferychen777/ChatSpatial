@@ -22,6 +22,7 @@ from .models.analysis import AnnotationResult  # noqa: E402
 from .models.analysis import CellCommunicationResult  # noqa: E402
 from .models.analysis import CNVResult  # noqa: E402
 from .models.analysis import ConditionComparisonResult  # noqa: E402
+from .models.analysis import DatasetUnloadResult  # noqa: E402
 from .models.analysis import DeconvolutionResult  # noqa: E402
 from .models.analysis import DifferentialExpressionResult  # noqa: E402
 from .models.analysis import EmbeddingResult  # noqa: E402
@@ -55,6 +56,7 @@ from .models.data import TrajectoryParameters  # noqa: E402
 from .models.data import VisualizationParameters  # noqa: E402
 from .spatial_mcp_adapter import ToolContext  # noqa: E402
 from .spatial_mcp_adapter import create_spatial_mcp_server  # noqa: E402
+from .spatial_mcp_adapter import run_off_event_loop  # noqa: E402
 from .spatial_mcp_adapter import serialize_dataset_access  # noqa: E402
 from .tools.embeddings import EmbeddingParameters  # noqa: E402
 from .utils.mcp_utils import (  # noqa: E402
@@ -94,6 +96,7 @@ def _finalize_result(ctx: ToolContext, result: R) -> R:
     )
 )
 @mcp_tool_error_handler()
+@run_off_event_loop
 async def load_data(
     data_path: str,
     data_type: SpatialPlatform,
@@ -147,12 +150,14 @@ async def load_data(
         top_highly_variable_genes=dataset_info.get("top_highly_variable_genes"),
         top_expressed_genes=dataset_info.get("top_expressed_genes"),
     )
+    for note in dataset_info.get("warnings", []):
+        await ctx.warning(note)
     await ctx.info(
         f"Successfully loaded {dataset_info['type']} data with "
         f"{dataset_info['n_cells']} cells and {dataset_info['n_genes']} genes"
     )
     await data_manager.publish_dataset(data_id, dataset_info)
-    return result
+    return ctx.finalize(result)
 
 
 @mcp.tool(
@@ -165,6 +170,7 @@ async def load_data(
 )
 @mcp_tool_error_handler()
 @serialize_dataset_access(data_manager, "data_id")
+@run_off_event_loop
 async def preprocess_data(
     data_id: str,
     params: Optional[PreprocessingParameters] = None,
@@ -204,6 +210,7 @@ async def preprocess_data(
 )
 @mcp_tool_error_handler()
 @serialize_dataset_access(data_manager, "data_id")
+@run_off_event_loop
 async def compute_embeddings(
     data_id: str,
     params: Optional[EmbeddingParameters] = None,
@@ -234,6 +241,7 @@ async def compute_embeddings(
 )
 @mcp_tool_error_handler()
 @serialize_dataset_access(data_manager, "data_id")
+@run_off_event_loop
 async def visualize_data(
     data_id: str,
     params: Optional[VisualizationParameters] = None,
@@ -271,6 +279,7 @@ async def visualize_data(
 )
 @mcp_tool_error_handler()
 @serialize_dataset_access(data_manager, "data_id", "params.reference_data_id")
+@run_off_event_loop
 async def annotate_cell_types(
     data_id: str,
     params: Optional[AnnotationParameters] = None,
@@ -313,6 +322,7 @@ async def annotate_cell_types(
 )
 @mcp_tool_error_handler()
 @serialize_dataset_access(data_manager, "data_id")
+@run_off_event_loop
 async def analyze_spatial_statistics(
     data_id: str,
     params: Optional[SpatialStatisticsParameters] = None,
@@ -353,6 +363,7 @@ async def analyze_spatial_statistics(
 )
 @mcp_tool_error_handler()
 @serialize_dataset_access(data_manager, "data_id")
+@run_off_event_loop
 async def find_markers(
     data_id: str,
     params: DifferentialExpressionParameters,
@@ -382,6 +393,7 @@ async def find_markers(
 )
 @mcp_tool_error_handler()
 @serialize_dataset_access(data_manager, "data_id")
+@run_off_event_loop
 async def compare_conditions(
     data_id: str,
     params: ConditionComparisonParameters,
@@ -411,6 +423,7 @@ async def compare_conditions(
 )
 @mcp_tool_error_handler()
 @serialize_dataset_access(data_manager, "data_id")
+@run_off_event_loop
 async def analyze_cnv(
     data_id: str,
     params: CNVParameters,
@@ -446,6 +459,7 @@ async def analyze_cnv(
 )
 @mcp_tool_error_handler()
 @serialize_dataset_access(data_manager, "data_id")
+@run_off_event_loop
 async def analyze_velocity_data(
     data_id: str,
     params: Optional[RNAVelocityParameters] = None,
@@ -481,6 +495,7 @@ async def analyze_velocity_data(
 )
 @mcp_tool_error_handler()
 @serialize_dataset_access(data_manager, "data_id")
+@run_off_event_loop
 async def analyze_trajectory_data(
     data_id: str,
     params: Optional[TrajectoryParameters] = None,
@@ -516,6 +531,7 @@ async def analyze_trajectory_data(
 )
 @mcp_tool_error_handler()
 @serialize_dataset_access(data_manager, "data_ids")
+@run_off_event_loop
 async def integrate_samples(
     data_ids: Annotated[
         list[str],
@@ -559,6 +575,7 @@ async def integrate_samples(
 )
 @mcp_tool_error_handler()
 @serialize_dataset_access(data_manager, "data_id", "params.reference_data_id")
+@run_off_event_loop
 async def deconvolve_data(
     data_id: str,
     params: DeconvolutionParameters,  # No default - LLM must provide parameters
@@ -592,6 +609,7 @@ async def deconvolve_data(
 )
 @mcp_tool_error_handler()
 @serialize_dataset_access(data_manager, "data_id")
+@run_off_event_loop
 async def identify_spatial_domains(
     data_id: str,
     params: Optional[SpatialDomainParameters] = None,
@@ -627,6 +645,7 @@ async def identify_spatial_domains(
 )
 @mcp_tool_error_handler()
 @serialize_dataset_access(data_manager, "data_id")
+@run_off_event_loop
 async def analyze_cell_communication(
     data_id: str,
     params: CellCommunicationParameters,  # No default - LLM must provide parameters
@@ -666,6 +685,7 @@ async def analyze_cell_communication(
 )
 @mcp_tool_error_handler()
 @serialize_dataset_access(data_manager, "data_id")
+@run_off_event_loop
 async def analyze_enrichment(
     data_id: str,
     params: EnrichmentParameters,
@@ -698,6 +718,7 @@ async def analyze_enrichment(
 )
 @mcp_tool_error_handler()
 @serialize_dataset_access(data_manager, "data_id")
+@run_off_event_loop
 async def find_spatial_genes(
     data_id: str,
     params: Optional[SpatialVariableGenesParameters] = None,
@@ -733,6 +754,7 @@ async def find_spatial_genes(
 )
 @mcp_tool_error_handler()
 @serialize_dataset_access(data_manager, "source_id", "target_id")
+@run_off_event_loop
 async def register_spatial_data(
     source_id: str,
     target_id: str,
@@ -779,6 +801,7 @@ async def register_spatial_data(
 )
 @mcp_tool_error_handler()
 @serialize_dataset_access(data_manager, "data_id")
+@run_off_event_loop
 async def export_data(
     data_id: str,
     path: Optional[str] = None,
@@ -793,8 +816,10 @@ async def export_data(
     Returns:
         Absolute path where data was exported
     """
+    from functools import partial
     from pathlib import Path as PathLib
 
+    from .utils.async_utils import run_sync
     from .utils.persistence import export_adata
 
     ctx = ToolContext(_data_manager=data_manager, _mcp_context=context)
@@ -804,7 +829,18 @@ async def export_data(
     dataset_info = await data_manager.get_dataset(data_id)
     adata = dataset_info["adata"]
 
-    export_path = export_adata(data_id, adata, PathLib(path) if path else None)
+    # Writing a large h5ad takes seconds to minutes; run it off the event loop
+    # so concurrent MCP calls on other datasets keep being served. The dataset
+    # lock held by this call keeps the object unchanged meanwhile.
+    export_notes: list[str] = []
+    export_path = await run_sync(
+        partial(export_adata, messages=export_notes),
+        data_id,
+        adata,
+        PathLib(path) if path else None,
+    )
+    for note in export_notes:
+        await ctx.warning(note)
     absolute_path = export_path.resolve()
     await ctx.info(f"Dataset exported to: {absolute_path}")
     return ctx.finalize(f"Dataset '{data_id}' exported to: {absolute_path}")
@@ -820,6 +856,7 @@ async def export_data(
 )
 @mcp_tool_error_handler()
 @serialize_dataset_access(data_manager, "data_id")
+@run_off_event_loop
 async def reload_data(
     data_id: str,
     path: Optional[str] = None,
@@ -836,6 +873,7 @@ async def reload_data(
     """
     from pathlib import Path as PathLib
 
+    from .utils.async_utils import run_sync
     from .utils.persistence import (
         check_reload_identity,
         get_active_path,
@@ -845,9 +883,11 @@ async def reload_data(
     ctx = ToolContext(_data_manager=data_manager, _mcp_context=context)
     await ctx.info(f"Reloading dataset '{data_id}'...")
 
-    load_path = PathLib(path).expanduser() if path else get_active_path(data_id)
-    adata = load_adata_from_active(data_id, load_path)
+    # Resolve the managed dataset before reading the file, so an unknown ID
+    # fails at once instead of after a full h5ad read.
     dataset_info = await data_manager.get_dataset(data_id)
+    load_path = PathLib(path).expanduser() if path else get_active_path(data_id)
+    adata = await run_sync(load_adata_from_active, data_id, load_path)
 
     identity_warning = check_reload_identity(
         dataset_info["adata"], adata, data_id, load_path
@@ -860,6 +900,44 @@ async def reload_data(
 
     return ctx.finalize(
         f"Dataset '{data_id}' reloaded: {adata.n_obs} cells × {adata.n_vars} genes"
+    )
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        read_only_hint=False,
+        destructive_hint=True,
+        idempotent_hint=False,
+        open_world_hint=False,
+    )
+)
+@mcp_tool_error_handler()
+@serialize_dataset_access(data_manager, "data_id")
+@run_off_event_loop
+async def unload_data(
+    data_id: str,
+    context: Optional[Context] = None,
+) -> DatasetUnloadResult:
+    """Remove a dataset from server memory to free RAM.
+
+    Use it for datasets that are no longer needed, including reference
+    datasets loaded for annotation or deconvolution. Run export_data first to
+    keep the current state on disk; the data_id cannot be used afterwards.
+
+    Args:
+        data_id: Dataset ID to unload
+
+    Returns:
+        The unloaded data_id and the IDs of the datasets still loaded
+    """
+    import gc
+
+    ctx = ToolContext(_data_manager=data_manager, _mcp_context=context)
+    remaining = await data_manager.remove_dataset(data_id)
+    gc.collect()
+    await ctx.info(f"Dataset '{data_id}' unloaded; {len(remaining)} dataset(s) remain")
+    return ctx.finalize(
+        DatasetUnloadResult(data_id=data_id, remaining_data_ids=remaining)
     )
 
 
