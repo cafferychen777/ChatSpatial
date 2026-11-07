@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import anndata as ad
 import matplotlib.pyplot as plt
+import numpy as np
 import pytest
 
 from chatspatial.models.data import VisualizationParameters
@@ -23,6 +25,10 @@ class _Ctx:
 
     async def get_adata(self, _data_id: str):
         return self._adata
+
+
+def _tiny_adata(n_obs: int, n_vars: int) -> ad.AnnData:
+    return ad.AnnData(np.zeros((n_obs, n_vars), dtype=np.float32))
 
 
 def _params(**overrides):
@@ -55,7 +61,7 @@ async def test_visualize_data_rejects_dataset_with_too_few_genes():
 
 
 async def test_visualize_data_wraps_unexpected_handler_errors(monkeypatch):
-    adata = SimpleNamespace(n_obs=8, n_vars=8)
+    adata = _tiny_adata(8, 8)
     existing = plt.figure()
     created_number: int | None = None
 
@@ -79,7 +85,7 @@ async def test_visualize_data_wraps_unexpected_handler_errors(monkeypatch):
 
 
 async def test_visualize_data_preserves_dependency_errors(monkeypatch):
-    adata = SimpleNamespace(n_obs=8, n_vars=8)
+    adata = _tiny_adata(8, 8)
 
     async def _missing_dependency(_adata, _params, _ctx):
         raise DependencyError("plot backend is unavailable")
@@ -95,7 +101,7 @@ async def test_visualize_data_preserves_dependency_errors(monkeypatch):
 
 
 async def test_visualize_data_builds_plot_type_key_with_subtype(monkeypatch):
-    adata = SimpleNamespace(n_obs=8, n_vars=8)
+    adata = _tiny_adata(8, 8)
     captured = {"plot_type": None}
 
     async def _handler(_adata, _params, _ctx):
@@ -124,7 +130,7 @@ async def test_visualize_data_builds_plot_type_key_with_subtype(monkeypatch):
 
 async def test_visualize_data_allows_few_genes_for_non_gene_plots(monkeypatch):
     """integration/deconvolution/cnv etc. should not be rejected for low n_vars."""
-    adata = SimpleNamespace(n_obs=60, n_vars=3)
+    adata = _tiny_adata(60, 3)
     sentinel = object()
 
     async def _handler(_adata, _params, _ctx):
@@ -147,7 +153,7 @@ async def test_visualize_data_allows_few_genes_for_non_gene_plots(monkeypatch):
 
 async def test_visualize_data_still_rejects_few_genes_for_feature_type():
     """feature/expression types must still enforce the gene count check."""
-    adata = SimpleNamespace(n_obs=60, n_vars=3)
+    adata = _tiny_adata(60, 3)
     with pytest.raises(DataNotFoundError, match="too few genes"):
         await viz_main.visualize_data("d1", _Ctx(adata), _params(plot_type="feature"))
 
@@ -167,7 +173,7 @@ async def test_batch_key_is_not_ignored_in_silence(monkeypatch):
     Elsewhere it reads like a request to split panels per sample; without a
     word, a multi-slice dataset comes back overplotted on a single panel.
     """
-    adata = SimpleNamespace(n_obs=8, n_vars=8)
+    adata = _tiny_adata(8, 8)
     ctx = _WarningCtx(adata)
 
     async def _handler(*_args, **_kwargs):
@@ -187,7 +193,7 @@ async def test_batch_key_is_not_ignored_in_silence(monkeypatch):
 
 
 async def test_no_batch_warning_when_left_at_its_default(monkeypatch):
-    adata = SimpleNamespace(n_obs=8, n_vars=8)
+    adata = _tiny_adata(8, 8)
     ctx = _WarningCtx(adata)
 
     async def _handler(*_args, **_kwargs):

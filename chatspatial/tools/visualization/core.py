@@ -17,6 +17,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import seaborn as sns
+from matplotlib.colors import to_rgba_array
 from mpl_toolkits.axes_grid1 import make_axes_locatable
 
 from ...models.data import VisualizationParameters
@@ -80,7 +81,7 @@ def expression_view_for_plotting(
     """
     from scipy import sparse
 
-    from ...utils.adata_utils import log_normalized_counts, shallow_copy_adata
+    from ...utils.adata_utils import log_normalized_counts
 
     X = getattr(adata, "X", None)
     if X is None:  # AnnData allows X=None; there is nothing to replace.
@@ -98,15 +99,44 @@ def expression_view_for_plotting(
         )
 
     matrix, source = lent
-    view = shallow_copy_adata(adata)
+    view = plot_view(adata)
     view.X = matrix
-    for key in adata.obsp:
-        view.obsp[key] = adata.obsp[key]
     return view, (
         "Gene expression is shown as log1p-normalized counts from "
         f"{source}; adata.X holds signed residuals, which are not expression "
         "levels."
     )
+
+
+def _copy_mapping_containers(value: Any) -> Any:
+    """Copy nested dicts so writes into them stay local; share every leaf."""
+    if isinstance(value, dict):
+        return {key: _copy_mapping_containers(item) for key, item in value.items()}
+    return value
+
+
+def plot_view(adata: ad.AnnData) -> ad.AnnData:
+    """Return a working copy of ``adata`` that one plot may freely modify.
+
+    Scanpy, scVelo, CellRank, squidpy and infercnvpy plotting functions write
+    into the object they draw: they convert string ``obs`` columns to
+    categoricals, store ``uns['<key>_colors']``, cache embeddings such as
+    ``obsm['velocity_umap']`` and recompute ``uns['pca']`` or
+    ``uns['dendrogram_*']``. On the managed dataset those writes persist and
+    later analyses read them back as results (a cached velocity embedding
+    outlives a re-run of velocity). The copy owns ``obs``, ``var``, ``uns``
+    (including nested dicts) and the key sets of the axis mappings, and shares
+    every matrix, so it costs no more than the annotations.
+    """
+    from ...utils.adata_utils import shallow_copy_adata
+
+    view = shallow_copy_adata(adata)
+    view.uns = _copy_mapping_containers(dict(adata.uns))
+    for key in adata.obsp:
+        view.obsp[key] = adata.obsp[key]
+    for key in adata.varp:
+        view.varp[key] = adata.varp[key]
+    return view
 
 
 @contextmanager
@@ -825,18 +855,18 @@ def plot_spatial_feature(
         n_cats = len(categories)
         colors = get_category_colors(max(n_cats, 1), params.colormap)
 
-        cat_to_idx = {cat: i for i, cat in enumerate(categories)}
-        # NaN/missing → -1 (will be drawn transparent)
+        # Missing values (code -1) take the extra grey entry after the
+        # category colors. Indexing one RGBA table by the category codes
+        # replaces a per-point Python lookup.
         na_idx = n_cats  # sentinel beyond valid range
-        color_indices = [cat_to_idx[v] if pd.notna(v) else na_idx for v in cat_series]
-        # Build color list: known categories + transparent for NA
+        color_indices = np.where(cat_series.codes >= 0, cat_series.codes, na_idx)
         na_color = (0.8, 0.8, 0.8, 0.3)
-        color_list = list(colors[:n_cats]) + [na_color]
+        color_table = to_rgba_array(list(colors[:n_cats]) + [na_color])
 
         scatter = ax.scatter(
             coords[:, 0],
             coords[:, 1],
-            c=[color_list[i] for i in color_indices],
+            c=color_table[color_indices],
             s=spot_size,
             alpha=params.alpha,
         )

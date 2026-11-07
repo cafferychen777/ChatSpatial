@@ -2217,3 +2217,253 @@ async def test_cellrank_stays_quiet_when_terminal_states_exist(
     )
 
     assert not [w for w in ctx.warnings if "terminal states" in w]
+
+
+def test_velocity_counts_copy_is_single_and_leaves_sources_untouched():
+    import anndata as ad
+    import scipy.sparse as sp
+
+    rng = np.random.default_rng(0)
+    counts = sp.csr_matrix(rng.poisson(2, (50, 8)).astype(np.float32))
+    adata = ad.AnnData(X=rng.standard_normal((50, 8)).astype(np.float32))
+    adata.layers["counts"] = counts.copy()
+    adata.layers["spliced"] = counts.copy()
+    adata.layers["unspliced"] = counts.copy()
+    adata.raw = ad.AnnData(X=counts.copy())
+    raw_before = adata.raw.X.copy()
+
+    source = vel._use_counts_as_velocity_x(adata)
+
+    assert source == "counts_layer"
+    assert (adata.X != adata.layers["counts"]).nnz == 0
+    # One independent copy: scVelo normalizes X in place afterwards.
+    assert adata.X.data is not adata.layers["counts"].data
+    adata.X.data *= 2
+    assert (adata.layers["counts"] != counts).nnz == 0
+    assert (adata.raw.X != raw_before).nnz == 0
+
+
+@pytest.mark.asyncio
+async def test_dpt_metadata_records_root_cell_and_component(
+    minimal_spatial_adata, monkeypatch: pytest.MonkeyPatch
+):
+    import scanpy as sc
+
+    adata = minimal_spatial_adata.copy()
+    sc.pp.pca(adata, n_comps=5)
+    sc.pp.neighbors(adata, n_neighbors=5)
+    monkeypatch.setattr(
+        "chatspatial.utils.results_export.export_analysis_result",
+        lambda *_a, **_k: [],
+    )
+
+    ctx = _VelCtx(adata)
+    await traj.analyze_trajectory("d", ctx, traj.TrajectoryParameters(method="dpt"))
+
+    result = ctx._adata
+    stats = result.uns["trajectory_dpt_metadata"]["statistics"]
+    iroot = int(np.argmax(np.abs(result.obsm["X_diffmap"][:, 1])))
+    assert stats["root_cell"] == str(result.obs_names[iroot])
+    assert stats["root_selection"] == "auto: max |DC1| (X_diffmap[:, 1])"
+
+
+@pytest.mark.parametrize("root_index", [None, 0, -1])
+def test_cellrank_macrostate_pseudotime_is_oriented_by_root(
+    minimal_spatial_adata, monkeypatch: pytest.MonkeyPatch, root_index
+):
+    adata = minimal_spatial_adata.copy()
+    monkeypatch.setattr(traj, "get_spatial_key", lambda _a: None)
+    _install_fake_cellrank(
+        monkeypatch, n_obs=adata.n_obs, terminal_categories=[], fail_macrostates=False
+    )
+    roots = None if root_index is None else [str(adata.obs_names[root_index])]
+
+    traj.infer_spatial_trajectory_cellrank(
+        adata, spatial_weight=0.0, n_states=4, root_cells=roots
+    )
+
+    pseudotime = adata.obs["pseudotime"].to_numpy()
+    if roots is None:
+        assert adata.uns[traj.TRAJECTORY_ORIENTATION_KEY] == "arbitrary"
+        # Unoriented: 1 - membership of macrostate 0, as before.
+        np.testing.assert_allclose(pseudotime, 1 - np.linspace(0.1, 0.9, adata.n_obs))
+    else:
+        assert adata.uns[traj.TRAJECTORY_ORIENTATION_KEY] == "root_cells"
+        assert pseudotime[root_index] == pytest.approx(pseudotime.min())
+
+
+def test_cellrank_records_the_dense_spatial_kernel_at_every_size(
+    minimal_spatial_adata, monkeypatch: pytest.MonkeyPatch
+):
+    adata = minimal_spatial_adata.copy()
+    monkeypatch.setattr(traj, "get_spatial_key", lambda _a: "spatial")
+    _install_fake_cellrank(
+        monkeypatch,
+        n_obs=adata.n_obs,
+        terminal_categories=["T0"],
+        fail_macrostates=False,
+    )
+
+    traj.infer_spatial_trajectory_cellrank(adata, spatial_weight=0.5, n_states=3)
+    assert adata.uns[traj.TRAJECTORY_SPATIAL_KERNEL_KEY] == "dense"
+
+
+def _fake_scvelo_for_state_tests(n_velocity_genes: int = 4):
+    """Minimal scVelo stand-in that rewrites its input the way scVelo does."""
+    import scipy.sparse as sp
+
+    def filter_genes(adata, min_shared_counts=None):
+        keep = np.asarray(adata.layers["spliced"].sum(axis=0)).ravel() > 0
+        adata._inplace_subset_var(keep)
+
+    def normalize_per_cell(adata, enforce=None):
+        for key in ("spliced", "unspliced"):
+            layer = adata.layers[key]
+            layer.data /= 2.0 if sp.issparse(layer) else 1.0
+        adata.X = adata.X * 0.5
+
+    def moments(adata, n_pcs=None, n_neighbors=None):
+        adata.layers["Ms"] = np.asarray(adata.layers["spliced"].todense())
+        adata.layers["Mu"] = np.asarray(adata.layers["unspliced"].todense())
+
+    def velocity(adata, mode=None):
+        adata.layers["velocity"] = adata.layers["Mu"] - 0.3 * adata.layers["Ms"]
+        flags = np.zeros(adata.n_vars, dtype=bool)
+        flags[:n_velocity_genes] = True
+        adata.var["velocity_genes"] = flags
+        adata.var["velocity_gamma"] = np.full(adata.n_vars, 0.3)
+
+    def velocity_graph(adata, show_progress_bar=False):
+        adata.uns["velocity_graph"] = sp.eye(adata.n_obs, format="csr")
+        adata.uns["velocity_graph_neg"] = sp.csr_matrix((adata.n_obs, adata.n_obs))
+        adata.obs["velocity_self_transition"] = np.ones(adata.n_obs)
+
+    fake = ModuleType("scvelo")
+    fake.pp = SimpleNamespace(
+        filter_genes=filter_genes,
+        normalize_per_cell=normalize_per_cell,
+        moments=moments,
+    )
+    fake.tl = SimpleNamespace(velocity=velocity, velocity_graph=velocity_graph)
+    return fake
+
+
+def _velocity_state_adata():
+    import anndata as ad
+    import scanpy as sc
+    import scipy.sparse as sp
+
+    rng = np.random.default_rng(0)
+    n_obs, n_vars = 80, 30
+    counts = rng.poisson(3, (n_obs, n_vars)).astype(np.float32)
+    adata = ad.AnnData(X=np.log1p(counts))
+    adata.var_names = [f"g{i}" for i in range(n_vars)]
+    adata.layers["counts"] = sp.csr_matrix(counts)
+    adata.layers["spliced"] = sp.csr_matrix(counts)
+    adata.layers["unspliced"] = sp.csr_matrix(
+        rng.poisson(1, (n_obs, n_vars)).astype(np.float32)
+    )
+    sc.pp.pca(adata, n_comps=5)
+    sc.pp.neighbors(adata, n_neighbors=8)
+    return adata
+
+
+class _StateCtx(_VelCtx):
+    async def info(self, _message: str) -> None:
+        return None
+
+
+@pytest.mark.asyncio
+async def test_scvelo_leaves_dataset_genes_x_and_neighbors_untouched(monkeypatch):
+    adata = _velocity_state_adata()
+    before = {
+        "var_names": list(adata.var_names),
+        "X": adata.X.copy(),
+        "spliced": adata.layers["spliced"].copy(),
+        "conn": adata.obsp["connectivities"].copy(),
+        "pca": adata.obsm["X_pca"].copy(),
+        "neighbors": dict(adata.uns["neighbors"]),
+    }
+    fake = _fake_scvelo_for_state_tests()
+    monkeypatch.setattr(vel, "require", lambda *_a, **_k: fake)
+    monkeypatch.setattr(vel, "export_analysis_result", lambda *_a, **_k: [])
+
+    ctx = _StateCtx(adata)
+    await vel.analyze_rna_velocity(
+        "d", ctx, vel.RNAVelocityParameters(method="scvelo", n_top_genes=10)
+    )
+    out = ctx._adata
+
+    assert list(out.var_names) == before["var_names"]
+    np.testing.assert_array_equal(out.X, before["X"])
+    assert (out.layers["spliced"] != before["spliced"]).nnz == 0
+    assert (out.obsp["connectivities"] != before["conn"]).nnz == 0
+    np.testing.assert_array_equal(out.obsm["X_pca"], before["pca"])
+    assert out.uns["neighbors"]["params"] == before["neighbors"]["params"]
+
+    moment_genes = out.var[vel.VELOCITY_MOMENT_GENES_KEY].to_numpy()
+    assert moment_genes.sum() == 10
+    # Stored compactly over the 10 moment genes, not as n_obs x n_vars layers.
+    assert not {"velocity", "Ms", "Mu"} & set(out.layers)
+    assert out.obsm["scvelo_velocity"].shape == (out.n_obs, 10)
+    assert out.uns["scvelo_moment_genes"] == list(out.var_names[moment_genes])
+
+    view = vel.scvelo_moment_view(out)
+    assert list(view.var_names) == list(out.var_names[moment_genes])
+    velocity = view.layers["velocity"]
+    # Values are exactly the workspace's: Mu - 0.3 Ms of the normalized
+    # (halved) spliced/unspliced counts.
+    expected = (
+        out.layers["unspliced"].toarray()[:, moment_genes] / 2
+        - 0.3 * out.layers["spliced"].toarray()[:, moment_genes] / 2
+    )
+    np.testing.assert_allclose(velocity, expected, rtol=1e-6)
+    assert out.var["velocity_genes"].dtype == bool
+    assert out.var["velocity_genes"].sum() == 4
+    assert "velocity_graph" in out.uns
+    assert vel.VELOCITY_CONNECTIVITIES_KEY in out.obsp
+
+    # A second run reuses the moments on exactly the genes that carry them.
+    ctx2 = _StateCtx(out)
+    await vel.analyze_rna_velocity(
+        "d", ctx2, vel.RNAVelocityParameters(method="scvelo")
+    )
+    again = ctx2._adata
+    np.testing.assert_array_equal(again.obsm["scvelo_velocity"], velocity)
+    assert list(again.var_names) == before["var_names"]
+
+
+def test_cellrank_reads_compact_velocity_through_the_moment_view(
+    minimal_spatial_adata, monkeypatch: pytest.MonkeyPatch
+):
+    adata = minimal_spatial_adata.copy()
+    genes = list(adata.var_names[:3])
+    rng = np.random.default_rng(0)
+    for key in ("velocity", "Ms", "Mu"):
+        adata.obsm[f"scvelo_{key}"] = rng.random((adata.n_obs, 3)).astype(np.float32)
+    adata.uns["scvelo_moment_genes"] = genes
+    monkeypatch.setattr(traj, "get_spatial_key", lambda _a: None)
+    _install_fake_cellrank(
+        monkeypatch,
+        n_obs=adata.n_obs,
+        terminal_categories=["T0"],
+        fail_macrostates=False,
+    )
+    seen = {}
+    fake_cr = traj.require("cellrank")
+    base_kernel = fake_cr.kernels.VelocityKernel
+
+    class _RecordingKernel(base_kernel):
+        def __init__(self, data, *args, **kwargs):
+            seen["genes"] = list(data.var_names)
+            seen["velocity"] = np.asarray(data.layers["velocity"])
+            super().__init__(data, *args, **kwargs)
+
+    fake_cr.kernels.VelocityKernel = _RecordingKernel
+
+    traj.infer_spatial_trajectory_cellrank(adata, spatial_weight=0.0, n_states=3)
+
+    assert seen["genes"] == genes
+    np.testing.assert_array_equal(seen["velocity"], adata.obsm["scvelo_velocity"])
+    assert "pseudotime" in adata.obs and "fate_probabilities" in adata.obsm
+    assert "velocity" not in adata.layers

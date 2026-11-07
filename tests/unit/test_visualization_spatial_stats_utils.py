@@ -706,3 +706,86 @@ class TestMoranBarplotColourEncoding:
         )
         assert len(colors) > 1
         assert n_cbar >= 1
+
+
+@pytest.mark.asyncio
+async def test_co_occurrence_feature_selects_the_clusters_drawn(
+    minimal_spatial_adata, monkeypatch: pytest.MonkeyPatch
+):
+    adata = minimal_spatial_adata.copy()
+    labels = np.array(list("ABCDEF"))[np.arange(adata.n_obs) % 6]
+    adata.obs["group"] = pd.Categorical(labels)
+    adata.uns["group_co_occurrence"] = {"dummy": True}
+    called: dict[str, object] = {}
+
+    def _co(*_args, **kwargs):
+        called["clusters"] = kwargs.get("clusters")
+        plt.figure()
+
+    monkeypatch.setattr(viz_ss, "require", _required_dependency)
+    monkeypatch.setitem(sys.modules, "squidpy", _fake_squidpy_module(co_occurrence=_co))
+
+    fig = await viz_ss._create_co_occurrence_visualization(
+        adata,
+        VisualizationParameters(
+            plot_type="statistics",
+            subtype="co_occurrence",
+            cluster_key="group",
+            feature=["E", "F"],
+        ),
+    )
+    plt.close(fig)
+    assert called["clusters"] == ["E", "F"]
+
+    with pytest.raises(ParameterError, match="not found"):
+        await viz_ss._create_co_occurrence_visualization(
+            adata,
+            VisualizationParameters(
+                plot_type="statistics",
+                subtype="co_occurrence",
+                cluster_key="group",
+                feature="Z",
+            ),
+        )
+
+
+@pytest.mark.asyncio
+async def test_getis_ord_panel_counts_match_bonferroni_analysis_counts(
+    minimal_spatial_adata, monkeypatch: pytest.MonkeyPatch
+):
+    from scipy.stats import norm
+
+    adata = minimal_spatial_adata.copy()
+    n = adata.n_obs
+    alpha = 0.05
+    z = np.linspace(-5, 5, n)
+    p_corrected = np.full(n, 0.01)  # every spot significant after correction
+    adata.obs["gene_0_getis_ord_z"] = z
+    adata.obs["gene_0_getis_ord_p"] = p_corrected / n
+    adata.obs["gene_0_getis_ord_p_corrected"] = p_corrected
+    adata.uns["spatial_stats_getis_ord_metadata"] = {
+        "parameters": {
+            "alpha": alpha,
+            "correction": "bonferroni",
+            "z_threshold": float(norm.ppf(1 - alpha / 2)),
+        }
+    }
+    monkeypatch.setattr(viz_ss, "require_spatial_coords", lambda _a: _a.obsm["spatial"])
+    monkeypatch.setattr(viz_ss, "auto_spot_size", lambda *_a, **_k: 20.0)
+
+    fig = await viz_ss._create_getis_ord_visualization(
+        adata,
+        VisualizationParameters(
+            plot_type="statistics", subtype="getis_ord", feature="gene_0"
+        ),
+        context=DummyCtx(),
+    )
+    try:
+        corrected_z = norm.ppf(1 - alpha / n / 2)
+        expected_hot = int(np.sum(z > corrected_z))
+        expected_cold = int(np.sum(z < -corrected_z))
+        text = fig.axes[0].texts[0].get_text()
+        assert text == f"Hot: {expected_hot}\nCold: {expected_cold}"
+        assert expected_hot < int(np.sum(z > norm.ppf(1 - alpha / 2)))
+    finally:
+        plt.close(fig)

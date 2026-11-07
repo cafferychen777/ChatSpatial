@@ -209,9 +209,23 @@ async def _create_co_occurrence_visualization(
         # that would otherwise fail on sorted().
         categories = sorted(str(v) for v in col.dropna().unique())
     max_clusters = 4
-    clusters_to_show = categories[:max_clusters]
+    requested = (
+        [params.feature] if isinstance(params.feature, str) else params.feature
+    ) or []
+    if requested:
+        # params.feature selects which clusters' co-occurrence curves to draw.
+        missing = [c for c in requested if str(c) not in map(str, categories)]
+        if missing:
+            raise ParameterError(
+                f"Clusters {missing} not found in '{cluster_key}'. "
+                f"Available: {categories[:20]}"
+            )
+        by_name = {str(c): c for c in categories}
+        clusters_to_show = [by_name[str(c)] for c in requested]
+    else:
+        clusters_to_show = categories[:max_clusters]
 
-    if len(categories) > max_clusters and context:
+    if not requested and len(categories) > max_clusters and context:
         await context.warning(
             f"Showing {max_clusters} of {len(categories)} clusters "
             f"in co-occurrence plot. Specify feature parameter to select "
@@ -593,10 +607,17 @@ async def _create_getis_ord_visualization(
             if params.show_colorbar:
                 plt.colorbar(scatter, ax=ax, label="Gi* Z-score")
 
-            # Count significant hot/cold spots using analysis-time criteria
+            # Count significant hot/cold spots with the analysis-time criteria.
+            # Under Bonferroni the analysis also raises the z threshold to the
+            # corrected alpha; the stored z_threshold is the uncorrected one.
+            gene_z_thresh = z_thresh
+            if correction == "bonferroni" and p_corr_key in adata.obs:
+                from scipy.stats import norm as _norm
+
+                gene_z_thresh = _norm.ppf(1 - sig_alpha / len(p_vals) / 2)
             significant = p_vals < sig_alpha
-            hot_spots = np.sum((z_scores > z_thresh) & significant)
-            cold_spots = np.sum((z_scores < -z_thresh) & significant)
+            hot_spots = np.sum((z_scores > gene_z_thresh) & significant)
+            cold_spots = np.sum((z_scores < -gene_z_thresh) & significant)
 
             if len(genes_to_plot) == 1:
                 ax.set_title(params.title or f"{gene} Getis-Ord Gi*")

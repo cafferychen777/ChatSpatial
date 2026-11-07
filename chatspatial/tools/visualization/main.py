@@ -38,7 +38,7 @@ from .cell_comm import (
     create_cell_communication_visualization as create_communication_visualization,
 )
 from .cnv import create_cnv_visualization
-from .core import EXPRESSION_PLOT_TYPES, expression_view_for_plotting
+from .core import EXPRESSION_PLOT_TYPES, expression_view_for_plotting, plot_view
 from .deconvolution import create_deconvolution_visualization
 from .enrichment import (
     create_pathway_enrichment_visualization as create_enrichment_visualization,
@@ -153,7 +153,7 @@ async def _create_and_export_visualization(
     params: VisualizationParameters,
 ) -> str:
     """Build and export one visualization inside an isolated figure scope."""
-    adata = await ctx.get_adata(data_id)
+    adata = source = await ctx.get_adata(data_id)
 
     if adata.n_obs < 1:
         raise DataNotFoundError("Dataset has no observations")
@@ -180,6 +180,11 @@ async def _create_and_export_visualization(
             else:
                 await ctx.info(expression_note)
         adata = plotted
+
+    if adata is source:
+        # Plotting libraries write colors, categoricals and cached embeddings
+        # into the object they draw; keep those writes off the managed dataset.
+        adata = plot_view(adata)
 
     handler = PLOT_HANDLERS[params.plot_type]
     fig = await handler(adata, params, ctx)

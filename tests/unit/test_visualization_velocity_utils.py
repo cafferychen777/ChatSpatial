@@ -608,3 +608,71 @@ async def test_paga_auto_selects_first_categorical_cluster_key(
     assert out is fig
     assert calls["groups"] == "group"
     fig.clf()
+
+
+def _paga_adata(with_velocity: bool):
+    import anndata as ad
+    import scanpy as sc
+    import scipy.sparse as sp
+
+    rng = np.random.default_rng(0)
+    n = 150
+    # Three groups along a line so PAGA has something to connect.
+    group = np.repeat([0, 1, 2], n // 3)
+    X = rng.poisson(2, (n, 20)).astype(np.float32)
+    X[:, :3] += group[:, None] * 4
+    adata = ad.AnnData(X=X)
+    sc.pp.pca(adata, n_comps=5)
+    sc.pp.neighbors(adata, n_neighbors=10)
+    adata.obs["cluster"] = pd.Categorical(np.array(["a", "b", "c"])[group])
+    if with_velocity:
+        # A forward-pointing graph: every cell transitions to a cell of the
+        # next group, which PAGA turns into directed a->b->c transitions.
+        rows, cols = [], []
+        for i in range(n):
+            nxt = min(group[i] + 1, 2)
+            for j in rng.choice(np.where(group == nxt)[0], 5, replace=False):
+                rows.append(i)
+                cols.append(j)
+        adata.uns["velocity_graph"] = sp.csr_matrix(
+            (np.ones(len(rows)), (rows, cols)), shape=(n, n)
+        )
+    return adata
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_velocity", [False, True])
+async def test_paga_computes_on_plot_copy_without_precomputed_paga(with_velocity):
+    adata = _paga_adata(with_velocity)
+    uns_before = set(adata.uns)
+    obs_before = adata.obs.dtypes.to_dict()
+
+    fig = await viz_vel._create_velocity_paga_plot(
+        adata,
+        VisualizationParameters(
+            plot_type="velocity", subtype="paga", cluster_key="cluster"
+        ),
+        context=DummyCtx(),
+    )
+    try:
+        ax = fig.axes[0]
+        arrows = [p for p in ax.patches if type(p).__name__ == "FancyArrowPatch"]
+        # Velocity turns the undirected PAGA graph into directed transitions.
+        assert bool(arrows) is with_velocity
+    finally:
+        plt.close(fig)
+
+    assert set(adata.uns) == uns_before
+    assert adata.obs.dtypes.to_dict() == obs_before
+
+
+def test_default_velocity_genes_prefer_fitted_genes():
+    import anndata as ad
+
+    adata = ad.AnnData(X=np.zeros((3, 6), dtype=np.float32))
+    adata.var_names = [f"g{i}" for i in range(6)]
+    adata.var["velocity_moment_genes"] = [False, True, True, False, True, True]
+    assert viz_vel._default_velocity_genes(adata, 2) == ["g1", "g2"]
+
+    adata.var["velocity_genes"] = [False, False, True, False, False, True]
+    assert viz_vel._default_velocity_genes(adata, 4) == ["g2", "g5"]

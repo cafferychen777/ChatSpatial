@@ -12,6 +12,7 @@ import logging
 from typing import TYPE_CHECKING, Optional
 
 import matplotlib.pyplot as plt
+import numpy as np
 import pandas as pd
 import seaborn as sns
 
@@ -33,9 +34,11 @@ from ...utils.exceptions import (
     ProcessingError,
 )
 from .core import (
+    add_colorbar,
     create_figure,
     get_categorical_columns,
     plot_spatial_feature,
+    plot_view,
     resolve_figure_size,
     safe_tight_layout,
     setup_multi_panel_figure,
@@ -106,7 +109,7 @@ def _ensure_enrichmap_compatibility(adata: "ad.AnnData") -> "ad.AnnData":
     Returns a shallow copy so the original AnnData is never mutated.
     """
     library_id = _resolve_enrichmap_library_id(adata)
-    adata = adata.copy()
+    adata = plot_view(adata)
 
     if "library_id" not in adata.obs.columns:
         adata.obs["library_id"] = library_id
@@ -348,10 +351,14 @@ def _create_enrichment_violin(
 
     validate_obs_column(adata, params.cluster_key, "Cluster")
 
-    # Determine scores to plot
-    scores_to_plot = _resolve_feature_list(
-        params.feature, adata.obs.columns, score_cols
-    )
+    # Determine scores to plot; accept "pathway" and "pathway_score" as the
+    # spatial views do.
+    scores_to_plot = [
+        _resolve_score_column(adata, feature, score_cols)
+        for feature in _resolve_feature_list(
+            params.feature, adata.obs.columns, score_cols
+        )
+    ]
     if not scores_to_plot:
         scores_to_plot = score_cols[:3]
 
@@ -386,6 +393,47 @@ def _create_enrichment_violin(
     return fig
 
 
+# Colormaps whose middle color reads as "zero": signed scores drawn with them
+# must be centred, or white lands on an arbitrary positive or negative value.
+_DIVERGING_CMAPS = frozenset(
+    {
+        "coolwarm",
+        "bwr",
+        "seismic",
+        "RdBu",
+        "RdGy",
+        "RdYlBu",
+        "RdYlGn",
+        "PiYG",
+        "PRGn",
+        "BrBG",
+        "PuOr",
+        "Spectral",
+        "vlag",
+        "icefire",
+    }
+)
+
+
+def _score_color_params(
+    params: VisualizationParameters, values: pd.Series
+) -> VisualizationParameters:
+    """Centre a diverging colormap at zero for scores of both signs."""
+    cmap = (params.colormap or "").removesuffix("_r")
+    if (
+        cmap not in _DIVERGING_CMAPS
+        or params.vmin is not None
+        or params.vmax is not None
+    ):
+        return params
+    finite = pd.to_numeric(values, errors="coerce").to_numpy(dtype=float)
+    finite = finite[np.isfinite(finite)]
+    if not finite.size or finite.min() >= 0 or finite.max() <= 0:
+        return params
+    bound = float(np.abs(finite).max())
+    return params.model_copy(update={"vmin": -bound, "vmax": bound})
+
+
 async def _create_enrichment_spatial(
     adata: "ad.AnnData",
     params: VisualizationParameters,
@@ -418,9 +466,16 @@ async def _create_enrichment_spatial(
         for i, score in enumerate(scores_to_plot):
             if i < len(axes):
                 ax = axes[i]
-                plot_spatial_feature(adata, feature=score, ax=ax, params=params)
+                mappable = plot_spatial_feature(
+                    adata,
+                    feature=score,
+                    ax=ax,
+                    params=_score_color_params(params, adata.obs[score]),
+                )
                 sig_name = score.replace("_score", "")
                 ax.set_title(f"{sig_name} Enrichment")
+                if params.show_colorbar and mappable is not None:
+                    add_colorbar(fig, ax, mappable, params, label="Enrichment Score")
     else:
         # Single score visualization (normalize list to single feature)
         feature_single: str | None = None
@@ -434,8 +489,13 @@ async def _create_enrichment_spatial(
         if context:
             await context.info(f"Using score column: {score_col}")
 
-        fig, ax = create_figure(figsize=(10, 8))
-        plot_spatial_feature(adata, feature=score_col, ax=ax, params=params)
+        fig, ax = create_figure(figsize=resolve_figure_size(params, "spatial"))
+        plot_spatial_feature(
+            adata,
+            feature=score_col,
+            ax=ax,
+            params=_score_color_params(params, adata.obs[score_col]),
+        )
 
         sig_name = score_col.replace("_score", "")
         ax.set_title(f"{sig_name} Enrichment Score", fontsize=14)

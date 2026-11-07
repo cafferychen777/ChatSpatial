@@ -255,6 +255,41 @@ async def create_deconvolution_visualization(
         )
 
 
+_UNASSIGNED_COLOR = "#CCCCCC"
+_MIXED_COLOR = (0.7, 0.7, 0.7, 1.0)
+
+
+def _cell_type_colors(cell_types: list[str], cmap: Optional[str]) -> dict:
+    """One color per cell type, fixed by the proportion-column order.
+
+    Every deconvolution view looks colors up here, so a cell type keeps its
+    color across the dominant map, the scatterpie and the CARD imputation
+    map, and does not shift when a threshold hides some types. Spots with no
+    signal ("unassigned") and below-threshold spots ("Mixed") are grey.
+    """
+    palette = get_category_colors(max(len(cell_types), 1), cmap)
+    colors = {cell_type: palette[i] for i, cell_type in enumerate(cell_types)}
+    colors.setdefault("unassigned", _UNASSIGNED_COLOR)
+    colors.setdefault("Mixed", _MIXED_COLOR)
+    return colors
+
+
+def _ordered_categories(present: np.ndarray, cell_types: list[str]) -> list[str]:
+    """Present labels in proportion-column order, then Mixed and unassigned."""
+    present_set = set(present.tolist())
+    ordered = [ct for ct in cell_types if ct in present_set]
+    ordered += [
+        c for c in ("Mixed", "unassigned") if c in present_set and c not in ordered
+    ]
+    return ordered
+
+
+def _invert_spatial_y(ax: plt.Axes) -> None:
+    """Image-pixel coordinates grow downward, as in plot_spatial_feature."""
+    if not ax.yaxis_inverted():
+        ax.invert_yaxis()
+
+
 async def _create_dominant_celltype_map(
     adata: "ad.AnnData",
     params: VisualizationParameters,
@@ -298,45 +333,23 @@ async def _create_dominant_celltype_map(
     fig, axes = create_figure_from_params(params, "deconvolution")
     ax = axes[0]
 
-    # Get unique categories
-    unique_categories = np.unique(spot_categories)
-    n_categories = len(unique_categories)
+    categories = _ordered_categories(
+        np.asarray(spot_categories), list(data.proportions.columns)
+    )
+    n_categories = len(categories)
+    category_colors = _cell_type_colors(list(data.proportions.columns), params.colormap)
 
-    # Create colormap using centralized utility
-    if params.show_mixed_spots and "Mixed" in unique_categories:
-        cell_type_categories = [c for c in unique_categories if c != "Mixed"]
-        n_cell_types = len(cell_type_categories)
-
-        colors = get_category_colors(n_cell_types, params.colormap)
-        cell_type_colors = {ct: colors[i] for i, ct in enumerate(cell_type_categories)}
-        cell_type_colors["Mixed"] = (0.7, 0.7, 0.7, 1.0)
-
-        for category in unique_categories:
-            mask = spot_categories == category
-            ax.scatter(
-                spatial_coords[mask, 0],
-                spatial_coords[mask, 1],
-                c=[cell_type_colors[category]],
-                s=spot_size,
-                alpha=0.8 if category == "Mixed" else 1.0,
-                label=category,
-                edgecolors="none",
-            )
-    else:
-        colors = get_category_colors(n_categories, params.colormap)
-        color_map = {cat: colors[i] for i, cat in enumerate(unique_categories)}
-
-        for category in unique_categories:
-            mask = spot_categories == category
-            ax.scatter(
-                spatial_coords[mask, 0],
-                spatial_coords[mask, 1],
-                c=[color_map[category]],
-                s=spot_size,
-                alpha=1.0,
-                label=category,
-                edgecolors="none",
-            )
+    for category in categories:
+        mask = spot_categories == category
+        ax.scatter(
+            spatial_coords[mask, 0],
+            spatial_coords[mask, 1],
+            c=[category_colors[category]],
+            s=spot_size,
+            alpha=0.8 if category == "Mixed" else 1.0,
+            label=category,
+            edgecolors="none",
+        )
 
     # Formatting
     ax.set_xlabel("Spatial X")
@@ -355,6 +368,7 @@ async def _create_dominant_celltype_map(
         markerscale=0.5,
     )
     ax.set_aspect("equal")
+    _invert_spatial_y(ax)
 
     plt.tight_layout()
     return fig
@@ -421,6 +435,7 @@ async def _create_diversity_map(
         f"Shannon Entropy (0=homogeneous, 1=maximally diverse)"
     )
     ax.set_aspect("equal")
+    _invert_spatial_y(ax)
 
     plt.tight_layout()
 
@@ -457,9 +472,7 @@ async def _create_scatterpie_plot(
     cell_types = proportions_plot.columns.tolist()
     n_cell_types = len(cell_types)
 
-    # Use centralized colormap utility
-    color_list = get_category_colors(n_cell_types, params.colormap)
-    colors = {cell_type: color_list[i] for i, cell_type in enumerate(cell_types)}
+    colors = _cell_type_colors(cell_types, params.colormap)
 
     # Create figure
     fig, axes = create_figure_from_params(params, "deconvolution")
@@ -470,11 +483,9 @@ async def _create_scatterpie_plot(
     base_radius = coord_range * 0.02
     pie_radius = base_radius * params.pie_scale
 
-    for (x, y), (_, prop_row) in zip(
-        coords_plot, proportions_plot.iterrows(), strict=True
+    for (x, y), prop_values in zip(
+        coords_plot, proportions_plot.to_numpy(), strict=True
     ):
-        prop_values = prop_row.values
-
         if prop_values.sum() == 0:
             continue
 
@@ -494,14 +505,18 @@ async def _create_scatterpie_plot(
                     linewidth=0.5,
                     alpha=params.scatterpie_alpha,
                 )
-                ax.add_patch(wedge)
+                # The axis limits are set explicitly below, so skip
+                # add_patch's per-wedge data-limit update, which dominated
+                # the run time with tens of thousands of wedges.
+                ax.add_artist(wedge)
                 start_angle += angle
 
     x_min, x_max = coords_plot[:, 0].min(), coords_plot[:, 0].max()
     y_min, y_max = coords_plot[:, 1].min(), coords_plot[:, 1].max()
     padding = pie_radius * 2
     ax.set_xlim((x_min - padding, x_max + padding))
-    ax.set_ylim((y_min - padding, y_max + padding))
+    # Top-down, as in every other spatial view.
+    ax.set_ylim((y_max + padding, y_min - padding))
 
     ax.set_xlabel("Spatial X")
     ax.set_ylabel("Spatial Y")
@@ -714,13 +729,12 @@ async def _create_card_imputation(
         if zero_mask.any():
             dominant_types = dominant_types.copy()
             dominant_types[zero_mask] = "unassigned"
-        unique_types = dominant_types.unique()
-
-        # Use centralized colormap utility
-        colors = get_category_colors(len(unique_types), params.colormap)
-        color_map = {ct: colors[i] for i, ct in enumerate(unique_types)}
-        if "unassigned" in color_map:
-            color_map["unassigned"] = "#CCCCCC"
+        unique_types = _ordered_categories(
+            dominant_types.to_numpy(), list(imputed_proportions.columns)
+        )
+        color_map = _cell_type_colors(
+            list(imputed_proportions.columns), params.colormap
+        )
         point_colors = [color_map[ct] for ct in dominant_types]
 
         ax.scatter(
@@ -741,7 +755,7 @@ async def _create_card_imputation(
         )
 
         legend_elements = [
-            Patch(facecolor=color_map[ct], label=ct) for ct in sorted(unique_types)
+            Patch(facecolor=color_map[ct], label=ct) for ct in unique_types
         ]
         ax.legend(
             handles=legend_elements,
@@ -784,6 +798,7 @@ async def _create_card_imputation(
     ax.set_xlabel("X coordinate", fontsize=12)
     ax.set_ylabel("Y coordinate", fontsize=12)
     ax.set_aspect("equal")
+    _invert_spatial_y(ax)
     plt.tight_layout()
 
     if context:

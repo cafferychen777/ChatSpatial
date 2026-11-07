@@ -31,8 +31,29 @@ from .core import (
     create_figure_from_params,
     get_categorical_columns,
     infer_basis,
+    plot_view,
     resolve_figure_size,
 )
+
+
+def _default_velocity_genes(adata: "ad.AnnData", n_genes: int) -> list[str]:
+    """Genes to show when none are requested: ones scVelo actually fitted.
+
+    Prefer scVelo's velocity_genes; otherwise the genes that carry moments
+    (velocity layers are NaN on the others); then highly variable genes.
+    """
+    if "velocity_genes" in adata.var.columns:
+        flagged = adata.var["velocity_genes"].fillna(False).astype(bool)
+        if flagged.any():
+            return list(adata.var_names[flagged.to_numpy()][:n_genes])
+    if "velocity_moment_genes" in adata.var.columns:
+        flagged = adata.var["velocity_moment_genes"].fillna(False).astype(bool)
+        if flagged.any():
+            return list(adata.var_names[flagged.to_numpy()][:n_genes])
+    if "highly_variable" in adata.var.columns:
+        return list(adata.var_names[adata.var["highly_variable"].to_numpy()][:n_genes])
+    return list(adata.var_names[:n_genes])
+
 
 # =============================================================================
 # Main Router
@@ -64,6 +85,15 @@ async def create_rna_velocity_visualization(
         - paga: PAGA with velocity arrows
     """
     subtype = params.subtype or "stream"
+
+    # scVelo plots read velocity, Ms and Mu as layers; they are stored
+    # compactly over the moment genes. Proportions needs every gene's
+    # spliced/unspliced counts and PAGA only the graphs, so they keep the
+    # full dataset.
+    if subtype in {"stream", "phase", "heatmap"}:
+        from ..velocity import scvelo_moment_view
+
+        adata = scvelo_moment_view(adata)
 
     if context:
         await context.info(f"Creating RNA velocity visualization (subtype: {subtype})")
@@ -193,11 +223,7 @@ async def _create_velocity_phase_plot(
         else:
             var_names = list(params.feature)
     else:
-        if "velocity_genes" in adata.var.columns:
-            velocity_genes = adata.var_names[adata.var["velocity_genes"]]
-            var_names = list(velocity_genes[:4])
-        else:
-            var_names = list(adata.var_names[:4])
+        var_names = _default_velocity_genes(adata, 4)
 
     valid_genes = [g for g in var_names if g in adata.var_names]
     if not valid_genes:
@@ -346,15 +372,7 @@ async def _create_velocity_heatmap(
             raise DataNotFoundError(f"None of the specified genes found: {var_names}")
         var_names = valid_genes
     else:
-        if "velocity_genes" in adata.var.columns:
-            velocity_genes = adata.var_names[adata.var["velocity_genes"]]
-            var_names = list(velocity_genes[:50])
-        else:
-            if "highly_variable" in adata.var.columns:
-                hvg = adata.var_names[adata.var["highly_variable"]]
-                var_names = list(hvg[:50])
-            else:
-                var_names = list(adata.var_names[:50])
+        var_names = _default_velocity_genes(adata, 50)
 
     if params.cluster_key:
         validate_obs_column(adata, params.cluster_key, "Cluster")
@@ -399,6 +417,7 @@ async def _create_velocity_paga_plot(
         - adata.obs[cluster_key]: Cluster labels used for PAGA
     """
     import scanpy as sc
+    import scipy.sparse
 
     cluster_key = params.cluster_key
     if not cluster_key:
@@ -415,21 +434,36 @@ async def _create_velocity_paga_plot(
             f"Available columns: {list(adata.obs.columns)[:10]}"
         )
 
-    # Compute PAGA on a copy if needed — visualization must not mutate the object
+    # PAGA writes into uns['paga'] (and, through sanitize_anndata, into obs),
+    # so it runs on a plot copy. The copy must keep the neighbor graph in obsp:
+    # without it scanpy's PAGA has no distances to aggregate.
     paga_needs_recompute = (
         "paga" not in adata.uns
         or adata.uns.get("paga", {}).get("groups") != cluster_key
     )
-
+    adata_plot = plot_view(adata)
     if paga_needs_recompute:
-        from ...utils.adata_utils import shallow_copy_adata
-
         if context:
             await context.info(f"Computing PAGA for cluster_key='{cluster_key}'")
-        adata_plot = shallow_copy_adata(adata)
+        adata_plot.uns.pop("paga", None)
         sc.tl.paga(adata_plot, groups=cluster_key)
-    else:
-        adata_plot = adata
+
+    # With a velocity graph, PAGA's directed transitions are what this plot is
+    # for; without them it only shows undirected cluster connectivity.
+    vg = adata.uns.get("velocity_graph")
+    has_velocity_graph = (
+        scipy.sparse.issparse(vg) or isinstance(vg, np.ndarray)
+    ) and vg.shape == (adata.n_obs, adata.n_obs)
+    transitions = None
+    if has_velocity_graph:
+        if "transitions_confidence" not in adata_plot.uns["paga"]:
+            sc.tl.paga(adata_plot, groups=cluster_key, use_rna_velocity=True)
+        transitions = "transitions_confidence"
+    elif context:
+        await context.info(
+            "No velocity graph found, so PAGA shows undirected cluster "
+            "connectivity without velocity arrows."
+        )
 
     if context:
         await context.info(f"Creating PAGA plot for '{cluster_key}'")
@@ -441,6 +475,7 @@ async def _create_velocity_paga_plot(
     sc.pl.paga(
         adata_plot,
         color=cluster_key,
+        transitions=transitions,
         edge_width_scale=0.5,
         ax=ax,
         show=False,

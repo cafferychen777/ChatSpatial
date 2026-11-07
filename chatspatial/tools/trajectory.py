@@ -43,6 +43,9 @@ from ..utils.mcp_utils import suppress_output
 # Every method resolves one starting cell, and that choice sets the direction
 # of the whole pseudotime, so it is recorded in one place regardless of method.
 TRAJECTORY_ROOT_KEY = "trajectory_root_cell"
+# How that starting cell was chosen (user-given, or which component's extreme),
+# so the result says what the origin of the pseudotime rests on.
+TRAJECTORY_ROOT_SELECTION_KEY = "trajectory_root_selection"
 # The spatial kernel weight that actually shaped the transition matrix, which
 # is not always the one asked for: it drops to zero without spatial
 # coordinates, and palantir and dpt never build a spatial kernel at all.
@@ -132,12 +135,56 @@ def prepare_gam_model_for_visualization(
     return model, lineage_names
 
 
+# Which spatial kernel CellRank used. Always the exact dense one today; see
+# _spatial_similarity_kernel.
+TRAJECTORY_SPATIAL_KERNEL_KEY = "trajectory_spatial_kernel"
+# How the macrostate fallback pseudotime was oriented ("root_cells" or
+# "arbitrary"); absent when fate probabilities ordered the cells.
+TRAJECTORY_ORIENTATION_KEY = "trajectory_pseudotime_orientation"
+
+
+def _spatial_similarity_kernel(coords: Any) -> Any:
+    """Dense spatial similarity ``exp(-d / mean(d))`` as a CSR matrix.
+
+    Every pair of cells has a nonzero similarity, so the matrix is n x n and
+    dominates the memory of a CellRank run. It is built in one float64 buffer:
+    the distances are scaled and exponentiated in place (``d / -m`` equals
+    ``-d / m`` exactly in IEEE arithmetic) and that buffer becomes the CSR
+    data array, instead of allocating the negated, divided and exponentiated
+    copies and then a CSR conversion through COO indices.
+
+    Returns None when the coordinates are degenerate (mean distance ~ 0).
+    """
+    from scipy.sparse import csr_matrix
+    from scipy.spatial.distance import pdist, squareform
+
+    similarity = squareform(pdist(coords))
+    dist_mean = similarity.mean()
+    if dist_mean < 1e-10:
+        return None
+    np.divide(similarity, -dist_mean, out=similarity)
+    np.exp(similarity, out=similarity)
+
+    n_cells = similarity.shape[0]
+    if not similarity.all():
+        # Underflow to exactly zero only happens for extreme outliers; let
+        # SciPy drop those entries as it always did.
+        return csr_matrix(similarity)
+    index_dtype = np.int32 if n_cells * n_cells < np.iinfo(np.int32).max else np.int64
+    indices = np.tile(np.arange(n_cells, dtype=index_dtype), n_cells)
+    indptr = np.arange(0, n_cells * n_cells + 1, n_cells, dtype=index_dtype)
+    return csr_matrix(
+        (similarity.reshape(-1), indices, indptr), shape=(n_cells, n_cells)
+    )
+
+
 def infer_spatial_trajectory_cellrank(
     adata: "ad.AnnData",
     spatial_weight: float = 0.5,
     kernel_weights: tuple[float, float] = (0.8, 0.2),
     n_states: int = 5,
     stability_threshold: float = 0.96,
+    root_cells: Optional[list[str]] = None,
 ) -> "ad.AnnData":
     """Infer cellular trajectories by combining RNA velocity with CellRank.
 
@@ -160,8 +207,6 @@ def infer_spatial_trajectory_cellrank(
         ProcessingError: If CellRank computation fails.
     """
     cr = require("cellrank", feature="CellRank trajectory inference")
-    from scipy.sparse import csr_matrix
-    from scipy.spatial.distance import pdist, squareform
 
     # Check if spatial data is available
     spatial_key = get_spatial_key(adata)
@@ -180,23 +225,39 @@ def infer_spatial_trajectory_cellrank(
         adata_for_cellrank = reconstruct_velovi_adata(adata)
         vk = cr.kernels.VelocityKernel(adata_for_cellrank)
         vk.compute_transition_matrix()
+        conn_kwargs: dict[str, str] = {}
+        moment_view_used = False
     else:
-        adata_for_cellrank = adata
-        vk = cr.kernels.VelocityKernel(adata_for_cellrank)
+        # Velocity, Ms and Mu are stored compactly over the moment genes; the
+        # kernel reads them as layers of the moment-gene view.
+        from .velocity import scvelo_moment_view
+
+        adata_for_cellrank = scvelo_moment_view(adata)
+        moment_view_used = adata_for_cellrank is not adata
+        # scVelo's moments and velocity graph were built on its own neighbour
+        # graph, which the velocity step keeps under velocity_connectivities
+        # (the dataset's graph is left as it was). The kernels use it, as they
+        # did when scVelo overwrote the dataset's graph.
+        conn_kwargs = (
+            {"conn_key": "velocity_connectivities"}
+            if "velocity_connectivities" in adata.obsp
+            else {}
+        )
+        vk = cr.kernels.VelocityKernel(adata_for_cellrank, **conn_kwargs)
         vk.compute_transition_matrix()
 
     # Create connectivity kernel
-    ck = cr.kernels.ConnectivityKernel(adata_for_cellrank)
+    ck = cr.kernels.ConnectivityKernel(adata_for_cellrank, **conn_kwargs)
     ck.compute_transition_matrix()
 
     # Combine kernels
     vk_weight, ck_weight = kernel_weights
 
     if has_spatial and spatial_weight > 0:
-        spatial_coords = adata.obsm[spatial_key]
-        spatial_dist = squareform(pdist(spatial_coords))
-        dist_mean = spatial_dist.mean()
-        if dist_mean < 1e-10:
+        spatial_kernel = _spatial_similarity_kernel(adata.obsm[spatial_key])
+        if spatial_kernel is not None:
+            adata.uns[TRAJECTORY_SPATIAL_KERNEL_KEY] = "dense"
+        if spatial_kernel is None:
             logging.getLogger(__name__).warning(
                 "Spatial coordinates are nearly identical; disabling spatial kernel."
             )
@@ -204,9 +265,6 @@ def infer_spatial_trajectory_cellrank(
             spatial_weight = 0.0
             combined_kernel = vk_weight * vk + ck_weight * ck
         else:
-            spatial_sim = np.exp(-spatial_dist / dist_mean)
-            spatial_kernel = csr_matrix(spatial_sim)
-
             sk = cr.kernels.PrecomputedKernel(spatial_kernel, adata_for_cellrank)
             sk.compute_transition_matrix()
 
@@ -310,6 +368,16 @@ def infer_spatial_trajectory_cellrank(
         macrostate_probs = getattr(g, "macrostates_memberships", None)
         if macrostate_probs is not None:
             pseudotime = 1 - macrostate_probs[:, 0].X.flatten()
+            # Membership of the first macrostate has no inherent direction.
+            # A given root fixes it: the root must sit at the early end.
+            root = root_cells[0] if root_cells else None
+            if root is not None and root in adata_for_cellrank.obs_names:
+                root_value = pseudotime[adata_for_cellrank.obs_names.get_loc(root)]
+                if root_value > np.nanmedian(pseudotime):
+                    pseudotime = 1 - pseudotime
+                adata.uns[TRAJECTORY_ORIENTATION_KEY] = "root_cells"
+            else:
+                adata.uns[TRAJECTORY_ORIENTATION_KEY] = "arbitrary"
             adata_for_cellrank.obs["pseudotime"] = pseudotime
         else:
             raise ProcessingError(
@@ -337,9 +405,22 @@ def infer_spatial_trajectory_cellrank(
     ):
         adata.obsm["to_terminal_states"] = adata_for_cellrank.obsm["to_terminal_states"]
 
-    # Note: With optimized storage, velovi data is stored as individual arrays
-    # in uns (velovi_velocity, velovi_Ms, etc.) rather than a full adata copy.
-    # Results are already transferred to original adata above.
+    # CellRank also stores its own state (macrostate memberships, Schur
+    # vectors, colors, lineage keys) on the object it ran on. When that was a
+    # view, carry over whatever it added, as if it had run on the dataset.
+    if moment_view_used:
+        for key, value in adata_for_cellrank.uns.items():
+            if key not in adata.uns or adata.uns[key] is not value:
+                adata.uns[key] = value
+        for key, value in adata_for_cellrank.obsm.items():
+            if key not in adata.obsm or adata.obsm[key] is not value:
+                adata.obsm[key] = value
+        for column in adata_for_cellrank.obs.columns:
+            produced = adata_for_cellrank.obs[column]
+            if column not in adata.obs.columns or not adata.obs[column].equals(
+                produced
+            ):
+                adata.obs[column] = produced.values
 
     return adata
 
@@ -514,9 +595,16 @@ def infer_pseudotime_palantir(
 
     if root_cells is not None and len(root_cells) > 0:
         start_cell = root_cells[0]
+        adata.uns[TRAJECTORY_ROOT_SELECTION_KEY] = (
+            "root_cells[0], moved to the nearest diffusion-boundary cell"
+        )
     else:
         # Sign-invariant: pick cell with largest absolute value in first DC
         start_cell = ms_data.iloc[:, 0].abs().idxmax()
+        adata.uns[TRAJECTORY_ROOT_SELECTION_KEY] = (
+            "auto: max |DC1| of the multiscale diffusion space, moved to the "
+            "nearest diffusion-boundary cell"
+        )
 
     pr_res = palantir.core.run_palantir(
         ms_data, start_cell, num_waypoints=num_waypoints
@@ -577,19 +665,28 @@ def compute_dpt_trajectory(
     if root_cells is not None and len(root_cells) > 0:
         if root_cells[0] in adata.obs_names:
             adata.uns["iroot"] = np.where(adata.obs_names == root_cells[0])[0][0]
+            adata.uns[TRAJECTORY_ROOT_SELECTION_KEY] = "root_cells[0]"
         else:
             raise ParameterError(
                 f"Root cell '{root_cells[0]}' not found. "
                 f"Use valid cell ID from adata.obs_names or omit to auto-select."
             )
     else:
-        # Use first diffusion component for principled root selection
-        # (consistent with Palantir heuristic, sign-invariant)
-        if "X_diffmap" in adata.obsm:
-            dc1 = adata.obsm["X_diffmap"][:, 0]
+        # Extreme of the first informative diffusion component, as Palantir
+        # does (sign-invariant). Column 0 of scanpy's X_diffmap is the
+        # steady-state eigenvector, which is near-constant and peaks at a
+        # dense cell, often mid-trajectory; DC1 is column 1.
+        if "X_diffmap" in adata.obsm and adata.obsm["X_diffmap"].shape[1] > 1:
+            dc1 = adata.obsm["X_diffmap"][:, 1]
             adata.uns["iroot"] = int(np.argmax(np.abs(dc1)))
+            adata.uns[TRAJECTORY_ROOT_SELECTION_KEY] = (
+                "auto: max |DC1| (X_diffmap[:, 1])"
+            )
         else:
             adata.uns["iroot"] = 0
+            adata.uns[TRAJECTORY_ROOT_SELECTION_KEY] = (
+                "fallback: first cell (no diffusion map)"
+            )
     adata.uns[TRAJECTORY_ROOT_KEY] = str(adata.obs_names[adata.uns["iroot"]])
 
     try:
@@ -659,8 +756,11 @@ async def analyze_trajectory(
     # read back as this run's root, spatial weight and terminal-state outcome.
     for run_key in (
         TRAJECTORY_ROOT_KEY,
+        TRAJECTORY_ROOT_SELECTION_KEY,
         TRAJECTORY_SPATIAL_WEIGHT_KEY,
         TRAJECTORY_TERMINAL_STATES_KEY,
+        TRAJECTORY_SPATIAL_KERNEL_KEY,
+        TRAJECTORY_ORIENTATION_KEY,
     ):
         adata.uns.pop(run_key, None)
 
@@ -682,6 +782,7 @@ async def analyze_trajectory(
                     ),
                     n_states=params.cellrank_n_states,
                     stability_threshold=params.cellrank_stability_threshold,
+                    root_cells=params.root_cells,
                 )
             pseudotime_key = "pseudotime"
             method_used = "cellrank"
@@ -752,11 +853,12 @@ async def analyze_trajectory(
         )
     elif params.root_cells:
         if method_used == "cellrank":
-            await ctx.warning(
-                "root_cells was ignored: CellRank orders cells by fate "
-                "probabilities and takes no root cell. Use 'palantir' or 'dpt' "
-                "to set the origin."
-            )
+            if adata.uns.get(TRAJECTORY_ORIENTATION_KEY) != "root_cells":
+                await ctx.warning(
+                    "root_cells was ignored: CellRank orders cells by fate "
+                    "probabilities and takes no root cell. Use 'palantir' or "
+                    "'dpt' to set the origin."
+                )
         elif len(params.root_cells) > 1:
             await ctx.warning(
                 f"Only the first of {len(params.root_cells)} root_cells "
@@ -790,6 +892,17 @@ async def analyze_trajectory(
             "ordering, and fate probabilities are unavailable. Lower the "
             "threshold to admit less stable macrostates as terminal."
         )
+        if adata.uns.get(TRAJECTORY_ORIENTATION_KEY) == "arbitrary":
+            await ctx.warning(
+                "The direction of this macrostate pseudotime is arbitrary: 0 and "
+                "1 could be either end. Pass root_cells to orient it so the root "
+                "sits at the early end."
+            )
+        elif adata.uns.get(TRAJECTORY_ORIENTATION_KEY) == "root_cells":
+            await ctx.info(
+                f"Macrostate pseudotime oriented so root '{params.root_cells[0]}' "
+                "sits at the early end."
+            )
 
     if method_used == "palantir" and "palantir_branch_probs" not in adata.obsm:
         await ctx.warning(
@@ -825,8 +938,9 @@ async def analyze_trajectory(
     elif method_used == "dpt":
         results_keys_dict["uns"].append("iroot")
 
-    if TRAJECTORY_ROOT_KEY in adata.uns:
-        results_keys_dict["uns"].append(TRAJECTORY_ROOT_KEY)
+    for root_key in (TRAJECTORY_ROOT_KEY, TRAJECTORY_ROOT_SELECTION_KEY):
+        if root_key in adata.uns:
+            results_keys_dict["uns"].append(root_key)
 
     parameters_dict: dict[str, Any] = {"spatial_weight": params.spatial_weight}
     if method_used == "cellrank":
@@ -851,6 +965,14 @@ async def analyze_trajectory(
         "velocity_computed": velocity_available,
         "pseudotime_key": pseudotime_key,
     }
+    for stat_name, uns_key in (
+        ("root_cell", TRAJECTORY_ROOT_KEY),
+        ("root_selection", TRAJECTORY_ROOT_SELECTION_KEY),
+        ("spatial_kernel", TRAJECTORY_SPATIAL_KERNEL_KEY),
+        ("pseudotime_orientation", TRAJECTORY_ORIENTATION_KEY),
+    ):
+        if uns_key in adata.uns:
+            statistics_dict[stat_name] = str(adata.uns[uns_key])
 
     analysis_key = _build_trajectory_key(params)
     store_analysis_metadata(
