@@ -2462,3 +2462,330 @@ async def test_no_ignored_parameter_warning_when_n_domains_is_untouched(
     )
 
     assert not [w for w in ctx.warnings if "is ignored" in w]
+
+
+def _loop_refine_reference(coords: np.ndarray, labels: np.ndarray, threshold: float):
+    """The per-spot loop _refine_spatial_domains replaced, kept as the oracle."""
+    from collections import Counter
+
+    from sklearn.neighbors import NearestNeighbors
+
+    k = min(10, len(labels) - 1)
+    _, indices = NearestNeighbors(n_neighbors=k + 1).fit(coords).kneighbors(coords)
+    refined = []
+    for i, neighbors in enumerate(indices):
+        neighbor_labels = labels[neighbors[neighbors != i][:k]]
+        if np.sum(neighbor_labels != labels[i]) / len(neighbor_labels) >= threshold:
+            refined.append(Counter(neighbor_labels).most_common(1)[0][0])
+        else:
+            refined.append(labels[i])
+    return refined
+
+
+@pytest.mark.parametrize("threshold", [0.0, 0.3, 0.5, 1.0])
+@pytest.mark.parametrize("layout", ["lattice", "duplicates", "tiny"])
+def test_refinement_matches_the_per_spot_majority_rule(layout: str, threshold: float):
+    """Same labels as the per-spot loop, including majority ties and duplicates.
+
+    A hexagonal lattice ties neighbour distances, two-label noise ties the
+    majority, and repeated coordinates can push a spot out of its own
+    neighbour row.
+    """
+    import anndata as ad
+    import pandas as pd
+
+    rng = np.random.default_rng(5)
+    if layout == "lattice":
+        grid = np.array(
+            [(c, r) for r in range(20) for c in range(40) if (r + c) % 2 == 0],
+            dtype=float,
+        )
+        coords = np.column_stack([grid[:, 0] * 69.0, grid[:, 1] * 119.5])
+    elif layout == "duplicates":
+        coords = np.repeat(rng.uniform(0, 100, size=(60, 2)), 4, axis=0)
+    else:
+        coords = rng.uniform(0, 10, size=(3, 2))
+    labels = rng.integers(0, 2, size=len(coords)).astype(str)
+
+    adata = ad.AnnData(np.zeros((len(coords), 1), dtype=np.float32))
+    adata.obsm["spatial"] = coords
+    adata.obs["domain"] = pd.Categorical(labels)
+
+    refined = _refine_spatial_domains(adata, "domain", threshold=threshold)
+
+    expected = _loop_refine_reference(coords, labels.astype(object), threshold)
+    assert refined.tolist() == expected
+    assert list(refined.index) == list(adata.obs_names)
+
+
+@pytest.mark.parametrize("use_mask", [True, False])
+@pytest.mark.parametrize("sparse_x", [True, False])
+def test_expression_copy_matches_anndata_copy_without_raw_or_layers(
+    minimal_spatial_adata, use_mask: bool, sparse_x: bool
+):
+    """The adata.X workspace keeps what backends read and drops raw and layers.
+
+    AnnData.copy duplicated adata.raw (all genes) and every layer, which no
+    backend handed adata.X reads.
+    """
+    import anndata as ad
+
+    adata = minimal_spatial_adata.copy()
+    if sparse_x:
+        adata.X = sp.csr_matrix(adata.X)
+    adata.layers["counts"] = adata.X.copy()
+    adata.raw = ad.AnnData(adata.X.copy(), var=adata.var.copy())
+    adata.var["highly_variable"] = np.arange(adata.n_vars) % 3 == 0
+    adata.obsm["X_pca"] = np.ones((adata.n_obs, 4))
+    adata.obsp["connectivities"] = sp.identity(adata.n_obs, format="csr")
+    adata.varm["PCs"] = np.ones((adata.n_vars, 4))
+    mask = adata.var["highly_variable"] if use_mask else None
+
+    workspace = sd._expression_copy(adata, mask)
+    reference = adata[:, mask].copy() if use_mask else adata.copy()
+
+    assert workspace.raw is None and len(workspace.layers) == 0
+    X, X_ref = workspace.X, reference.X
+    if sparse_x:
+        assert sp.issparse(X) and (X != X_ref).nnz == 0
+    else:
+        np.testing.assert_array_equal(X, X_ref)
+    assert workspace.obs.equals(reference.obs)
+    assert workspace.var.equals(reference.var)
+    for key in reference.obsm:
+        np.testing.assert_array_equal(workspace.obsm[key], reference.obsm[key])
+    assert set(workspace.obsp) == set(reference.obsp)
+    np.testing.assert_array_equal(workspace.varm["PCs"], reference.varm["PCs"])
+    assert workspace.uns.keys() == reference.uns.keys()
+
+    # Independent of the source: editing the workspace leaves adata untouched.
+    workspace.obsm["X_pca"][:] = 0
+    workspace.uns["spatial"]["library_id"]["scalefactors"]["x"] = 1
+    assert adata.obsm["X_pca"].min() == 1
+    assert "x" not in adata.uns["spatial"]["library_id"]["scalefactors"]
+
+
+@pytest.mark.asyncio
+async def test_domain_result_shares_the_source_expression(
+    minimal_spatial_adata, monkeypatch: pytest.MonkeyPatch
+):
+    """Publishing domain labels must not deep-copy X, layers and raw."""
+    import anndata as ad
+
+    monkeypatch.setattr(sd, "export_analysis_result", lambda *_a, **_k: [])
+
+    async def _backend(adata_subset, _params, _ctx):
+        adata_subset.obsm["X_fake"] = np.ones((adata_subset.n_obs, 2))
+        return ["0"] * adata_subset.n_obs, "X_fake", {}
+
+    monkeypatch.setattr(sd, "_identify_domains_clustering", _backend)
+    adata = minimal_spatial_adata.copy()
+    adata.layers["counts"] = adata.X.copy()
+    adata.raw = ad.AnnData(adata.X.copy(), var=adata.var.copy())
+    ctx = DummyCtx(adata)
+
+    out = await sd.identify_spatial_domains(
+        "d1", ctx, SpatialDomainParameters(method="leiden")
+    )
+
+    published = ctx.adata
+    assert published is not adata
+    assert np.shares_memory(published.X, adata.X)
+    assert np.shares_memory(published.layers["counts"], adata.layers["counts"])
+    assert np.shares_memory(published.raw.X, adata.raw.X)
+    assert out.domain_key in published.obs and out.domain_key not in adata.obs
+    assert "X_fake" in published.obsm and "X_fake" not in adata.obsm
+    assert not any(key.endswith("_metadata") for key in adata.uns)
+
+
+def test_annotation_candidate_isolates_containers_and_shares_matrices():
+    import anndata as ad
+
+    rng = np.random.default_rng(0)
+    adata = ad.AnnData(sp.random(30, 12, density=0.3, format="csr", random_state=0))
+    adata.layers["counts"] = adata.X.copy()
+    adata.raw = ad.AnnData(sp.random(30, 20, density=0.3, format="csr"))
+    adata.obsm["X_pca"] = rng.normal(size=(30, 3))
+    adata.obsp["g"] = sp.identity(30, format="csr")
+    adata.uns["nested"] = {"a": {"b": 1}}
+
+    candidate = au.annotation_candidate(adata)
+    candidate.obs["label"] = "x"
+    candidate.var["flag"] = True
+    candidate.obsm["X_new"] = np.zeros((30, 1))
+    del candidate.obsm["X_pca"]
+    candidate.obsp["h"] = sp.identity(30, format="csr")
+    candidate.uns["nested"]["a"]["b"] = 2
+    candidate.raw.var["flag"] = True
+
+    assert "label" not in adata.obs and "flag" not in adata.var
+    assert set(adata.obsm) == {"X_pca"} and set(adata.obsp) == {"g"}
+    assert adata.uns["nested"]["a"]["b"] == 1
+    assert "flag" not in adata.raw.var
+    assert np.shares_memory(candidate.X.data, adata.X.data)
+    assert np.shares_memory(candidate.raw.X.data, adata.raw.X.data)
+    assert candidate.raw.shape == adata.raw.shape
+
+
+@pytest.mark.asyncio
+async def test_duplicate_gene_names_get_a_clear_error_for_log_input_backends():
+    """STAGATE/BANKSY rebuild log expression from counts matched by gene name.
+
+    With duplicate names that match is ambiguous; it used to fail inside pandas
+    with "Reindexing only valid with uniquely valued Index objects".
+    """
+    import anndata as ad
+
+    rng = np.random.default_rng(0)
+    adata = ad.AnnData(
+        sp.csr_matrix(rng.poisson(1.0, size=(40, 12)).astype(np.float32))
+    )
+    adata.var_names = [f"g{i % 10}" for i in range(12)]
+    adata.obsm["spatial"] = rng.uniform(0, 100, size=(40, 2))
+    adata.raw = adata.copy()
+    adata.X = adata.X.toarray() - 0.5  # residual-like, negative values
+
+    with pytest.raises(DataError, match="gene names are not unique"):
+        await sd.identify_spatial_domains(
+            "d1", DummyCtx(adata), SpatialDomainParameters(method="banksy")
+        )
+
+
+def _realistic_domain_input():
+    """Visium-like lattice with counts in raw/layers, residual X and a graph."""
+    import anndata as ad
+    import scanpy as sc
+
+    rng = np.random.default_rng(11)
+    grid = np.array(
+        [(c, r) for r in range(20) for c in range(60) if (r + c) % 2 == 0],
+        dtype=float,
+    )
+    coords = np.column_stack([grid[:, 0] * 69.0, grid[:, 1] * 119.5])
+    zone = (coords[:, 0] // 900).astype(int) % 4
+    rates = 0.3 + 2.0 * (rng.random((4, 200)) < 0.15)
+    counts = sp.csr_matrix(rng.poisson(rates[zone]).astype(np.float32))
+    adata = ad.AnnData(counts)
+    adata.var_names = [f"g{i}" for i in range(200)]
+    adata.obs_names = [f"s{i}" for i in range(adata.n_obs)]
+    adata.obsm["spatial"] = coords
+    adata.layers["counts"] = counts.copy()
+    adata.raw = adata.copy()
+    sc.experimental.pp.normalize_pearson_residuals(adata)
+    adata.var["highly_variable"] = np.arange(200) < 100
+    sc.pp.pca(adata, n_comps=20, random_state=0)
+    sc.pp.neighbors(adata, n_neighbors=15, random_state=0)
+    return adata
+
+
+def _array_snapshot(adata):
+    def dense(m):
+        return m.toarray() if sp.issparse(m) else np.array(m)
+
+    arrays = {"X": adata.X, "counts": adata.layers["counts"], "raw": adata.raw.X}
+    arrays.update({f"obsm:{k}": v for k, v in adata.obsm.items()})
+    arrays.update({f"obsp:{k}": v for k, v in adata.obsp.items()})
+    return arrays, {key: dense(value) for key, value in arrays.items()}
+
+
+def _assert_arrays_unchanged(adata, snapshot):
+    _, values = _array_snapshot(adata)
+    assert values.keys() == snapshot.keys()
+    for key, value in values.items():
+        np.testing.assert_array_equal(value, snapshot[key], err_msg=key)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_midway", [False, True])
+async def test_domain_publication_never_writes_into_the_source_arrays(
+    monkeypatch: pytest.MonkeyPatch, fail_midway: bool
+):
+    """X, layers, raw, obsm and obsp of the source keep their values.
+
+    The published candidate shares these arrays, so any in-place write on the
+    way to publication would leak into the managed dataset. Checked after a
+    real leiden run with refinement and after a run that fails at export,
+    once metadata and refined labels were already written to the candidate.
+    """
+    adata = _realistic_domain_input()
+    obs_before, uns_before = adata.obs.copy(), set(adata.uns)
+    _, snapshot = _array_snapshot(adata)
+    ctx = DummyCtx(adata)
+
+    def _export(*_args, **_kwargs):
+        if fail_midway:
+            raise RuntimeError("export failed")
+        return []
+
+    monkeypatch.setattr(sd, "export_analysis_result", _export)
+    params = SpatialDomainParameters(method="leiden", refine_domains=True)
+    if fail_midway:
+        with pytest.raises(ProcessingError, match="export failed"):
+            await sd.identify_spatial_domains("d1", ctx, params)
+        assert ctx.set_calls == 0
+    else:
+        out = await sd.identify_spatial_domains("d1", ctx, params)
+        assert ctx.adata is not adata
+        assert np.shares_memory(ctx.adata.X, adata.X)
+        assert out.refined_domain_key in ctx.adata.obs
+
+    _assert_arrays_unchanged(adata, snapshot)
+    assert adata.obs.equals(obs_before) and set(adata.uns) == uns_before
+
+
+@pytest.mark.asyncio
+async def test_domain_result_equals_the_deep_copy_result(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(sd, "export_analysis_result", lambda *_a, **_k: [])
+    params = SpatialDomainParameters(method="leiden", refine_domains=True)
+    source = _realistic_domain_input()
+
+    shared_ctx = DummyCtx(source)
+    shared = await sd.identify_spatial_domains("d1", shared_ctx, params)
+    monkeypatch.setattr(sd, "annotation_candidate", lambda a: a.copy())
+    copied_ctx = DummyCtx(source)
+    copied = await sd.identify_spatial_domains("d1", copied_ctx, params)
+
+    assert shared == copied
+    a, b = shared_ctx.adata, copied_ctx.adata
+    assert a.obs.equals(b.obs)
+    assert set(a.obsm) == set(b.obsm)
+    for key in a.obsm:
+        np.testing.assert_array_equal(a.obsm[key], b.obsm[key])
+    assert set(a.uns) == set(b.uns)
+
+
+@pytest.mark.asyncio
+async def test_spagcn_input_copies_the_raw_counts_once():
+    """SpaGCN normalizes in place, so it needs its own counts, but one copy.
+
+    get_raw_data_source copied raw.X and the workspace copied it again.
+    """
+    import tracemalloc
+
+    import anndata as ad
+
+    rng = np.random.default_rng(0)
+    counts = sp.csr_matrix(rng.poisson(1.0, size=(2000, 300)).astype(np.float32))
+    adata = ad.AnnData(counts.copy())
+    adata.obsm["spatial"] = rng.uniform(0, 100, size=(2000, 2))
+    adata.raw = adata.copy()
+    adata.X = np.log1p(adata.X)
+    raw_bytes = counts.data.nbytes + counts.indices.nbytes + counts.indptr.nbytes
+
+    tracemalloc.start()
+    try:
+        workspace, label = await sd._prepare_domain_input(
+            adata, "spagcn", None, DummyCtx(adata)
+        )
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert label.startswith("counts (raw")
+    assert not np.shares_memory(workspace.X.data, adata.raw.X.data)
+    assert (workspace.X != adata.raw.X).nnz == 0
+    # One raw-sized copy for the workspace plus the integer-counts check's
+    # temporaries (about one more); two copies peaked at 3x raw.
+    assert peak < 2.5 * raw_bytes

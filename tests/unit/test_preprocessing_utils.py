@@ -1141,16 +1141,9 @@ async def test_preprocess_data_pearson_residuals_memory_error_has_guidance(
 ):
     _install_lightweight_preprocess_mocks(monkeypatch)
     monkeypatch.setattr(
-        preprocessing_mod.sc,
-        "experimental",
-        SimpleNamespace(
-            pp=SimpleNamespace(
-                normalize_pearson_residuals=lambda _adata: (_ for _ in ()).throw(
-                    MemoryError("oom")
-                )
-            )
-        ),
-        raising=False,
+        preprocessing_mod,
+        "_normalize_pearson_residuals_in_blocks",
+        lambda _adata: (_ for _ in ()).throw(MemoryError("oom")),
     )
     monkeypatch.setattr(
         preprocessing_mod,
@@ -1176,16 +1169,9 @@ async def test_preprocess_data_pearson_residuals_runtime_error_is_wrapped(
 ):
     _install_lightweight_preprocess_mocks(monkeypatch)
     monkeypatch.setattr(
-        preprocessing_mod.sc,
-        "experimental",
-        SimpleNamespace(
-            pp=SimpleNamespace(
-                normalize_pearson_residuals=lambda _adata: (_ for _ in ()).throw(
-                    RuntimeError("pearson boom")
-                )
-            )
-        ),
-        raising=False,
+        preprocessing_mod,
+        "_normalize_pearson_residuals_in_blocks",
+        lambda _adata: (_ for _ in ()).throw(RuntimeError("pearson boom")),
     )
     monkeypatch.setattr(
         preprocessing_mod,
@@ -1683,18 +1669,25 @@ async def test_gene_selection_discards_embeddings_of_the_previous_gene_set(
 async def test_embeddings_are_kept_when_the_gene_set_is_unchanged(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """Nothing is invalidated when every gene survives selection."""
+    """Nothing is invalidated when preprocessing leaves X as it is.
+
+    That is normalization='none', no scaling, and every gene kept by the
+    filters and the selection. Any of normalization, scaling or a changed
+    gene set rewrites X and discards the embeddings (tests below).
+    """
     _install_lightweight_preprocess_mocks(monkeypatch)
 
     adata = _make_adata(n_obs=20, n_vars=300)
+    adata.X = np.log1p(adata.X)  # already normalized
     adata.obsm["X_pca"] = np.zeros((adata.n_obs, 10), dtype=float)
+    adata.obs["leiden"] = ["0"] * adata.n_obs
     ctx = DummyCtx(adata)
 
     await preprocess_data(
         "d_keep",
         ctx,
         PreprocessingParameters(
-            normalization="log",
+            normalization="none",
             filter_mito_pct=None,
             n_hvgs=300,
             remove_mito_genes=False,
@@ -1704,6 +1697,10 @@ async def test_embeddings_are_kept_when_the_gene_set_is_unchanged(
 
     assert "X_pca" in ctx.saved_adata.obsm
     assert not [m for m in ctx.warnings if "Discarded" in m]
+    assert ctx.saved_adata.uns["preprocessing"]["discarded_embeddings"] == []
+    assert ctx.saved_adata.uns["preprocessing"]["stale_clusterings"] == []
+    assert "leiden" in ctx.saved_adata.obs
+    assert not [m for m in ctx.warnings if "Kept obs" in m]
 
 
 @pytest.mark.unit
@@ -2059,3 +2056,312 @@ async def test_scrublet_reads_counts_when_x_is_log(monkeypatch: pytest.MonkeyPat
     assert metrics["use_scrublet"] is True
     # Scrublet's input swap does not leak into the matrix normalization reads.
     np.testing.assert_array_equal(_dense(out.X), _dense(from_counts.X))
+
+
+@pytest.mark.asyncio
+async def test_scaling_copies_only_the_matrix_it_rewrites():
+    """Scaling needs its own X; raw and layers are shared, not duplicated."""
+    adata = _make_adata(n_obs=40, n_vars=30)
+    adata.layers["counts"] = adata.X.copy()
+    adata.raw = AnnData(adata.X.copy(), var=adata.var.copy())
+    original_X = adata.X.copy()
+
+    scaled, applied, error = await preprocessing_mod._scale_preprocessed_data(
+        adata, PreprocessingParameters(scale=True), DummyCtx(adata)
+    )
+
+    assert applied and error is None
+    assert np.shares_memory(scaled.layers["counts"], adata.layers["counts"])
+    assert np.shares_memory(scaled.raw.X, adata.raw.X)
+    assert not np.shares_memory(scaled.X, adata.X)
+    np.testing.assert_array_equal(adata.X, original_X)
+    np.testing.assert_array_equal(adata.layers["counts"], original_X)
+    np.testing.assert_array_equal(adata.raw.X, original_X)
+    np.testing.assert_allclose(scaled.X.mean(axis=0), 0, atol=1e-5)
+    assert "mean" in scaled.var and "mean" not in adata.var
+
+
+@pytest.mark.asyncio
+async def test_scrublet_candidate_does_not_duplicate_layers():
+    adata = _make_adata(n_obs=150, n_vars=60)
+    adata.layers["counts"] = adata.X.copy()
+    original_X = adata.X.copy()
+    metrics: dict = {}
+
+    kept = await preprocessing_mod._run_scrublet(
+        adata,
+        PreprocessingParameters(
+            use_scrublet=True, scrublet_filter_doublets=False, scrublet_n_prin_comps=10
+        ),
+        DummyCtx(adata),
+        metrics,
+    )
+
+    assert metrics["use_scrublet"] is True
+    assert "doublet_score" in kept.obs and "doublet_score" not in adata.obs
+    assert np.shares_memory(kept.layers["counts"], adata.layers["counts"])
+    np.testing.assert_array_equal(adata.X, original_X)
+
+
+def _with_stale_embeddings(adata: AnnData) -> AnnData:
+    n = adata.n_obs
+    adata.obsm["X_pca"] = np.ones((n, 5))
+    adata.obsm["X_umap"] = np.ones((n, 2))
+    adata.obsm["spatial"] = np.arange(2 * n, dtype=float).reshape(n, 2)
+    adata.uns["pca"] = {"variance_ratio": np.ones(5)}
+    adata.uns["neighbors"] = {"params": {"n_neighbors": 15}}
+    adata.uns["leiden"] = {"params": {"resolution": 1.0}}
+    adata.uns["spatial_neighbors"] = {"params": {"coord_type": "generic"}}
+    adata.uns["spatial"] = {"lib": {"images": {}, "scalefactors": {}}}
+    adata.obs["leiden"] = ["0"] * n  # reused by compute_embeddings by name
+    adata.obs["domain_custom"] = ["0"] * n  # custom key compute_embeddings wrote
+    adata.uns["embeddings_leiden_metadata"] = {
+        "results_keys": {"obs": ["domain_custom"]}
+    }
+    adata.obs["annotation"] = ["a"] * n  # not derived from the graph
+    for key in ("connectivities", "distances", "spatial_connectivities"):
+        adata.obsp[key] = sp.identity(n, format="csr")
+    return adata
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "overrides, reason",
+    [
+        ({}, "normalization='pearson_residuals' rewrote X"),
+        ({"normalization": "log"}, "normalization='log' rewrote X"),
+    ],
+)
+async def test_preprocessing_discards_embeddings_of_the_previous_expression(
+    overrides: dict, reason: str
+):
+    """A PCA, graph and clustering loaded with the data describe the old X.
+
+    preprocess_data rewrote X but kept them, so compute_embeddings reported
+    'PCA (already exists)' and reused the stale representation. Spatial
+    graph, coordinates, histology and plain annotations stay.
+    """
+    adata = _with_stale_embeddings(_make_adata(n_obs=60, n_vars=150))
+    ctx = DummyCtx(adata)
+
+    await preprocess_data(
+        "d", ctx, PreprocessingParameters(filter_genes_min_cells=None, **overrides)
+    )
+
+    out = ctx.saved_adata
+    assert out.n_vars == 150  # same genes: the normalization alone triggers it
+    for key in ("X_pca", "X_umap"):
+        assert key not in out.obsm
+    for key in ("connectivities", "distances"):
+        assert key not in out.obsp
+    for key in ("pca", "neighbors"):
+        assert key not in out.uns
+    # Recorded by compute_embeddings: dropped with its metadata.
+    assert "domain_custom" not in out.obs
+    assert "embeddings_leiden_metadata" not in out.uns
+    # No record of how obs['leiden'] was made: kept, flagged as stale.
+    assert out.obs["leiden"].tolist() == adata.obs["leiden"].tolist()
+    assert out.uns["preprocessing"]["stale_clusterings"] == ["leiden"]
+    assert any("Kept obs['leiden']" in w for w in ctx.warnings)
+    assert "annotation" in out.obs and "spatial" in out.obsm
+    assert "spatial_connectivities" in out.obsp
+    assert {"spatial", "spatial_neighbors"} <= set(out.uns)
+    discarded = out.uns["preprocessing"]["discarded_embeddings"]
+    assert "obsm['X_pca']" in discarded and "obs['domain_custom']" in discarded
+    assert "obs['leiden']" not in discarded
+    warning = next(w for w in ctx.warnings if "Discarded" in w)
+    assert "obsm['X_pca']" in warning and reason in warning
+    assert "X_pca" in adata.obsm and "leiden" in adata.obs  # source untouched
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "overrides, reason",
+    [
+        ({"scale": True}, "scaling rewrote X"),
+        ({"filter_genes_min_cells": 4}, "changed the genes of X"),
+    ],
+)
+async def test_untouched_normalization_still_discards_when_x_changes(
+    overrides: dict, reason: str
+):
+    adata = _make_adata(n_obs=60, n_vars=150)
+    adata.X = np.log1p(adata.X)
+    adata.X[:, :5] = 0
+    adata.X[:3, :5] = 1.0  # 5 genes in 3 cells: filter_genes_min_cells=4 drops them
+    ctx = DummyCtx(_with_stale_embeddings(adata))
+    params = {"normalization": "none", "filter_genes_min_cells": None, **overrides}
+
+    await preprocess_data("d", ctx, PreprocessingParameters(**params))
+
+    out = ctx.saved_adata
+    assert "X_pca" not in out.obsm
+    assert any("Discarded" in w and reason in w for w in ctx.warnings)
+
+
+def _panel(n_obs: int, n_vars: int, seed: int = 3) -> AnnData:
+    rng = np.random.default_rng(seed)
+    groups = rng.integers(0, 5, size=n_obs)
+    rates = rng.gamma(0.6, 2.0, size=(5, n_vars))
+    X = rng.poisson(rates[groups] * rng.uniform(0.5, 2.0, size=(n_obs, 1)))
+    adata = AnnData(X=X.astype(np.float32))
+    adata.var_names = [f"gene_{i}" for i in range(n_vars)]
+    adata.obs_names = [f"cell_{i}" for i in range(n_obs)]
+    return adata
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("n_vars", [50, 120, 300])
+async def test_scrublet_runs_on_small_panels(n_vars: int):
+    """Scrublet's PCA runs on the genes Scrublet selects, which on a small
+    panel are fewer than 30; it failed there and detection was skipped."""
+    adata = _panel(400, n_vars)
+    ctx = DummyCtx(adata)
+    metrics: dict = {}
+
+    kept = await preprocessing_mod._run_scrublet(
+        adata,
+        PreprocessingParameters(use_scrublet=True, scrublet_filter_doublets=False),
+        ctx,
+        metrics,
+    )
+
+    assert metrics["use_scrublet"] is True, metrics.get("scrublet_error")
+    assert "doublet_score" in kept.obs
+    n_selected = min(preprocessing_mod._scrublet_gene_counts(adata, None))
+    assert metrics["scrublet_n_prin_comps"] == min(30, n_vars - 1, n_selected - 1)
+    if metrics["scrublet_n_prin_comps"] < 30:
+        assert any("principal components" in w for w in ctx.warnings)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batched", [False, True])
+async def test_scrublet_keeps_the_requested_components_when_genes_suffice(
+    monkeypatch: pytest.MonkeyPatch, batched: bool
+):
+    """The bound only binds on small panels: default-size input still gets
+    n_prin_comps=30, the argument the call was made with before."""
+    adata = _panel(400, 2000)
+    if batched:
+        adata.obs["batch"] = np.where(np.arange(400) < 200, "a", "b")
+    seen: dict = {}
+    real = preprocessing_mod.sc.pp.scrublet
+
+    def _scrublet(a, **kwargs):
+        seen.update(kwargs)
+        return real(a, **kwargs)
+
+    monkeypatch.setattr(preprocessing_mod.sc.pp, "scrublet", _scrublet)
+    metrics: dict = {}
+    ctx = DummyCtx(adata)
+    await preprocessing_mod._run_scrublet(
+        adata, PreprocessingParameters(use_scrublet=True), ctx, metrics
+    )
+
+    assert metrics["use_scrublet"] is True
+    assert seen["n_prin_comps"] == 30
+    assert seen["batch_key"] == ("batch" if batched else None)
+    assert not any("principal components" in w for w in ctx.warnings)
+
+
+@pytest.mark.parametrize("kind", ["csr_f32", "csr_f64", "dense_f32", "dense_i64"])
+@pytest.mark.parametrize("block_bytes", [1, 8 * 7 * 13, 64 * 2**20])
+def test_blockwise_pearson_residuals_equal_scanpys(
+    monkeypatch: pytest.MonkeyPatch, kind: str, block_bytes: int
+):
+    """Bitwise equal to sc.experimental.pp.normalize_pearson_residuals.
+
+    Scanpy holds about four dense matrices beyond the result at once; the
+    blockwise version holds one block. Blocks of 1 row, 13 rows and the
+    whole matrix, with an all-zero gene (0/0 residuals) included.
+    """
+    import scanpy as sc
+
+    rng = np.random.default_rng(2)
+    values = rng.poisson(rng.gamma(0.5, 2.0, size=(1, 7)), size=(101, 7))
+    values[:, 3] = 0
+    matrix = {
+        "csr_f32": lambda v: sp.csr_matrix(v.astype(np.float32)),
+        "csr_f64": lambda v: sp.csr_matrix(v.astype(np.float64)),
+        "dense_f32": lambda v: v.astype(np.float32),
+        "dense_i64": lambda v: v.astype(np.int64),
+    }[kind](values)
+    reference = AnnData(X=matrix.copy())
+    with np.errstate(invalid="ignore", divide="ignore"):
+        sc.experimental.pp.normalize_pearson_residuals(reference)
+    blocked = AnnData(X=matrix.copy())
+    monkeypatch.setattr(preprocessing_mod, "_PEARSON_BLOCK_BYTES", block_bytes)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        preprocessing_mod._normalize_pearson_residuals_in_blocks(blocked)
+
+    assert type(blocked.X) is type(reference.X)
+    assert blocked.X.dtype == reference.X.dtype
+    np.testing.assert_array_equal(blocked.X, reference.X)  # NaN == NaN here
+    assert (
+        blocked.uns["pearson_residuals_normalization"]
+        == reference.uns["pearson_residuals_normalization"]
+    )
+
+
+def _counts_with_clusters(n_obs: int = 150) -> AnnData:
+    adata = _panel(n_obs, 120, seed=8)
+    adata.obsm["spatial"] = np.random.default_rng(8).uniform(0, 100, (n_obs, 2))
+    return adata
+
+
+@pytest.mark.asyncio
+async def test_curated_leiden_column_survives_as_before_preprocess(monkeypatch):
+    """An unrecorded obs['leiden'] is kept by preprocess_data and, when
+    compute_embeddings needs the key, moved to obs['leiden_before_preprocess']
+    instead of being reported as 'leiden (already exists)'."""
+    from chatspatial.tools import embeddings as emb
+
+    monkeypatch.setattr(emb, "export_analysis_result", lambda *_a, **_k: [])
+    adata = _counts_with_clusters()
+    curated = np.array(["tumour", "stroma", "immune"])[np.arange(adata.n_obs) % 3]
+    adata.obs["leiden"] = curated
+    ctx = DummyCtx(adata)
+    await preprocess_data("d", ctx, PreprocessingParameters())
+    preprocessed = ctx.saved_adata
+    assert preprocessed.obs["leiden"].tolist() == curated.tolist()
+
+    ectx = DummyCtx(preprocessed)
+    ectx.set_adata = ctx.set_adata  # publish into ctx.saved_adata
+    out = await emb.compute_embeddings(
+        "d", ectx, emb.EmbeddingParameters(compute_spatial_neighbors=False)
+    )
+
+    result = ctx.saved_adata
+    assert result.obs["leiden_before_preprocess"].tolist() == curated.tolist()
+    assert set(result.obs["leiden"].astype(str)) != {"tumour", "stroma", "immune"}
+    assert any("Leiden clustering" in step for step in out.computed)
+    assert "leiden (already exists)" not in out.skipped
+    assert any("leiden_before_preprocess" in w for w in ectx.warnings)
+    assert result.uns["preprocessing"]["stale_clusterings"] == []
+
+
+@pytest.mark.asyncio
+async def test_recorded_leiden_clustering_is_replaced(monkeypatch):
+    """Labels compute_embeddings recorded are dropped by preprocess_data and
+    recomputed, with no _before_preprocess copy."""
+    from chatspatial.tools import embeddings as emb
+
+    monkeypatch.setattr(emb, "export_analysis_result", lambda *_a, **_k: [])
+    adata = _counts_with_clusters()
+    adata.obs["leiden"] = ["9"] * adata.n_obs
+    adata.uns["embeddings_leiden_metadata"] = {"results_keys": {"obs": ["leiden"]}}
+    ctx = DummyCtx(adata)
+    await preprocess_data("d", ctx, PreprocessingParameters())
+    preprocessed = ctx.saved_adata
+    assert "leiden" not in preprocessed.obs
+    assert preprocessed.uns["preprocessing"]["stale_clusterings"] == []
+
+    ectx = DummyCtx(preprocessed)
+    ectx.set_adata = ctx.set_adata
+    out = await emb.compute_embeddings(
+        "d", ectx, emb.EmbeddingParameters(compute_spatial_neighbors=False)
+    )
+    result = ctx.saved_adata
+    assert "leiden" in result.obs and "leiden_before_preprocess" not in result.obs
+    assert set(result.obs["leiden"].astype(str)) != {"9"}
+    assert any("Leiden clustering" in step for step in out.computed)

@@ -1681,6 +1681,17 @@ class SpatialDomainParameters(StrictParameters):
             "stored one already has this k."
         ),
     )
+    cluster_leiden_flavor: Literal["leidenalg", "igraph"] = Field(
+        default="leidenalg",
+        description=(
+            "Leiden implementation (leiden only). 'leidenalg' is scanpy's "
+            "default call and reproduces earlier results; above ~100k spots it "
+            "can run for an hour or more. 'igraph' uses scanpy's recommended "
+            "igraph settings (2 iterations, undirected graph), is much faster "
+            "and recommended above ~100k spots, but gives a different "
+            "partition than 'leidenalg'."
+        ),
+    )
     cluster_spatial_weight: Optional[float] = Field(
         default=None,
         ge=0.0,

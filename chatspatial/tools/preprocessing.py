@@ -12,6 +12,7 @@ from ..models.analysis import PreprocessingResult
 from ..models.data import PreprocessingParameters
 from ..spatial_mcp_adapter import ToolContext
 from ..utils.adata_utils import (
+    annotation_candidate,
     check_is_integer_counts,
     ensure_unique_var_names_async,
     sample_expression_values,
@@ -241,6 +242,39 @@ async def _filter_and_subsample(
     return adata
 
 
+def _scrublet_gene_counts(counts_adata, batch_key: str | None) -> list[int]:
+    """Genes left for Scrublet's PCA, per batch, selected as sc.pp.scrublet does.
+
+    Scrublet keeps genes in at least 3 cells, cells with at least 3 genes,
+    then the highly variable genes of the normalized, log1p-transformed counts
+    (scanpy's ``_run_scrublet``), separately per batch. Its PCA needs fewer
+    components than genes, a bound ``n_vars`` alone does not give on small
+    panels.
+    """
+    import anndata as ad_module
+
+    groups = (
+        [np.ones(counts_adata.n_obs, dtype=bool)]
+        if batch_key is None
+        else [
+            (counts_adata.obs[batch_key] == batch).to_numpy()
+            for batch in np.unique(counts_adata.obs[batch_key])
+        ]
+    )
+    n_genes = []
+    for mask in groups:
+        ad_obs = ad_module.AnnData(X=counts_adata.X[mask].copy())
+        sc.pp.filter_genes(ad_obs, min_cells=3)
+        sc.pp.filter_cells(ad_obs, min_genes=3)
+        sc.pp.normalize_total(ad_obs)
+        # Scrublet log-transforms a layer copy and ranks that; ranking a
+        # log-transformed X reads the same values.
+        sc.pp.log1p(ad_obs)
+        sc.pp.highly_variable_genes(ad_obs)
+        n_genes.append(int(ad_obs.var["highly_variable"].sum()))
+    return n_genes
+
+
 async def _run_scrublet(
     adata,
     params: PreprocessingParameters,
@@ -263,25 +297,45 @@ async def _run_scrublet(
             qc_metrics["scrublet_skip_reason"] = "insufficient_cells"
             return adata
 
-        candidate = adata.copy()
+        # Scrublet adds obs columns and uns['scrublet'] and reads X, which is
+        # swapped below, so the candidate needs no copy of raw or layers.
+        candidate = annotation_candidate(adata)
         # Scrublet simulates doublets by summing two cells' counts and
         # normalizes them itself, so it reads counts, not log values.
         counts = _counts_beside_x(candidate)
         expression = candidate.X
         if counts is not None:
             candidate.X = counts[0].copy()
+        batch_key = (
+            params.batch_key if params.batch_key in candidate.obs.columns else None
+        )
         try:
+            # Scrublet's PCA runs on the genes it selects itself, which on a
+            # small panel can be fewer than scrublet_n_prin_comps; without this
+            # bound it failed and doublet detection was skipped.
+            n_selected = min(_scrublet_gene_counts(candidate, batch_key))
+            if n_selected < 2:
+                raise DataError(
+                    f"Scrublet keeps {n_selected} variable gene(s) on this "
+                    "data, too few for its PCA."
+                )
+            n_prin_comps = min(
+                params.scrublet_n_prin_comps, adata.n_vars - 1, n_selected - 1
+            )
+            qc_metrics["scrublet_n_prin_comps"] = n_prin_comps
+            if n_prin_comps < params.scrublet_n_prin_comps:
+                await ctx.warning(
+                    f"Scrublet keeps {n_selected} variable genes on this panel, "
+                    f"so it used {n_prin_comps} principal components instead of "
+                    f"scrublet_n_prin_comps={params.scrublet_n_prin_comps}."
+                )
             sc.pp.scrublet(
                 candidate,
                 expected_doublet_rate=params.scrublet_expected_doublet_rate,
                 threshold=params.scrublet_threshold,
                 sim_doublet_ratio=params.scrublet_sim_doublet_ratio,
-                n_prin_comps=min(params.scrublet_n_prin_comps, adata.n_vars - 1),
-                batch_key=(
-                    params.batch_key
-                    if params.batch_key in candidate.obs.columns
-                    else None
-                ),
+                n_prin_comps=n_prin_comps,
+                batch_key=batch_key,
             )
         finally:
             candidate.X = expression
@@ -319,6 +373,79 @@ async def _run_scrublet(
         )
         qc_metrics["scrublet_error"] = str(exc)
         return adata
+
+
+# Rows of the residual matrix computed at once; bounds the dense temporaries.
+_PEARSON_BLOCK_BYTES = 64 * 2**20
+
+
+def _normalize_pearson_residuals_in_blocks(
+    adata, theta: float = 100, clip: float | None = None
+) -> None:
+    """``sc.experimental.pp.normalize_pearson_residuals``, a block of cells at a time.
+
+    Scanpy evaluates the residuals on the whole matrix at once, holding the
+    dense expected counts, differences, variance and clipped copy side by
+    side: about four dense matrices beyond the result (Xenium, 527,000 cells x
+    380 genes: 3.1 GB before, 7.1 GB peak, 4.7 GB after). The arithmetic here
+    is scanpy's (``_pearson_residuals``) applied to blocks of rows; every
+    operation is elementwise or a single product per entry, so the residuals
+    are bitwise identical, and only the result plus one block are held.
+    """
+    x = adata.X
+    if theta <= 0:
+        raise ValueError("Pearson residuals require theta > 0")
+    clip_value = np.sqrt(x.shape[0]) if clip is None else clip
+    if clip_value < 0:
+        raise ValueError("Pearson residuals require `clip>=0` or `clip=None`.")
+    try:
+        from scanpy._utils import check_nonnegative_integers
+    except ImportError:  # pragma: no cover - scanpy internals moved
+        check_nonnegative_integers = None
+    if check_nonnegative_integers is not None and not check_nonnegative_integers(x):
+        import warnings
+
+        warnings.warn(
+            "`normalize_pearson_residuals()` expects raw count data, but "
+            "non-integers were found.",
+            UserWarning,
+            stacklevel=2,
+        )
+
+    if scipy.sparse.issparse(x):
+        sums_genes = np.sum(x, axis=0)
+        sums_cells = np.sum(x, axis=1)
+        sum_total = np.sum(sums_genes).squeeze()
+    else:
+        sums_genes = np.sum(x, axis=0, keepdims=True)
+        sums_cells = np.sum(x, axis=1, keepdims=True)
+        sum_total = np.sum(sums_genes)
+
+    n_obs, n_vars = x.shape
+    step = max(1, _PEARSON_BLOCK_BYTES // (8 * max(n_vars, 1)))
+    residuals = None
+    for start in range(0, n_obs, step):
+        rows = slice(start, min(start + step, n_obs))
+        mu = np.array(sums_cells[rows] @ sums_genes / sum_total)
+        diff = np.array(x[rows] - mu)
+        block = diff / np.sqrt(mu + mu**2 / theta)
+        block = np.clip(block, a_min=-clip_value, a_max=clip_value)
+        if step >= n_obs:
+            residuals = block  # one block is the whole matrix
+            break
+        if residuals is None:
+            residuals = np.empty((n_obs, n_vars), dtype=block.dtype)
+        residuals[rows] = block
+        del mu, diff, block
+    if residuals is None:
+        residuals = np.empty((n_obs, n_vars), dtype=np.float64)
+
+    adata.X = residuals
+    adata.uns["pearson_residuals_normalization"] = {
+        "theta": theta,
+        "clip": clip,
+        "computed_on": "adata.X",
+    }
 
 
 def _zero_non_finite_residuals(adata) -> int:
@@ -526,39 +653,102 @@ async def _select_normalization_input(
     return "X"
 
 
-# Representations derived from the expression matrix: a PCA of one gene set
-# does not describe another, and everything built on it inherits that.
-_GENE_SET_DEPENDENT_OBSM = ("X_pca", "X_umap", "X_tsne", "X_diffmap")
-_GENE_SET_DEPENDENT_UNS = ("neighbors", "pca", "umap")
-_GENE_SET_DEPENDENT_OBSP = ("connectivities", "distances")
+# Representations derived from the expression matrix: a PCA of one matrix
+# does not describe another, and everything built on it inherits that. The
+# spatial graph (spatial_connectivities/distances, uns['spatial_neighbors']),
+# obsm['spatial'] and histology are built from coordinates and are kept.
+_EXPRESSION_DERIVED_OBSM = ("X_pca", "X_umap", "X_tsne", "X_diffmap")
+_EXPRESSION_DERIVED_UNS = ("neighbors", "pca", "umap", "tsne", "diffmap_evals")
+_EXPRESSION_DERIVED_OBSP = ("connectivities", "distances")
+# Clusterings of the expression graph that compute_embeddings reuses by key.
+_GRAPH_CLUSTERINGS = ("leiden", "louvain")
 
 
-async def _discard_embeddings_of_previous_gene_set(
-    adata: Any,
-    ctx: ToolContext,
-) -> None:
-    """Drop embeddings computed before the gene set changed.
+def _graph_clustering_keys(adata: Any) -> tuple[list[str], list[str]]:
+    """obs columns holding clusterings of the expression neighbour graph.
+
+    Returns:
+        ``(recorded, unrecorded)``. ``recorded`` are the columns
+        compute_embeddings wrote, as listed in
+        ``uns['embeddings_<method>_metadata']``. ``unrecorded`` are columns
+        under the default keys ``leiden`` and ``louvain`` with no such record:
+        compute_embeddings would reuse them by name, but they may be a
+        user's curated labels.
+    """
+    recorded: list[str] = []
+    for method in _GRAPH_CLUSTERINGS:
+        metadata = adata.uns.get(f"embeddings_{method}_metadata")
+        if isinstance(metadata, dict):
+            for key in metadata.get("results_keys", {}).get("obs", []):
+                if key in adata.obs and key not in recorded:
+                    recorded.append(key)
+    unrecorded = [
+        key for key in _GRAPH_CLUSTERINGS if key in adata.obs and key not in recorded
+    ]
+    return recorded, unrecorded
+
+
+async def _discard_stale_embeddings(
+    adata: Any, ctx: ToolContext, reason: str
+) -> tuple[list[str], list[str]]:
+    """Drop embeddings, graphs and graph clusterings of the previous expression.
 
     AnnData only checks that ``obsm`` matches the number of observations, so a
-    PCA of 19,000 genes stays attached — and usable — after the matrix is cut
-    to 2,000. Every downstream neighbour graph, UMAP and clustering would then
-    silently describe genes the dataset no longer contains.
+    PCA of 19,000 genes, or of the expression before normalization, stays
+    attached — and usable — after preprocessing rewrites X. compute_embeddings
+    would report it as already existing, and every neighbour graph, UMAP and
+    clustering built on it would describe a matrix the dataset no longer holds.
+
+    Clusterings compute_embeddings recorded are dropped with their metadata.
+    A ``leiden``/``louvain`` column without that record is kept, since it may
+    be curated, and returned as stale: compute_embeddings recomputes the key
+    and keeps the old labels under ``<key>_before_preprocess``.
+
+    Returns:
+        The dropped entries, as ``"obsm['X_pca']"``-style names, and the
+        obs keys kept but flagged as stale.
     """
-    discarded = [key for key in _GENE_SET_DEPENDENT_OBSM if key in adata.obsm]
-    for key in discarded:
-        del adata.obsm[key]
-    for key in _GENE_SET_DEPENDENT_UNS:
-        adata.uns.pop(key, None)
-    for key in _GENE_SET_DEPENDENT_OBSP:
+    dropped: list[str] = []
+    recorded, stale = _graph_clustering_keys(adata)
+    for key in recorded:
+        del adata.obs[key]
+        dropped.append(f"obs['{key}']")
+    for key in _EXPRESSION_DERIVED_OBSM:
+        if key in adata.obsm:
+            del adata.obsm[key]
+            dropped.append(f"obsm['{key}']")
+    for key in _EXPRESSION_DERIVED_OBSP:
         if key in adata.obsp:
             del adata.obsp[key]
+            dropped.append(f"obsp['{key}']")
+    # scanpy's record of a clustering goes with its column.
+    uns_keys = (
+        list(_EXPRESSION_DERIVED_UNS)
+        + [f"embeddings_{method}_metadata" for method in _GRAPH_CLUSTERINGS]
+        + [method for method in _GRAPH_CLUSTERINGS if method not in stale]
+    )
+    for key in uns_keys:
+        if key in adata.uns:
+            del adata.uns[key]
+            dropped.append(f"uns['{key}']")
 
-    if discarded:
+    if dropped:
         await ctx.warning(
-            f"Discarded {', '.join(discarded)} because gene selection changed "
-            "the expression matrix they were computed from. Run "
-            "compute_embeddings again before clustering or spatial analysis."
+            f"Discarded {', '.join(dropped)} because {reason}, so they no "
+            "longer describe the expression matrix. Run compute_embeddings "
+            "again before clustering or spatial analysis."
         )
+    if stale:
+        names = ", ".join(f"obs['{key}']" for key in stale)
+        await ctx.warning(
+            f"Kept {names} although {reason}: nothing records how it was made, "
+            "so it may be curated labels, but if it is a clustering of the old "
+            "neighbour graph it is out of date. It is listed in "
+            "uns['preprocessing']['stale_clusterings']; compute_embeddings "
+            "recomputes it and keeps the old labels as obs['<key>_before_"
+            "preprocess']."
+        )
+    return dropped, stale
 
 
 async def _select_and_subsample_genes(
@@ -684,7 +874,6 @@ async def _select_and_subsample_genes(
         )
     if requested_gene_count is not None and requested_gene_count < adata.n_vars:
         adata = adata[:, adata.var["highly_variable"]].copy()
-        await _discard_embeddings_of_previous_gene_set(adata, ctx)
     return adata
 
 
@@ -697,7 +886,10 @@ async def _scale_preprocessed_data(
     if not params.scale:
         return adata, False, None
     try:
-        candidate = adata.copy()
+        # Scaling rewrites X and adds var['mean'] and var['std'], so only X
+        # needs its own copy; raw and layers stay shared.
+        candidate = annotation_candidate(adata)
+        candidate.X = adata.X.copy()
         sc.pp.scale(candidate, max_value=params.scale_max_value)
         values = (
             candidate.X.data
@@ -784,6 +976,7 @@ async def preprocess_data(
 
     # Handle duplicate gene names (must be done before gene-based operations)
     await ensure_unique_var_names_async(adata, ctx, "data")
+    input_genes = adata.var_names.copy()
 
     mito_pct_col, base_qc_metrics = _calculate_qc_metrics(adata)
     qc_metrics: dict[str, int | float | bool | str] = dict(base_qc_metrics)
@@ -1055,7 +1248,7 @@ async def preprocess_data(
         try:
             # Apply Pearson residuals normalization (to all genes)
             # Note: High variable gene selection happens later in the pipeline
-            sc.experimental.pp.normalize_pearson_residuals(adata)
+            _normalize_pearson_residuals_in_blocks(adata)
 
             # A gene with no counts in the analyzed cells has an expected count
             # of zero, so its residual is 0/0 and comes back NaN. The value the
@@ -1220,6 +1413,23 @@ async def preprocess_data(
 
     # Store only metadata describing work completed by preprocessing.
     # Embedding and clustering parameters belong to compute_embeddings.
+    # Embeddings that arrived with the data (or an earlier run) describe X as
+    # it was. They stay valid only if X was left as it is: no normalization,
+    # no scaling and the same genes.
+    stale_reasons = []
+    if params.normalization != "none":
+        stale_reasons.append(f"normalization='{params.normalization}' rewrote X")
+    if scale_applied:
+        stale_reasons.append("scaling rewrote X")
+    if not adata.var_names.equals(input_genes):
+        stale_reasons.append("gene filtering or selection changed the genes of X")
+    discarded, stale_clusterings = (
+        await _discard_stale_embeddings(adata, ctx, " and ".join(stale_reasons))
+        if stale_reasons
+        else ([], [])
+    )
+    adata.uns["preprocessing"]["discarded_embeddings"] = discarded
+    adata.uns["preprocessing"]["stale_clusterings"] = stale_clusterings
     adata.uns["preprocessing"]["completed"] = True
     adata.uns["preprocessing"]["scale_requested"] = params.scale
     adata.uns["preprocessing"]["scale_applied"] = scale_applied

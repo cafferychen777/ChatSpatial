@@ -11,7 +11,7 @@ function, which handles data preparation and dispatches to the selected method.
 import logging
 import sys
 import tempfile
-from collections import Counter
+from copy import deepcopy
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -21,6 +21,7 @@ import scanpy as sc
 from ..models.analysis import SpatialDomainResult
 from ..models.data import SpatialDomainParameters
 from ..utils.adata_utils import (
+    annotation_candidate,
     check_is_integer_counts,
     ensure_categorical,
     get_raw_data_source,
@@ -31,7 +32,12 @@ from ..utils.adata_utils import (
     store_analysis_metadata,
 )
 from ..utils.async_utils import run_sync, run_sync_with_timeout
-from ..utils.compute import ensure_neighbors, ensure_pca
+from ..utils.compute import (
+    LARGE_LEIDEN_N_OBS,
+    ensure_neighbors,
+    ensure_pca,
+    leiden_kwargs,
+)
 from ..utils.dependency_manager import require, require_module
 from ..utils.device_utils import resolve_device_async
 from ..utils.exceptions import (
@@ -178,6 +184,14 @@ _DOMAIN_INPUT_REPRESENTATION = {
 }
 
 
+# Backends that restrict their input to adata.var['highly_variable'] whenever
+# the column exists: STAGATE_pyG.train_STAGATE subsets to it, and the PCA that
+# leiden/louvain build when none is stored (ensure_pca) masks to it. GraphST is
+# not listed: without the column it runs its own count preprocessing, which
+# the non-count fallback matrix it may receive cannot take.
+_READS_HVG_COLUMN = frozenset({"stagate", "leiden", "louvain"})
+
+
 def _workspace_with_context(adata: Any, matrix: Any, var: pd.DataFrame) -> Any:
     """Build a backend workspace from ``matrix`` that keeps the spatial context."""
     import anndata as ad
@@ -189,6 +203,27 @@ def _workspace_with_context(adata: Any, matrix: Any, var: pd.DataFrame) -> Any:
         obsm={key: adata.obsm[key] for key in adata.obsm},
         obsp={key: adata.obsp[key] for key in adata.obsp},
         uns=adata.uns.copy(),
+    )
+
+
+def _expression_copy(adata: Any, gene_mask: Any) -> Any:
+    """Copy ``adata`` restricted to ``gene_mask``, without raw or layers.
+
+    The backends handed ``adata.X`` read X, var, obs, obsm, obsp and uns.
+    ``AnnData.copy`` would also duplicate ``adata.raw`` (every gene, not just
+    the selected ones) and every layer, which no backend on this path reads.
+    """
+    import anndata as ad
+
+    view = adata if gene_mask is None else adata[:, np.asarray(gene_mask, bool)]
+    return ad.AnnData(
+        X=view.X.copy(),
+        obs=view.obs.copy(),
+        var=view.var.copy(),
+        obsm={key: value.copy() for key, value in view.obsm.items()},
+        varm={key: value.copy() for key, value in view.varm.items()},
+        obsp={key: value.copy() for key, value in view.obsp.items()},
+        uns=deepcopy(adata.uns),
     )
 
 
@@ -216,8 +251,13 @@ async def _prepare_domain_input(
 
     if representation == "counts":
         try:
+            # SpaGCN normalizes its input in place, so the workspace below
+            # takes the one copy of the counts; the source lends its matrix.
             source = get_raw_data_source(
-                adata, prefer_complete_genes=True, require_integer_counts=True
+                adata,
+                prefer_complete_genes=True,
+                require_integer_counts=True,
+                copy_raw=False,
             )
         except DataError as exc:
             raise DataError(
@@ -236,6 +276,15 @@ async def _prepare_domain_input(
         has_negatives = _has_negative_values(adata.X)
         is_counts, _, _ = check_is_integer_counts(adata.X)
         if has_negatives or is_counts:
+            if not adata.var_names.is_unique:
+                # The stored counts are matched to the current genes by name.
+                raise DataError(
+                    f"{method} needs log-normalized expression rebuilt from the "
+                    "stored counts, which are matched to adata.var_names by "
+                    "name, but the gene names are not unique. Run "
+                    "preprocess_data (it makes them unique) or "
+                    "adata.var_names_make_unique() first."
+                )
             lent = log_normalized_counts(adata)
             if lent is not None:
                 matrix, source_name = lent
@@ -274,8 +323,7 @@ async def _prepare_domain_input(
         # normalize them; never swaps the matrix for non-negative input.
         await resolve_expression_source(adata, ctx, feature=method)
 
-    workspace = adata[:, hvg_mask].copy() if hvg_mask is not None else adata.copy()
-    return workspace, "adata.X"
+    return _expression_copy(adata, hvg_mask), "adata.X"
 
 
 async def identify_spatial_domains(
@@ -352,6 +400,14 @@ async def identify_spatial_domains(
         adata_subset, input_representation = await _prepare_domain_input(
             adata, params.method, hvg_mask, ctx
         )
+        if (
+            hvg_mask is None
+            and params.method in _READS_HVG_COLUMN
+            and "highly_variable" in adata_subset.var.columns
+        ):
+            # use_highly_variable=False asks for every gene, but these backends
+            # restrict themselves to the marked genes whenever the column exists.
+            del adata_subset.var["highly_variable"]
 
         # Step 4: In-place data cleaning (no additional copy)
         # Ensure float type for algorithm compatibility
@@ -427,11 +483,20 @@ async def identify_spatial_domains(
                 f"Unsupported method: {params.method}. Available methods: spagcn, leiden, louvain, stagate, graphst, banksy, aestetik"
             )
 
-        # Build the published result on a fresh source copy. Backend workspaces
-        # are intentionally isolated above; this second boundary also prevents
-        # late metadata, refinement, or export failures from mutating the
-        # managed dataset before the complete result is ready.
-        adata = adata.copy()
+        embedding = (
+            adata_subset.obsm[embeddings_key]
+            if embeddings_key and embeddings_key in adata_subset.obsm
+            else None
+        )
+        del adata_subset
+
+        # Build the published result on a candidate of the source. Backend
+        # workspaces are intentionally isolated above; this second boundary
+        # also prevents late metadata, refinement, or export failures from
+        # mutating the managed dataset before the complete result is ready.
+        # Only annotations are added from here on, so the candidate shares the
+        # source matrices instead of copying them.
+        adata = annotation_candidate(adata)
         statistics["input_representation"] = input_representation
 
         # Store domain labels in the result candidate
@@ -442,8 +507,8 @@ async def identify_spatial_domains(
         ensure_categorical(adata, domain_key)
 
         # Store embeddings if available
-        if embeddings_key and embeddings_key in adata_subset.obsm:
-            adata.obsm[embeddings_key] = adata_subset.obsm[embeddings_key]
+        if embedding is not None:
+            adata.obsm[embeddings_key] = embedding
 
         # Refine domains if requested
         refined_domain_key = None
@@ -784,8 +849,24 @@ async def _identify_domains_clustering(
         )
 
         method_used = params.method
+        flavor_kwargs = leiden_kwargs(params.cluster_leiden_flavor)
         if params.method == "leiden":
-            sc.tl.leiden(adata, resolution=params.resolution, key_added=key_added)
+            if (
+                params.cluster_leiden_flavor == "leidenalg"
+                and adata.n_obs > LARGE_LEIDEN_N_OBS
+            ):
+                await ctx.warning(
+                    f"Leiden with cluster_leiden_flavor='leidenalg' on "
+                    f"{adata.n_obs:,} spots may take an hour or more; "
+                    "cluster_leiden_flavor='igraph' is much faster, with a "
+                    "different partition."
+                )
+            sc.tl.leiden(
+                adata,
+                resolution=params.resolution,
+                key_added=key_added,
+                **flavor_kwargs,
+            )
         else:  # louvain
             # Deprecation notice for louvain
             await ctx.warning(
@@ -810,7 +891,12 @@ async def _identify_domains_clustering(
                     "the result keys keep the requested 'louvain' name, and "
                     "statistics['method'] records leiden as what actually ran."
                 )
-                sc.tl.leiden(adata, resolution=params.resolution, key_added=key_added)
+                sc.tl.leiden(
+                    adata,
+                    resolution=params.resolution,
+                    key_added=key_added,
+                    **flavor_kwargs,
+                )
 
         domain_labels = adata.obs[key_added].astype(str)
 
@@ -820,6 +906,8 @@ async def _identify_domains_clustering(
             "n_neighbors": n_neighbors,
             "spatial_weight": spatial_weight if detected_spatial_key else 0.0,
         }
+        if method_used == "leiden" and params.cluster_leiden_flavor != "leidenalg":
+            statistics["leiden_flavor"] = params.cluster_leiden_flavor
 
         return domain_labels, "X_pca", statistics
 
@@ -827,6 +915,44 @@ async def _identify_domains_clustering(
         raise
     except Exception as e:
         raise ProcessingError(f"{params.method} clustering failed: {e}") from e
+
+
+def _majority_relabel(
+    labels: np.ndarray, indices: np.ndarray, k: int, threshold: float
+) -> list:
+    """Relabel each spot to its neighbours' majority label when enough differ.
+
+    ``indices`` is the ``kneighbors`` output with ``k + 1`` columns. A spot's
+    neighbours are its row without the spot itself, truncated to ``k`` (the
+    first ``k`` entries when duplicate coordinates push the spot out of its
+    own row). A tie for the majority goes to the label that occurs first in
+    neighbour order, the choice ``Counter.most_common(1)`` makes.
+
+    Returns:
+        The refined labels, one per spot, as a list of the input label values.
+    """
+    n_spots = indices.shape[0]
+    codes, uniques = pd.factorize(labels)
+
+    drop = indices == np.arange(n_spots)[:, None]
+    drop[~drop.any(axis=1), -1] = True
+    neighbor_codes = codes[indices[~drop].reshape(n_spots, k)]
+
+    different_ratio = np.sum(neighbor_codes != codes[:, None], axis=1) / k
+    relabel = different_ratio >= threshold
+
+    # occurrences[i, j]: how often neighbour j's label occurs among spot i's
+    # neighbours; the first position holding the maximum names the majority.
+    occurrences = np.sum(
+        neighbor_codes[:, :, None] == neighbor_codes[:, None, :], axis=2
+    )
+    first_majority = np.argmax(
+        occurrences == occurrences.max(axis=1, keepdims=True), axis=1
+    )
+    majority = neighbor_codes[np.arange(n_spots), first_majority]
+
+    refined_codes = np.where(relabel, majority, codes)
+    return np.asarray(uniques, dtype=object)[refined_codes].tolist()
 
 
 def _refine_spatial_domains(
@@ -883,31 +1009,9 @@ def _refine_spatial_domains(
                 f"Nearest neighbors computation failed: {nn_error}"
             ) from nn_error
 
-        # Optimized: Pre-extract values and use Counter instead of pandas mode()
-        # Counter.most_common() is ~6x faster than pandas Series.mode()
-        labels_values = labels.values
-        refined_labels = []
-
-        for i, neighbors in enumerate(indices):
-            original_label = labels_values[i]
-            # Exclude self from neighbor list (first entry is self with dist=0)
-            true_neighbors = neighbors[neighbors != i][:k]
-            neighbor_labels = labels_values[true_neighbors]
-
-            # Calculate proportion of neighbors that differ from current label
-            different_count = np.sum(neighbor_labels != original_label)
-            different_ratio = different_count / len(neighbor_labels)
-
-            # Only relabel if sufficient proportion of neighbors differ (SpaGCN approach)
-            if different_ratio >= threshold:
-                # Get most common label using Counter (6x faster than pandas mode)
-                counter = Counter(neighbor_labels)
-                most_common = counter.most_common(1)[0][0]
-                refined_labels.append(most_common)
-            else:
-                # Keep original label if not enough neighbors differ
-                refined_labels.append(original_label)
-
+        refined_labels = _majority_relabel(
+            np.asarray(labels.values, dtype=object), indices, k, threshold
+        )
         return pd.Series(refined_labels, index=labels.index)
 
     except ChatSpatialError:

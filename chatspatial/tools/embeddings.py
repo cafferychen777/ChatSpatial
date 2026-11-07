@@ -13,8 +13,13 @@ from pydantic import Field
 from ..models.analysis import EmbeddingResult
 from ..models.base import StrictParameters
 from ..spatial_mcp_adapter import ToolContext
-from ..utils.adata_utils import get_spatial_key, store_analysis_metadata
+from ..utils.adata_utils import (
+    annotation_candidate,
+    get_spatial_key,
+    store_analysis_metadata,
+)
 from ..utils.compute import (
+    LARGE_LEIDEN_N_OBS,
     ensure_diffmap,
     ensure_leiden,
     ensure_louvain,
@@ -22,6 +27,7 @@ from ..utils.compute import (
     ensure_pca,
     ensure_spatial_neighbors,
     ensure_umap,
+    has_neighbors,
 )
 from ..utils.exceptions import DataNotFoundError
 from ..utils.results_export import export_analysis_result
@@ -41,7 +47,12 @@ class EmbeddingParameters(StrictParameters):
     )
     compute_umap: bool = Field(
         default=True,
-        description="Compute UMAP embedding (requires neighbors)",
+        description=(
+            "Compute UMAP embedding (requires neighbors). Visualization only: "
+            "the clustering, PCA, neighbour and spatial graphs never read it. "
+            "It runs single-threaded so a seed reproduces it, which takes tens "
+            "of minutes above ~100k cells; set False to skip it."
+        ),
     )
     compute_clustering: bool = Field(
         default=True,
@@ -88,6 +99,18 @@ class EmbeddingParameters(StrictParameters):
     clustering_method: Literal["leiden", "louvain"] = Field(
         default="leiden",
         description="Clustering algorithm",
+    )
+    leiden_flavor: Literal["leidenalg", "igraph"] = Field(
+        default="leidenalg",
+        description=(
+            "Leiden implementation (clustering_method='leiden' only). "
+            "'leidenalg' is scanpy's default call (directed graph, iterated to "
+            "convergence) and reproduces earlier results; above ~100k cells it "
+            "can run for an hour or more. 'igraph' uses scanpy's recommended "
+            "igraph settings (2 iterations, undirected graph), is much faster "
+            "and recommended above ~100k cells, but gives a different "
+            "partition than 'leidenalg'."
+        ),
     )
     clustering_resolution: float = Field(
         default=1.0,
@@ -144,6 +167,15 @@ class EmbeddingParameters(StrictParameters):
 
 _SPATIAL_OBSP_KEYS = ("spatial_connectivities", "spatial_distances")
 
+# Measured on Xenium breast after default preprocessing (arseven, 8 CPUs):
+# leidenalg Leiden had not finished after 2 h 40 min (job cancelled at 3 h,
+# peak RSS 13.7 GiB); with leiden_flavor='igraph', PCA, neighbours and Leiden
+# together took 141 s.
+_LEIDENALG_LARGE_EXAMPLE = (
+    " (more than 2.5 hours on 527,000 Xenium cells, where leiden_flavor="
+    "'igraph' finished PCA, neighbours and Leiden in under 2.5 minutes)"
+)
+
 
 def _clear_requested_embeddings(
     adata,
@@ -171,25 +203,94 @@ def _clear_requested_embeddings(
         adata.uns.pop("spatial_neighbors", None)
 
 
+async def _set_aside_stale_clustering(
+    adata, params: EmbeddingParameters, ctx: ToolContext
+) -> None:
+    """Move a clustering preprocess_data flagged as stale out of the way.
+
+    preprocess_data keeps a ``leiden``/``louvain`` column it has no record of
+    (it may be curated) but lists it in
+    ``uns['preprocessing']['stale_clusterings']`` when it rewrote X. Reusing it
+    as "already exists" would report labels of the old expression, so it is
+    kept as ``<key>_before_preprocess`` and the key is recomputed.
+    """
+    preprocessing = adata.uns.get("preprocessing")
+    if not isinstance(preprocessing, dict):
+        return
+    stale = [str(key) for key in preprocessing.get("stale_clusterings", [])]
+    key = params.clustering_key
+    if key not in stale or key not in adata.obs:
+        return
+    backup = f"{key}_before_preprocess"
+    adata.obs[backup] = adata.obs[key].copy()
+    del adata.obs[key]
+    adata.uns["preprocessing"] = {
+        **preprocessing,
+        "stale_clusterings": [other for other in stale if other != key],
+    }
+    await ctx.warning(
+        f"obs['{key}'] predates preprocess_data, which rewrote X, so it was "
+        f"not reused: it is kept as obs['{backup}'] and obs['{key}'] is "
+        "recomputed."
+    )
+
+
+async def _warn_large_dataset_steps(
+    adata, params: EmbeddingParameters, ctx: ToolContext
+) -> None:
+    """Say ahead of time which steps will be slow on a very large dataset."""
+    if adata.n_obs <= LARGE_LEIDEN_N_OBS:
+        return
+    if params.compute_umap and "X_umap" not in adata.obsm:
+        await ctx.warning(
+            f"UMAP on {adata.n_obs:,} cells runs single-threaded so the seed "
+            "reproduces it and takes tens of minutes. It is for visualization "
+            "only: no clustering, graph or spatial result reads it. Set "
+            "compute_umap=False to skip it."
+        )
+    if (
+        params.compute_clustering
+        and params.clustering_method == "leiden"
+        and params.leiden_flavor == "leidenalg"
+        and params.clustering_key not in adata.obs
+    ):
+        await ctx.warning(
+            f"Leiden with leiden_flavor='leidenalg' on {adata.n_obs:,} cells "
+            f"may take hours{_LEIDENALG_LARGE_EXAMPLE}. "
+            "leiden_flavor='igraph' is much faster, with a different partition."
+        )
+
+
 def _compute_clustering(
     adata,
     params: EmbeddingParameters,
     computed: list[str],
     skipped: list[str],
-) -> int | None:
-    """Compute the requested cluster labels and return their count."""
-    ensure_cluster = (
-        ensure_leiden if params.clustering_method == "leiden" else ensure_louvain
-    )
-    created = ensure_cluster(
-        adata,
-        resolution=params.clustering_resolution,
-        key_added=params.clustering_key,
-        random_state=params.random_state,
-    )
+) -> tuple[int | None, bool]:
+    """Compute the requested cluster labels.
+
+    Returns:
+        The number of clusters (None when no labels exist) and whether this
+        call produced the labels rather than finding them already stored.
+    """
+    if params.clustering_method == "leiden":
+        created = ensure_leiden(
+            adata,
+            resolution=params.clustering_resolution,
+            key_added=params.clustering_key,
+            random_state=params.random_state,
+            flavor=params.leiden_flavor,
+        )
+    else:
+        created = ensure_louvain(
+            adata,
+            resolution=params.clustering_resolution,
+            key_added=params.clustering_key,
+            random_state=params.random_state,
+        )
     if params.clustering_key not in adata.obs:
         skipped.append(f"{params.clustering_key} (missing; clustering not computed)")
-        return None
+        return None, False
 
     n_clusters = int(adata.obs[params.clustering_key].nunique())
     if created:
@@ -197,7 +298,7 @@ def _compute_clustering(
         computed.append(f"{method_name} clustering ({n_clusters} clusters)")
     else:
         skipped.append(f"{params.clustering_key} (already exists)")
-    return n_clusters
+    return n_clusters, bool(created)
 
 
 async def _compute_spatial_neighbors(
@@ -243,13 +344,20 @@ def _store_embedding_metadata(
     data_id: str,
     params: EmbeddingParameters,
     *,
+    clustering_created: bool,
     computed: list[str],
     skipped: list[str],
     n_clusters: int | None,
     pca_variance_ratio: float | None,
 ) -> None:
-    """Store and export clustering provenance when labels are available."""
-    if not params.compute_clustering or params.clustering_key not in adata.obs:
+    """Store and export clustering provenance for labels this call produced.
+
+    Labels found already stored were made by an earlier call (or came with the
+    data) under parameters this call does not know. Recording this call's
+    resolution for them would describe a clustering that was never run, so
+    their existing provenance is left as it is.
+    """
+    if not clustering_created or params.clustering_key not in adata.obs:
         return
 
     actual_n_pcs = params.n_pcs
@@ -271,6 +379,12 @@ def _store_embedding_metadata(
             "n_neighbors": actual_n_neighbors,
             "clustering_resolution": params.clustering_resolution,
             "clustering_key": params.clustering_key,
+            **(
+                {"leiden_flavor": params.leiden_flavor}
+                if params.clustering_method == "leiden"
+                and params.leiden_flavor != "leidenalg"
+                else {}
+            ),
         },
         results_keys={"obs": [params.clustering_key]},
         statistics={
@@ -313,7 +427,9 @@ async def compute_embeddings(
         params = params.model_copy(update={"clustering_key": params.clustering_method})
 
     source_adata = await ctx.get_adata(data_id)
-    adata = source_adata.copy()
+    # Embeddings, graphs and labels are added beside the expression, which
+    # nothing here writes into, so the candidate shares the source matrices.
+    adata = annotation_candidate(source_adata)
     computed = []
     skipped = []
 
@@ -337,6 +453,9 @@ async def compute_embeddings(
         )
     )
 
+    if params.compute_clustering:
+        await _set_aside_stale_clustering(adata, params, ctx)
+
     # Handle force recomputation by removing existing results
     if params.force:
         _clear_requested_embeddings(adata, params, needs_neighbors=needs_neighbors)
@@ -356,6 +475,16 @@ async def compute_embeddings(
     # 2. Neighbors (required by UMAP, clustering, and diffusion maps)
     if needs_neighbors:
         had_pca = "X_pca" in adata.obsm
+        if not had_pca and not has_neighbors(adata):
+            # A PCA computed only as the graph's dependency still follows the
+            # requested gene set; ensure_neighbors' own fallback would always
+            # mask to the highly variable genes.
+            ensure_pca(
+                adata,
+                n_comps=params.n_pcs,
+                use_highly_variable=params.use_highly_variable,
+                random_state=params.random_state,
+            )
         neighbors_computed = ensure_neighbors(
             adata,
             n_neighbors=params.n_neighbors,
@@ -371,6 +500,8 @@ async def compute_embeddings(
         elif params.compute_neighbors:
             skipped.append("neighbors (already exists)")
 
+    await _warn_large_dataset_steps(adata, params, ctx)
+
     # 3. UMAP (requires neighbors)
     if params.compute_umap:
         if ensure_umap(
@@ -384,8 +515,11 @@ async def compute_embeddings(
 
     # 4. Clustering (requires neighbors)
     n_clusters = None
+    clustering_created = False
     if params.compute_clustering:
-        n_clusters = _compute_clustering(adata, params, computed, skipped)
+        n_clusters, clustering_created = _compute_clustering(
+            adata, params, computed, skipped
+        )
 
     # 5. Diffusion map (requires neighbors)
     if params.compute_diffmap:
@@ -419,6 +553,7 @@ async def compute_embeddings(
         adata,
         data_id,
         params,
+        clustering_created=clustering_created,
         computed=computed,
         skipped=skipped,
         n_clusters=n_clusters,

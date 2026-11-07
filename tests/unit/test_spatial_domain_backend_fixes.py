@@ -156,6 +156,86 @@ async def test_stagate_explicit_radius_is_kept_and_degenerate_graph_warns(
     assert any("neighbours per spot" in w for w in ctx.warnings)
 
 
+class _StoreCtx(_Ctx):
+    def __init__(self, adata: ad.AnnData) -> None:
+        super().__init__()
+        self.adata = adata
+
+    async def get_adata(self, _data_id: str) -> ad.AnnData:
+        return self.adata
+
+    async def set_adata(self, _data_id: str, adata: ad.AnnData) -> None:
+        self.adata = adata
+
+
+def _log_normalized_with_hvgs(n_hvgs: int = 10) -> ad.AnnData:
+    rng = np.random.default_rng(3)
+    adata = ad.AnnData(rng.poisson(2, size=(120, 40)).astype(np.float32))
+    adata.var_names = [f"g{i}" for i in range(40)]
+    sc.pp.normalize_total(adata)
+    sc.pp.log1p(adata)
+    adata.var["highly_variable"] = np.arange(40) < n_hvgs
+    adata.obsm["spatial"] = _visium_pixels()[:120]
+    return adata
+
+
+@pytest.mark.asyncio
+async def test_stagate_trains_on_every_gene_when_hvg_restriction_is_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """use_highly_variable=False must reach STAGATE as all genes.
+
+    train_STAGATE trains on adata.var['highly_variable'] whenever that column
+    exists, so a workspace that kept the column trained on 10 of 40 genes.
+    """
+    captured: dict = {}
+    _patch_stagate(monkeypatch, captured)
+    real_train = _fake_stagate(captured).train_STAGATE
+
+    def _train(a, device=None, random_seed=0):
+        # The rule of STAGATE_pyG.train_STAGATE.
+        used = a[:, a.var["highly_variable"]] if "highly_variable" in a.var else a
+        captured["n_genes"] = used.n_vars
+        return real_train(a, device=device, random_seed=random_seed)
+
+    monkeypatch.setattr(sd.require("STAGATE_pyG"), "train_STAGATE", _train)
+    monkeypatch.setattr(sd, "export_analysis_result", lambda *_a, **_k: [])
+
+    for use_hvg, expected in ((False, 40), (True, 10)):
+        await sd.identify_spatial_domains(
+            "d",
+            _StoreCtx(_log_normalized_with_hvgs()),
+            SpatialDomainParameters(
+                method="stagate",
+                n_domains=2,
+                use_highly_variable=use_hvg,
+                refine_domains=False,
+            ),
+        )
+        assert captured["n_genes"] == expected
+
+
+@pytest.mark.asyncio
+async def test_leiden_pca_uses_every_gene_when_hvg_restriction_is_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without a stored PCA, leiden's PCA must not fall back to the HVG mask."""
+    monkeypatch.setattr(sd, "export_analysis_result", lambda *_a, **_k: [])
+    source = _log_normalized_with_hvgs()
+    expected = sc.pp.pca(source.X.copy(), n_comps=30, random_state=0)
+    ctx = _StoreCtx(source)
+
+    await sd.identify_spatial_domains(
+        "d",
+        ctx,
+        SpatialDomainParameters(
+            method="leiden", use_highly_variable=False, refine_domains=False
+        ),
+    )
+
+    np.testing.assert_array_equal(ctx.adata.obsm["X_pca"], expected)
+
+
 # ---------------------------------------------------------------- GraphST
 
 
@@ -388,3 +468,32 @@ def test_schema_states_effective_defaults_and_applicability() -> None:
     assert "graphst_refinement=True" in fields["graphst_radius"].description
     assert "Ignored by leiden" in fields["n_domains"].description
     assert "Not used by graphst" in fields["resolution"].description
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flavor", ["leidenalg", "igraph"])
+async def test_domain_leiden_flavor_reaches_scanpy(
+    monkeypatch: pytest.MonkeyPatch, flavor: str
+) -> None:
+    calls: list[dict] = []
+
+    def _leiden(a, **kwargs):
+        calls.append(kwargs)
+        a.obs[kwargs["key_added"]] = ["0"] * a.n_obs
+
+    adata = _pca_adata()
+    adata.obsm["spatial"] = _visium_pixels()[:80]
+    sc.pp.neighbors(adata, n_neighbors=15, use_rep="X_pca")
+    monkeypatch.setattr(sd.sc.tl, "leiden", _leiden)
+    _, _, stats = await sd._identify_domains_clustering(
+        adata,
+        SpatialDomainParameters(method="leiden", cluster_leiden_flavor=flavor),
+        _Ctx(),
+    )
+    if flavor == "leidenalg":
+        assert set(calls[0]) == {"resolution", "key_added"}
+        assert "leiden_flavor" not in stats
+    else:
+        assert calls[0]["flavor"] == "igraph" and calls[0]["n_iterations"] == 2
+        assert calls[0]["directed"] is False
+        assert stats["leiden_flavor"] == "igraph"

@@ -501,6 +501,43 @@ def shallow_copy_adata(adata: "ad.AnnData") -> "ad.AnnData":
     return adata_new
 
 
+def annotation_candidate(adata: "ad.AnnData") -> "ad.AnnData":
+    """Copy ``adata`` for a tool that only adds annotations to it.
+
+    Tools that publish a candidate with ``set_adata`` once every step has
+    succeeded used ``adata.copy()``, duplicating X, raw and every layer,
+    although they only add or replace obs columns and obsm, obsp and uns
+    entries. The candidate shares the matrices and the values of obsm, obsp,
+    varm and varp, and owns its obs, var, uns and attribute containers, so
+    adding, replacing or deleting entries leaves ``adata`` unchanged.
+
+    Use it only where nothing writes into a shared matrix in place.
+    """
+    from copy import deepcopy
+
+    import anndata as ad
+
+    candidate = ad.AnnData(
+        X=adata.X,
+        obs=adata.obs.copy(),
+        var=adata.var.copy(),
+        uns=deepcopy(adata.uns),
+        obsm=dict(adata.obsm.items()),
+        varm=dict(adata.varm.items()),
+        obsp=dict(adata.obsp.items()),
+        varp=dict(adata.varp.items()),
+        layers=dict(adata.layers.items()),
+    )
+    if adata.raw is not None:
+        candidate._raw = ad.Raw(
+            candidate,
+            X=adata.raw.X,
+            var=adata.raw.var.copy(),
+            varm=dict(adata.raw.varm.items()),
+        )
+    return candidate
+
+
 _VELOVI_REQUIRED_KEYS: tuple[str, ...] = (
     "velovi_obs_names",
     "velovi_gene_names",
