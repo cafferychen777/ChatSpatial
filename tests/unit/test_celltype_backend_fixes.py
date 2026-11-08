@@ -852,7 +852,6 @@ def test_tangram_deconvolution_is_reproducible_across_processes(tmp_path):
     import os
     import subprocess
     import sys
-
     from pathlib import Path
 
     pytest.importorskip("tangram")
