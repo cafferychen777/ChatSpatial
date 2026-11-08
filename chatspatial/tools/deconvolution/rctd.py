@@ -5,6 +5,9 @@ RCTD performs robust decomposition of cell type mixtures using either
 the original spacexr R package or the rctd-py PyTorch implementation.
 """
 
+import os
+import re
+import socket
 import subprocess
 import tempfile
 import warnings
@@ -263,6 +266,33 @@ def align_rctd_weights_to_spots(
     return aligned.reindex(expected, fill_value=0.0), analyzed
 
 
+# spacexr runs its fits on PSOCK clusters (parallel::makeCluster). R fixes one
+# port per process when the parallel package loads: 11000-11999, drawn from a
+# fresh process's time-and-PID RNG state. Every cluster of that process reuses
+# it, so two RCTD runs on one node collide with probability about 1/1000 per
+# pair (on a 12-task array, about 6%), and the run whose cluster starts second
+# fails with "port ... cannot be opened". Each worker therefore receives a port
+# the operating system reports free, through R_PARALLEL_PORT, from the far
+# larger ephemeral range. A port taken between that check and R's bind is
+# retried with a new port: the worker replays the same seeded input bundle, so
+# the retry reproduces the run exactly.
+_RCTD_PORT_ATTEMPTS = 3
+# R reports a taken port this way from both socketConnection (sequential
+# cluster setup, as a warning) and serverSocket (parallel setup, in the error).
+_R_PORT_CLASH = re.compile(r"port \d+ cannot be opened")
+
+
+def free_tcp_port() -> int:
+    """Return a TCP port that no socket on this host is bound to right now.
+
+    The port is chosen by the operating system (bind to port 0) on every
+    interface, as R's serverSocket binds, and released before returning.
+    """
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("", 0))
+        return int(sock.getsockname()[1])
+
+
 def _run_rctd_subprocess(
     robjects: Any,
     input_path: Path,
@@ -294,23 +324,31 @@ def _run_rctd_subprocess(
         *library_paths,
     ]
 
-    try:
-        with log_path.open("w", encoding="utf-8") as log_file:
-            completed = subprocess.run(
-                command,
-                stdin=subprocess.DEVNULL,
-                stdout=log_file,
-                stderr=subprocess.STDOUT,
-                check=False,
-            )
-    except OSError as exc:
-        raise ProcessingError(f"Could not start the RCTD R subprocess: {exc}") from exc
-
-    if completed.returncode != 0:
+    for attempt in range(1, _RCTD_PORT_ATTEMPTS + 1):
+        env = {**os.environ, "R_PARALLEL_PORT": str(free_tcp_port())}
         try:
-            details = log_path.read_text(encoding="utf-8", errors="replace")[-4000:]
+            with log_path.open("w", encoding="utf-8") as log_file:
+                completed = subprocess.run(
+                    command,
+                    stdin=subprocess.DEVNULL,
+                    stdout=log_file,
+                    stderr=subprocess.STDOUT,
+                    check=False,
+                    env=env,
+                )
+        except OSError as exc:
+            raise ProcessingError(
+                f"Could not start the RCTD R subprocess: {exc}"
+            ) from exc
+        if completed.returncode == 0:
+            break
+        try:
+            details = log_path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             details = ""
+        if attempt < _RCTD_PORT_ATTEMPTS and _R_PORT_CLASH.search(details):
+            continue
+        details = details[-4000:]
         message = f"RCTD R subprocess exited with status {completed.returncode}"
         if details := details.strip():
             message = f"{message}:\n{details}"

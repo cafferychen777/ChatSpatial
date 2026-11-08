@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 from contextlib import contextmanager
 from dataclasses import replace
@@ -274,6 +275,103 @@ def test_rctd_subprocess_routes_worker_output_to_request_log(
     assert captured["stderr"] == subprocess.STDOUT
     assert captured["check"] is False
     assert log_path.read_text(encoding="utf-8") == "worker output\n"
+    # spacexr's PSOCK clusters listen on R_PARALLEL_PORT, chosen per run.
+    assert int(captured["env"]["R_PARALLEL_PORT"]) > 0
+    assert captured["env"]["PATH"] == os.environ["PATH"]
+
+
+def test_free_tcp_port_returns_a_port_that_can_be_bound():
+    import socket
+
+    ports = {rctd_module.free_tcp_port() for _ in range(5)}
+    assert all(0 < port < 65536 for port in ports)
+    port = ports.pop()
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(("", port))
+        sock.listen()
+
+
+def _subprocess_paths(tmp_path: Path):
+    rscript = tmp_path / "Rscript"
+    rscript.touch()
+    input_path = tmp_path / "input.rds"
+    input_path.touch()
+
+    class _R:
+        def __call__(self, expression: str):
+            return [] if expression == ".libPaths()" else [str(rscript)]
+
+    return SimpleNamespace(r=_R()), input_path
+
+
+def test_rctd_subprocess_retries_a_port_clash_with_a_new_port(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    robjects, input_path = _subprocess_paths(tmp_path)
+    output_path = tmp_path / "output.rds"
+    log_path = tmp_path / "rctd.log"
+    ports = iter([11730, 41001])
+    monkeypatch.setattr(rctd_module, "free_tcp_port", lambda: next(ports))
+    seen: list[str] = []
+
+    def _run(_command, **kwargs):
+        seen.append(kwargs["env"]["R_PARALLEL_PORT"])
+        if len(seen) == 1:
+            kwargs["stdout"].write(
+                "Error in socketConnection(...) : cannot open the connection\n"
+                "In addition: Warning message:\n  port 11730 cannot be opened\n"
+            )
+            return SimpleNamespace(returncode=1)
+        kwargs["stdout"].write("worker output\n")
+        output_path.touch()
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(rctd_module.subprocess, "run", _run)
+
+    rctd_module._run_rctd_subprocess(
+        robjects, input_path, output_path, log_path, "full"
+    )
+
+    assert seen == ["11730", "41001"]
+    assert log_path.read_text(encoding="utf-8") == "worker output\n"
+
+
+def test_rctd_subprocess_does_not_retry_other_failures_or_endless_clashes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    robjects, input_path = _subprocess_paths(tmp_path)
+    output_path = tmp_path / "output.rds"
+    log_path = tmp_path / "rctd.log"
+    calls: list[int] = []
+
+    def _run_other(_command, **kwargs):
+        calls.append(1)
+        kwargs["stdout"].write("Error: reference has too few cells\n")
+        return SimpleNamespace(returncode=1)
+
+    monkeypatch.setattr(rctd_module.subprocess, "run", _run_other)
+    with pytest.raises(ProcessingError, match="too few cells"):
+        rctd_module._run_rctd_subprocess(
+            robjects, input_path, output_path, log_path, "full"
+        )
+    assert len(calls) == 1
+
+    calls.clear()
+
+    def _run_clash(_command, **kwargs):
+        calls.append(1)
+        kwargs["stdout"].write("  port 11730 cannot be opened\n")
+        return SimpleNamespace(returncode=1)
+
+    monkeypatch.setattr(rctd_module.subprocess, "run", _run_clash)
+    with pytest.raises(ProcessingError, match="port 11730 cannot be opened"):
+        rctd_module._run_rctd_subprocess(
+            robjects, input_path, output_path, log_path, "full"
+        )
+    assert len(calls) == rctd_module._RCTD_PORT_ATTEMPTS
 
 
 def test_rctd_subprocess_surfaces_bounded_failure_log(
