@@ -33,7 +33,10 @@ MODEL_SOURCES = {
     models.ConditionComparisonParameters: ["tools/condition_comparison.py"],
     models.TrajectoryParameters: ["tools/trajectory.py"],
     models.RNAVelocityParameters: ["tools/velocity.py"],
-    models.SpatialDomainParameters: ["tools/spatial_domains.py"],
+    models.SpatialDomainParameters: [
+        "tools/spatial_domains.py",
+        "tools/domain_selection.py",
+    ],
     models.SpatialVariableGenesParameters: ["tools/spatial_genes.py"],
     models.SpatialStatisticsParameters: ["tools/spatial_statistics.py"],
     models.RegistrationParameters: ["tools/spatial_registration.py"],
