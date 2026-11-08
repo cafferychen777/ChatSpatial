@@ -853,13 +853,21 @@ def test_tangram_deconvolution_is_reproducible_across_processes(tmp_path):
     import subprocess
     import sys
 
+    from pathlib import Path
+
     pytest.importorskip("tangram")
     script = tmp_path / "run.py"
     script.write_text(_TANGRAM_RUN)
+    # A script's sys.path starts at its own directory, so without this the
+    # child imports whichever chatspatial is installed, not the tree under test.
+    repo_root = str(Path(__file__).resolve().parents[2])
+    python_path = os.pathsep.join(
+        p for p in (repo_root, os.environ.get("PYTHONPATH", "")) if p
+    )
     results = []
     for hash_seed in ("1", "2"):
         out = tmp_path / f"p{hash_seed}.npy"
-        env = {**os.environ, "PYTHONHASHSEED": hash_seed}
+        env = {**os.environ, "PYTHONHASHSEED": hash_seed, "PYTHONPATH": python_path}
         completed = subprocess.run(
             [sys.executable, str(script), str(out)],
             env=env,
