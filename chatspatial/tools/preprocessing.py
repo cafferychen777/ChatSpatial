@@ -2,6 +2,7 @@
 Preprocessing tools for spatial transcriptomics data.
 """
 
+import json
 from typing import Any
 
 import numpy as np
@@ -556,6 +557,9 @@ async def _preserve_raw_counts(
         )
 
     adata.uns["preprocessing"] = {
+        # The full parameter set, so analyses that re-run this recipe on
+        # resampled counts (spatial-domain parameter selection) can replay it.
+        "parameters": json.dumps(params.model_dump(mode="json")),
         "normalization": params.normalization,
         "raw_preserved": True,
         "counts_layer": True,

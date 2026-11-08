@@ -332,6 +332,11 @@ class SpatialDomainResult(BaseAnalysisResult):
     embeddings_key: Optional[str] = (
         None  # Key in adata.obsm where embeddings are stored
     )
+    # Set only when parameter_selection='count_split' chose the configuration:
+    # the chosen parameter values and the held-out scores of the call's own
+    # configuration and of the chosen one. The full candidate table is in
+    # statistics['parameter_selection'] and adata.uns.
+    parameter_selection: Optional[dict[str, Any]] = None
 
     # Detailed statistics - excluded from MCP response
     statistics: SkipJsonSchema[dict[str, Any]] = Field(

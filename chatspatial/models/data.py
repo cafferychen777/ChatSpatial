@@ -1680,6 +1680,26 @@ class SpatialDomainParameters(StrictParameters):
         ),
     )
 
+    parameter_selection: Literal["none", "count_split"] = Field(
+        default="none",
+        description=(
+            "'count_split' chooses this method's nuisance parameters without "
+            "annotations: it splits every integer count into a 70% training "
+            "and a 30% test share, fits a small grid of configurations on the "
+            "training share and keeps the one whose domains best predict the "
+            "held-out counts. The domain count of the call (n_domains, or the "
+            "resolution for leiden/louvain/banksy) is held fixed. Needs integer "
+            "counts; costs one fit per candidate (5 for spagcn/stagate, 12 "
+            "graphst, 15 leiden/louvain, 18 banksy; not aestetik). The "
+            "candidate table is returned in parameter_selection."
+        ),
+    )
+    parameter_selection_seed: int = Field(
+        default=0,
+        ge=0,
+        description="Seed of the count split (parameter_selection='count_split' only).",
+    )
+
     # Clustering-specific parameters for leiden/louvain methods
     cluster_n_neighbors: Optional[int] = Field(
         default=None,

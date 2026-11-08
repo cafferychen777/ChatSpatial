@@ -50,6 +50,7 @@ from ..utils.exceptions import (
 )
 from ..utils.mcp_utils import suppress_output
 from ..utils.results_export import export_analysis_result
+from .domain_selection import TRAINING_MEMO
 
 if TYPE_CHECKING:
     from ..spatial_mcp_adapter import ToolContext
@@ -326,6 +327,166 @@ async def _prepare_domain_input(
     return _expression_copy(adata, hvg_mask), "adata.X"
 
 
+async def _run_domain_backend(
+    adata: Any, params: SpatialDomainParameters, ctx: "ToolContext"
+) -> tuple[Any, str | None, dict[str, Any], Any, str]:
+    """Fit one configuration on ``adata`` without modifying it.
+
+    Returns:
+        Domain labels, embeddings key, backend statistics, the embedding (or
+        None) and a label naming the input representation.
+    """
+    # =================================================================
+    # MEMORY OPTIMIZATION: Create the backend working copy exactly once
+    # =================================================================
+    # Strategy:
+    # 1. Determine gene subset (HVG mask) BEFORE copying
+    # 2. Check data quality on original (no copy needed for read-only checks)
+    # 3. Create single working copy with final gene selection
+    # 4. Pass to methods WITHOUT additional copying (they receive independent data)
+    # =================================================================
+
+    from scipy.sparse import issparse
+
+    # Step 1: Determine gene subset (no copy yet)
+    use_hvg = params.use_highly_variable and "highly_variable" in adata.var.columns
+    if params.use_highly_variable and "highly_variable" not in adata.var.columns:
+        logger.warning(
+            "use_highly_variable=True but 'highly_variable' "
+            "column not found in adata.var. "
+            "Using all genes instead."
+        )
+    hvg_mask = adata.var["highly_variable"] if use_hvg else None
+    if (
+        params.method == "spagcn"
+        and params.use_highly_variable
+        and "use_highly_variable" in params.model_fields_set
+    ):
+        await ctx.warning(
+            "SpaGCN filters genes itself and receives all genes of the "
+            "counts, so use_highly_variable=True was not applied."
+        )
+
+    # Steps 2-3: Hand each backend the representation it documents, and
+    # create the working copy EXACTLY ONCE with the final gene selection.
+    adata_subset, input_representation = await _prepare_domain_input(
+        adata, params.method, hvg_mask, ctx
+    )
+    if (
+        hvg_mask is None
+        and params.method in _READS_HVG_COLUMN
+        and "highly_variable" in adata_subset.var.columns
+    ):
+        # use_highly_variable=False asks for every gene, but these backends
+        # restrict themselves to the marked genes whenever the column exists.
+        del adata_subset.var["highly_variable"]
+
+    # Step 4: In-place data cleaning (no additional copy)
+    # Ensure float type for algorithm compatibility
+    if adata_subset.X.dtype != np.float32 and adata_subset.X.dtype != np.float64:
+        adata_subset.X = adata_subset.X.astype(np.float32)
+
+    # Handle NaN/Inf values in-place
+    if issparse(adata_subset.X):
+        if adata_subset.X.data.size > 0 and (
+            np.any(np.isnan(adata_subset.X.data))
+            or np.any(np.isinf(adata_subset.X.data))
+        ):
+            await ctx.warning(
+                "Found NaN or infinite values in sparse data, replacing with 0"
+            )
+            adata_subset.X.data = np.nan_to_num(
+                adata_subset.X.data, nan=0.0, posinf=0.0, neginf=0.0
+            )
+    else:
+        if np.any(np.isnan(adata_subset.X)) or np.any(np.isinf(adata_subset.X)):
+            await ctx.warning("Found NaN or infinite values in data, replacing with 0")
+            adata_subset.X = np.nan_to_num(
+                adata_subset.X, nan=0.0, posinf=0.0, neginf=0.0
+            )
+
+    # NOTE: Removed redundant HVG check (lines 154-159 in original)
+    # HVG selection is now handled above in Step 3, avoiding duplicate copy
+
+    # Identify domains based on method
+    # A resolution-driven backend cannot hit an exact domain count. Say so
+    # rather than silently returning a different number than was asked for.
+    count_control = _domain_count_control(params)
+    if count_control is not None and "n_domains" in params.model_fields_set:
+        await ctx.warning(
+            f"{params.method} clusters by {count_control}="
+            f"{getattr(params, count_control)} and cannot target an exact "
+            f"domain count, so n_domains={params.n_domains} is ignored. "
+            f"Adjust {count_control} to change how many domains are found."
+        )
+
+    if params.method == "spagcn":
+        domain_labels, embeddings_key, statistics = await _identify_domains_spagcn(
+            adata_subset, params, ctx
+        )
+    elif params.method in ["leiden", "louvain"]:
+        (
+            domain_labels,
+            embeddings_key,
+            statistics,
+        ) = await _identify_domains_clustering(adata_subset, params, ctx)
+    elif params.method == "stagate":
+        domain_labels, embeddings_key, statistics = await _identify_domains_stagate(
+            adata_subset, params, ctx
+        )
+    elif params.method == "graphst":
+        domain_labels, embeddings_key, statistics = await _identify_domains_graphst(
+            adata_subset, params, ctx
+        )
+    elif params.method == "banksy":
+        domain_labels, embeddings_key, statistics = await _identify_domains_banksy(
+            adata_subset, params, ctx
+        )
+    elif params.method == "aestetik":
+        (
+            domain_labels,
+            embeddings_key,
+            statistics,
+        ) = await _identify_domains_aestetik(adata_subset, params, ctx)
+    else:
+        raise ParameterError(
+            f"Unsupported method: {params.method}. Available methods: spagcn, leiden, louvain, stagate, graphst, banksy, aestetik"
+        )
+
+    embedding = (
+        adata_subset.obsm[embeddings_key]
+        if embeddings_key and embeddings_key in adata_subset.obsm
+        else None
+    )
+    del adata_subset
+    return domain_labels, embeddings_key, statistics, embedding, input_representation
+
+
+async def _run_backend_labels(
+    adata: Any, params: SpatialDomainParameters, ctx: "ToolContext"
+) -> Any:
+    """Unrefined labels of one configuration fitted on ``adata`` (selection candidates)."""
+    labels, _, _, _, _ = await _run_domain_backend(adata, params, ctx)
+    return np.asarray(labels)
+
+
+def _refine_labels(labels: np.ndarray, adata: Any, threshold: float) -> np.ndarray:
+    """The package refinement applied to bare labels on ``adata``'s coordinates."""
+    import anndata as ad
+
+    spatial_key = get_spatial_key(adata)
+    shell = ad.AnnData(
+        obs=pd.DataFrame(
+            {"labels": pd.Categorical(np.asarray(labels).astype(str))},
+            index=[str(i) for i in range(len(labels))],
+        )
+    )
+    shell.obsm["spatial"] = np.asarray(adata.obsm[spatial_key])
+    return np.asarray(
+        _refine_spatial_domains(shell, "labels", threshold=threshold)
+    ).astype(str)
+
+
 async def identify_spatial_domains(
     data_id: str,
     ctx: "ToolContext",
@@ -364,131 +525,26 @@ async def identify_spatial_domains(
         if spatial_key is None:
             raise DataNotFoundError("No spatial coordinates found in the dataset")
 
-        # =================================================================
-        # MEMORY OPTIMIZATION: Create the backend working copy exactly once
-        # =================================================================
-        # Strategy:
-        # 1. Determine gene subset (HVG mask) BEFORE copying
-        # 2. Check data quality on original (no copy needed for read-only checks)
-        # 3. Create single working copy with final gene selection
-        # 4. Pass to methods WITHOUT additional copying (they receive independent data)
-        # =================================================================
+        selection = None
+        if params.parameter_selection == "count_split":
+            from .domain_selection import select_parameters_count_split
 
-        from scipy.sparse import issparse
-
-        # Step 1: Determine gene subset (no copy yet)
-        use_hvg = params.use_highly_variable and "highly_variable" in adata.var.columns
-        if params.use_highly_variable and "highly_variable" not in adata.var.columns:
-            logger.warning(
-                "use_highly_variable=True but 'highly_variable' "
-                "column not found in adata.var. "
-                "Using all genes instead."
+            selection = await select_parameters_count_split(
+                adata,
+                params,
+                ctx,
+                run_backend=_run_backend_labels,
+                refine=_refine_labels,
             )
-        hvg_mask = adata.var["highly_variable"] if use_hvg else None
-        if (
-            params.method == "spagcn"
-            and params.use_highly_variable
-            and "use_highly_variable" in params.model_fields_set
-        ):
-            await ctx.warning(
-                "SpaGCN filters genes itself and receives all genes of the "
-                "counts, so use_highly_variable=True was not applied."
-            )
+            params = selection.params
 
-        # Steps 2-3: Hand each backend the representation it documents, and
-        # create the working copy EXACTLY ONCE with the final gene selection.
-        adata_subset, input_representation = await _prepare_domain_input(
-            adata, params.method, hvg_mask, ctx
-        )
-        if (
-            hvg_mask is None
-            and params.method in _READS_HVG_COLUMN
-            and "highly_variable" in adata_subset.var.columns
-        ):
-            # use_highly_variable=False asks for every gene, but these backends
-            # restrict themselves to the marked genes whenever the column exists.
-            del adata_subset.var["highly_variable"]
-
-        # Step 4: In-place data cleaning (no additional copy)
-        # Ensure float type for algorithm compatibility
-        if adata_subset.X.dtype != np.float32 and adata_subset.X.dtype != np.float64:
-            adata_subset.X = adata_subset.X.astype(np.float32)
-
-        # Handle NaN/Inf values in-place
-        if issparse(adata_subset.X):
-            if adata_subset.X.data.size > 0 and (
-                np.any(np.isnan(adata_subset.X.data))
-                or np.any(np.isinf(adata_subset.X.data))
-            ):
-                await ctx.warning(
-                    "Found NaN or infinite values in sparse data, replacing with 0"
-                )
-                adata_subset.X.data = np.nan_to_num(
-                    adata_subset.X.data, nan=0.0, posinf=0.0, neginf=0.0
-                )
-        else:
-            if np.any(np.isnan(adata_subset.X)) or np.any(np.isinf(adata_subset.X)):
-                await ctx.warning(
-                    "Found NaN or infinite values in data, replacing with 0"
-                )
-                adata_subset.X = np.nan_to_num(
-                    adata_subset.X, nan=0.0, posinf=0.0, neginf=0.0
-                )
-
-        # NOTE: Removed redundant HVG check (lines 154-159 in original)
-        # HVG selection is now handled above in Step 3, avoiding duplicate copy
-
-        # Identify domains based on method
-        # A resolution-driven backend cannot hit an exact domain count. Say so
-        # rather than silently returning a different number than was asked for.
-        count_control = _domain_count_control(params)
-        if count_control is not None and "n_domains" in params.model_fields_set:
-            await ctx.warning(
-                f"{params.method} clusters by {count_control}="
-                f"{getattr(params, count_control)} and cannot target an exact "
-                f"domain count, so n_domains={params.n_domains} is ignored. "
-                f"Adjust {count_control} to change how many domains are found."
-            )
-
-        if params.method == "spagcn":
-            domain_labels, embeddings_key, statistics = await _identify_domains_spagcn(
-                adata_subset, params, ctx
-            )
-        elif params.method in ["leiden", "louvain"]:
-            (
-                domain_labels,
-                embeddings_key,
-                statistics,
-            ) = await _identify_domains_clustering(adata_subset, params, ctx)
-        elif params.method == "stagate":
-            domain_labels, embeddings_key, statistics = await _identify_domains_stagate(
-                adata_subset, params, ctx
-            )
-        elif params.method == "graphst":
-            domain_labels, embeddings_key, statistics = await _identify_domains_graphst(
-                adata_subset, params, ctx
-            )
-        elif params.method == "banksy":
-            domain_labels, embeddings_key, statistics = await _identify_domains_banksy(
-                adata_subset, params, ctx
-            )
-        elif params.method == "aestetik":
-            (
-                domain_labels,
-                embeddings_key,
-                statistics,
-            ) = await _identify_domains_aestetik(adata_subset, params, ctx)
-        else:
-            raise ParameterError(
-                f"Unsupported method: {params.method}. Available methods: spagcn, leiden, louvain, stagate, graphst, banksy, aestetik"
-            )
-
-        embedding = (
-            adata_subset.obsm[embeddings_key]
-            if embeddings_key and embeddings_key in adata_subset.obsm
-            else None
-        )
-        del adata_subset
+        (
+            domain_labels,
+            embeddings_key,
+            statistics,
+            embedding,
+            input_representation,
+        ) = await _run_domain_backend(adata, params, ctx)
 
         # Build the published result on a candidate of the source. Backend
         # workspaces are intentionally isolated above; this second boundary
@@ -498,6 +554,10 @@ async def identify_spatial_domains(
         # source matrices instead of copying them.
         adata = annotation_candidate(adata)
         statistics["input_representation"] = input_representation
+        if selection is not None:
+            # The full candidate table travels with the result for transparency,
+            # as JSON so the record survives an H5AD round trip.
+            statistics["parameter_selection"] = selection.to_json()
 
         # Store domain labels in the result candidate
         # Suffix encodes method + distinguishing param for coexistence
@@ -553,6 +613,11 @@ async def identify_spatial_domains(
                 "n_domains": params.n_domains,
                 "resolution": params.resolution,
                 "refine_domains": params.refine_domains,
+                **(
+                    {"parameter_selection": "count_split"}
+                    if selection is not None
+                    else {}
+                ),
             },
             results_keys=results_keys,
             statistics=statistics,
@@ -570,6 +635,7 @@ async def identify_spatial_domains(
             refined_domain_key=refined_domain_key,
             statistics=statistics,
             embeddings_key=embeddings_key,
+            parameter_selection=(selection.brief() if selection is not None else None),
         )
         await ctx.set_adata(data_id, adata)
         return result
@@ -1148,6 +1214,27 @@ async def _identify_domains_stagate(
         raise ProcessingError(f"STAGATE execution failed: {e}") from e
 
 
+def _graphst_training_key(
+    adata: Any, params: SpatialDomainParameters, device: str
+) -> str:
+    """Identity of a GraphST training: its input matrix, coordinates, seed and device."""
+    import hashlib
+
+    from scipy.sparse import issparse
+
+    h = hashlib.sha1()
+    X = adata.X
+    if issparse(X):
+        X = X.tocsr()
+        for part in (X.data, X.indices, X.indptr):
+            h.update(np.ascontiguousarray(part).tobytes())
+    else:
+        h.update(np.ascontiguousarray(X).tobytes())
+    h.update(np.ascontiguousarray(adata.obsm["spatial"]).tobytes())
+    h.update(f"{params.graphst_random_seed}|{device}|{adata.shape}".encode())
+    return h.hexdigest()
+
+
 async def _identify_domains_graphst(
     adata: Any, params: SpatialDomainParameters, ctx: "ToolContext"
 ) -> tuple:
@@ -1200,36 +1287,50 @@ async def _identify_domains_graphst(
         # scanpy stores each algorithm's labels under its own name.
         community_key = params.graphst_clustering_method
 
-        # Initialize model
-        model = GraphST(
-            adata_graphst,
-            device=device,
-            random_seed=params.graphst_random_seed,
+        # During count-split parameter selection, candidates that differ only
+        # in clustering or refinement share one training on the same input.
+        memo = TRAINING_MEMO.get()
+        memo_key = (
+            _graphst_training_key(adata_graphst, params, device_str)
+            if memo is not None
+            else None
         )
+        if memo is not None and memo_key in memo:
+            adata_graphst.obsm["emb"] = memo[memo_key].copy()
+        else:
+            # Initialize model
+            model = GraphST(
+                adata_graphst,
+                device=device,
+                random_seed=params.graphst_random_seed,
+            )
 
-        timeout_seconds = _resolve_timeout(params)
+            timeout_seconds = _resolve_timeout(params)
 
-        graphst_seed = params.graphst_random_seed
-        fix_seed = require_module(
-            "GraphST",
-            "GraphST.preprocess",
-            ctx,
-            feature="GraphST spatial domain identification",
-        ).fix_seed
+            graphst_seed = params.graphst_random_seed
+            fix_seed = require_module(
+                "GraphST",
+                "GraphST.preprocess",
+                ctx,
+                feature="GraphST spatial domain identification",
+            ).fix_seed
 
-        def _train_graphst():
-            # Training runs in a freshly spawned process whose NumPy and torch
-            # generators are unseeded; GraphST draws a feature permutation
-            # every epoch and initializes weights there, so seed it in-process.
-            fix_seed(graphst_seed)
-            with suppress_output():
-                return model.train()
+            def _train_graphst():
+                # Training runs in a freshly spawned process whose NumPy and
+                # torch generators are unseeded; GraphST draws a feature
+                # permutation every epoch and initializes weights there, so
+                # seed it in-process.
+                fix_seed(graphst_seed)
+                with suppress_output():
+                    return model.train()
 
-        adata_graphst = await run_sync_with_timeout(
-            _train_graphst,
-            timeout=timeout_seconds,
-            process_name="chatspatial-graphst",
-        )
+            adata_graphst = await run_sync_with_timeout(
+                _train_graphst,
+                timeout=timeout_seconds,
+                process_name="chatspatial-graphst",
+            )
+            if memo is not None:
+                memo[memo_key] = np.asarray(adata_graphst.obsm["emb"]).copy()
 
         # GraphST writes its embedding to the bare obsm key "emb"; publish it
         # under the X_<method> name every other backend here uses so a second
