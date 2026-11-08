@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import functools
+import os
 import threading
 from collections.abc import Awaitable, Callable, Coroutine
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import suppress
 from functools import lru_cache
 from multiprocessing.connection import Connection
@@ -29,6 +32,63 @@ _TOOL_BODY_LOCK = threading.Lock()
 # Held while code seeds and draws from NumPy's process-global RNG, so that two
 # concurrent tool bodies cannot interleave their draws.
 GLOBAL_RNG_LOCK = threading.RLock()
+
+# Stack size of the threads that run tool bodies and blocking work. A new
+# thread's stack otherwise follows RLIMIT_STACK, and glibc falls back to 2 MiB
+# when it is unlimited (`ulimit -s unlimited`, common on clusters). OpenBLAS's
+# recursive LU (dgetrf_parallel, reached from CellRank's GPCCA through SciPy)
+# overflows 2 MiB and the process segfaults; the main thread, where tool
+# bodies ran before they moved off the event loop, has no such cap. The stack
+# is reserved address space: its pages are committed only when touched.
+TOOL_THREAD_STACK_SIZE = 64 * 1024 * 1024
+_STACK_SIZE_LOCK = threading.Lock()
+
+
+class LargeStackThreadPoolExecutor(ThreadPoolExecutor):
+    """A ThreadPoolExecutor whose worker threads get a fixed, large stack.
+
+    ``threading.stack_size`` applies to threads started after it is set, and a
+    ThreadPoolExecutor starts its threads inside ``submit``. The size is set
+    around ``submit`` only and then restored, so threads that other libraries
+    start keep their usual stack.
+    """
+
+    def __init__(self, *args: Any, stack_size: int, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.stack_size = int(stack_size)
+
+    def submit(self, fn: Callable[..., T], /, *args: Any, **kwargs: Any) -> Future[T]:
+        with _STACK_SIZE_LOCK:
+            try:
+                previous = threading.stack_size(self.stack_size)
+            except (ValueError, RuntimeError):  # pragma: no cover - unsupported
+                return super().submit(fn, *args, **kwargs)
+            try:
+                return super().submit(fn, *args, **kwargs)
+            finally:
+                threading.stack_size(previous)
+
+
+def _new_tool_executor(name: str) -> LargeStackThreadPoolExecutor:
+    # Same worker cap as asyncio's default executor.
+    return LargeStackThreadPoolExecutor(
+        max_workers=min(32, (os.cpu_count() or 1) + 4),
+        thread_name_prefix=f"chatspatial-{name}",
+        stack_size=TOOL_THREAD_STACK_SIZE,
+    )
+
+
+@lru_cache(maxsize=None)
+def tool_executor(role: str = "blocking") -> LargeStackThreadPoolExecutor:
+    """Return the shared large-stack executor for ``role``.
+
+    Tool bodies (``"body"``) and the blocking calls they make (``"blocking"``)
+    use separate pools, so a body waiting on a blocking call can never
+    exhaust the pool that call needs.
+    """
+    if role not in ("body", "blocking"):
+        raise ValueError(f"Unknown executor role: {role!r}")
+    return _new_tool_executor(role)
 
 
 @lru_cache(maxsize=1)
@@ -133,7 +193,7 @@ async def run_coroutine_off_loop(
         with _TOOL_BODY_LOCK:
             return asyncio.run(body())
 
-    future = session.run_in_executor(None, context.run, run_body)
+    future = session.run_in_executor(tool_executor("body"), context.run, run_body)
     cancelled: asyncio.CancelledError | None = None
     # The shielded scope stops AnyIO (the MCP SDK's request cancellation)
     # from re-delivering cancellation while we wait; asyncio.shield keeps a
@@ -153,8 +213,14 @@ async def run_coroutine_off_loop(
 
 
 async def run_sync(function: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs) -> T:
-    """Run blocking work without occupying the MCP event-loop thread."""
-    return await asyncio.to_thread(function, *args, **kwargs)
+    """Run blocking work without occupying the calling event loop's thread.
+
+    Like :func:`asyncio.to_thread` (context variables are propagated), but on
+    a thread with :data:`TOOL_THREAD_STACK_SIZE` of stack.
+    """
+    loop = asyncio.get_running_loop()
+    call = functools.partial(contextvars.copy_context().run, function, *args, **kwargs)
+    return await loop.run_in_executor(tool_executor("blocking"), call)
 
 
 def _run_pickled_callable(serialized: bytes, sender: Connection) -> None:
@@ -196,7 +262,9 @@ async def run_sync_with_timeout(
 
     import multiprocessing
 
-    serialized = await asyncio.to_thread(cloudpickle.dumps, function)
+    # Pickling recurses through the object graph, so it gets a large stack;
+    # the waits below only block in system calls.
+    serialized = await run_sync(cloudpickle.dumps, function)
     context = multiprocessing.get_context("spawn")
     receiver, sender = context.Pipe(duplex=False)
     process = context.Process(

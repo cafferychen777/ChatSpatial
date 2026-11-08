@@ -4,7 +4,6 @@ Cell type annotation tools for spatial transcriptomics data.
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 import logging
@@ -2996,7 +2995,7 @@ async def _cache_sctype_results(
             ):
                 json.dump(cache_data, file)
 
-        await asyncio.to_thread(_write_cache_file)
+        await run_sync(_write_cache_file)
 
         _store_memory_sctype_cache(cache_key, results)
     except Exception as e:

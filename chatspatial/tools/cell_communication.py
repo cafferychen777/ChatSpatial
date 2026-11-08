@@ -58,6 +58,7 @@ from ..utils.adata_utils import (
     get_spatial_key,
     to_dense,
 )
+from ..utils.async_utils import run_sync
 from ..utils.compute import top_n_desc_indices
 from ..utils.dependency_manager import require, require_module, validate_r_environment
 from ..utils.exceptions import (
@@ -1444,7 +1445,6 @@ async def _analyze_communication_cellphonedb(
             f"  - method='cellchat_r' (has built-in mouse/human databases)"
         )
 
-    import asyncio
     import os
     import tempfile
 
@@ -1540,7 +1540,7 @@ async def _analyze_communication_cellphonedb(
                     cache_dir = (
                         get_cache_dir() / "cellphonedb" / CELLPHONEDB_DATABASE_VERSION
                     )
-                    db_path = await asyncio.to_thread(
+                    db_path = await run_sync(
                         _ensure_cellphonedb_database,
                         str(cache_dir),
                     )
@@ -2379,7 +2379,6 @@ async def _analyze_communication_fastccc(
     Returns:
         CCCStorage with unified results
     """
-    import asyncio
     import glob
     import os
     import tempfile
@@ -2454,7 +2453,7 @@ async def _analyze_communication_fastccc(
             temp_adata.write_h5ad(counts_file)
 
             cache_dir = get_cache_dir() / "cellphonedb" / CELLPHONEDB_DATABASE_VERSION
-            database_dir = await asyncio.to_thread(
+            database_dir = await run_sync(
                 _ensure_fastccc_database_dir,
                 str(cache_dir),
             )
