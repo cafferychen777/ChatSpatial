@@ -16,7 +16,10 @@ from ..models.analysis import IntegrationResult
 from ..models.data import IntegrationParameters
 from ..utils.adata_utils import check_is_integer_counts
 from ..utils.async_utils import run_sync
-from ..utils.compute import ensure_highly_variable_genes
+from ..utils.compute import (
+    compute_umap_preserving_connectivities,
+    ensure_highly_variable_genes,
+)
 from ..utils.dependency_manager import require
 from ..utils.device_utils import get_accelerator
 from ..utils.exceptions import (
@@ -375,7 +378,7 @@ def _run_scvi_integration(
             "Ensure data is preprocessed and has ≥2 batches."
         ) from exc
 
-    sc.tl.umap(combined)
+    compute_umap_preserving_connectivities(combined)
     _store_integration_metadata(
         combined,
         method="scvi",
@@ -782,7 +785,7 @@ def integrate_multiple_samples(
         n_pcs=n_pcs,
         settings=method_settings,
     )
-    sc.tl.umap(combined)
+    compute_umap_preserving_connectivities(combined)
     _store_integration_metadata(
         combined,
         method=method,

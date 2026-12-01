@@ -251,6 +251,32 @@ def ensure_neighbors(
     return True
 
 
+def compute_umap_preserving_connectivities(
+    adata: "ad.AnnData",
+    **kwargs: Any,
+) -> None:
+    """Run ``sc.tl.umap`` without mutating the stored neighbor graph.
+
+    Scanpy <1.12 passes ``neighbors["connectivities"].tocoo()`` (``copy=False``)
+    into ``umap-learn``, whose ``simplicial_set_embedding`` zeroes small edge
+    weights in place on the shared CSR data buffer.
+    """
+    neighbors_meta = adata.uns.get("neighbors")
+    conn_key = (
+        neighbors_meta.get("connectivities_key", "connectivities")
+        if isinstance(neighbors_meta, dict)
+        else "connectivities"
+    )
+    saved_connectivities = (
+        adata.obsp[conn_key].copy() if conn_key in adata.obsp else None
+    )
+    try:
+        sc.tl.umap(adata, **kwargs)
+    finally:
+        if saved_connectivities is not None:
+            adata.obsp[conn_key] = saved_connectivities
+
+
 def ensure_umap(
     adata: "ad.AnnData",
     min_dist: float = 0.5,
@@ -276,7 +302,7 @@ def ensure_umap(
 
     ensure_neighbors(adata)
 
-    sc.tl.umap(
+    compute_umap_preserving_connectivities(
         adata,
         min_dist=min_dist,
         spread=spread,
