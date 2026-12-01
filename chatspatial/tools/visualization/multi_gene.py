@@ -90,7 +90,11 @@ async def create_spatial_interaction_visualization(
 
         # Create figure
         fig, ax = create_figure(
-            figsize=tuple(params.figure_size) if params.figure_size else (12, 10)
+            figsize=(
+                (params.figure_size[0], params.figure_size[1])
+                if params.figure_size
+                else (12, 10)
+            )
         )
 
         # Plot all cells as background

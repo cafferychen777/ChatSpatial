@@ -808,7 +808,11 @@ def _integrate_autocrine_detection(storage: CCCStorage, n_top: int) -> None:
                 if isinstance(pair_calls, pd.DataFrame)
                 else []
             )
-            if self_calls and len(pair_calls) == len(results):
+            if (
+                isinstance(pair_calls, pd.DataFrame)
+                and self_calls
+                and len(pair_calls) == len(results)
+            ):
                 # The backend's own call on the autocrine entry itself: same
                 # threshold and multiple-testing correction as n_significant.
                 mask = pair_calls[self_calls].to_numpy(dtype=bool).any(axis=1).copy()
@@ -1394,25 +1398,31 @@ def _write_cellphonedb_counts(
 
     import scipy.sparse as sp
 
-    is_sparse = sp.issparse(X)
-    matrix = sp.csc_matrix(X) if is_sparse else np.asarray(X)
-    if is_sparse:
+    sparse_matrix: sp.csc_matrix | None = None
+    dense_matrix: np.ndarray | None = None
+    if sp.issparse(X):
+        sparse_matrix = sp.csc_matrix(X)
         # Per-column slices of the buffers must hold each cell once.
-        matrix.sum_duplicates()
-    zero_text = str(matrix.dtype.type(0))
-    n_cells = matrix.shape[0]
+        sparse_matrix.sum_duplicates()
+        zero_text = str(sparse_matrix.dtype.type(0))
+        n_cells = sparse_matrix.shape[0]
+    else:
+        dense_matrix = np.asarray(X)
+        zero_text = str(dense_matrix.dtype.type(0))
+        n_cells = dense_matrix.shape[0]
 
     row_text = np.empty(n_cells, dtype=object)
     with open(path, "w", newline="") as f:
         writer = csv.writer(f, delimiter="\t")
         writer.writerow([""] + list(cell_codes))
         for i, gene_name in enumerate(var_names):
-            if is_sparse:
-                start, end = matrix.indptr[i], matrix.indptr[i + 1]
-                rows = matrix.indices[start:end]
-                values = matrix.data[start:end]
+            if sparse_matrix is not None:
+                start, end = sparse_matrix.indptr[i], sparse_matrix.indptr[i + 1]
+                rows = sparse_matrix.indices[start:end]
+                values = np.asarray(sparse_matrix.data[start:end])
             else:
-                column = matrix[:, i]
+                assert dense_matrix is not None
+                column = dense_matrix[:, i]
                 # -0.0 compares equal to 0 but is written "-0.0".
                 rows = np.flatnonzero((column != 0) | np.signbit(column))
                 values = column[rows]

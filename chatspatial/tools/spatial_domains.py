@@ -966,7 +966,7 @@ async def _identify_domains_clustering(
 
         domain_labels = adata.obs[key_added].astype(str)
 
-        statistics = {
+        statistics: dict[str, Any] = {
             "method": method_used,
             "resolution": params.resolution,
             "n_neighbors": n_neighbors,

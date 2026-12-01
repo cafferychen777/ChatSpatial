@@ -738,7 +738,7 @@ def draw_tissue_image(
     adata: ad.AnnData,
     ax: plt.Axes,
     params: VisualizationParameters,
-    spatial_key: str = "spatial",
+    spatial_key: Optional[str] = "spatial",
 ) -> bool:
     """Draw the tissue image under spatial coordinates when one is available.
 

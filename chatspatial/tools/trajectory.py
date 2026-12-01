@@ -718,6 +718,88 @@ def has_velocity_data(adata: "ad.AnnData") -> bool:
     )
 
 
+async def _report_trajectory_diagnostics(
+    adata: "ad.AnnData",
+    params: TrajectoryParameters,
+    method_used: str,
+    pseudotime_key: str,
+    ctx: "ToolContext",
+) -> None:
+    """Emit user-facing warnings and notes on root selection and terminal states."""
+    # The root cell orders the whole trajectory, so an automatic choice is a
+    # result the caller has to see, not a log line.
+    root_cell = adata.uns.get(TRAJECTORY_ROOT_KEY)
+    if root_cell is not None and not params.root_cells:
+        await ctx.warning(
+            f"No root_cells given, so {method_used} started from '{root_cell}', "
+            "chosen as the extreme of the first diffusion component. Pseudotime "
+            "is measured from that cell; pass root_cells to set the origin."
+        )
+    elif params.root_cells:
+        if method_used == "cellrank":
+            if adata.uns.get(TRAJECTORY_ORIENTATION_KEY) != "root_cells":
+                await ctx.warning(
+                    "root_cells was ignored: CellRank orders cells by fate "
+                    "probabilities and takes no root cell. Use 'palantir' or "
+                    "'dpt' to set the origin."
+                )
+        elif len(params.root_cells) > 1:
+            await ctx.warning(
+                f"Only the first of {len(params.root_cells)} root_cells "
+                f"('{params.root_cells[0]}') was used as the origin."
+            )
+        if (
+            method_used == "palantir"
+            and root_cell is not None
+            and root_cell != params.root_cells[0]
+        ):
+            await ctx.warning(
+                f"Palantir measured pseudotime from '{root_cell}', the "
+                f"diffusion-boundary cell nearest the requested root "
+                f"'{params.root_cells[0]}'."
+            )
+
+    n_unreachable = int(adata.obs[pseudotime_key].isna().sum())
+    if n_unreachable:
+        await ctx.warning(
+            f"{n_unreachable} cells have no pseudotime because they are "
+            "unreachable from the root. They are kept as NaN rather than filled."
+        )
+
+    if method_used == "cellrank" and not adata.uns.get(
+        TRAJECTORY_TERMINAL_STATES_KEY, True
+    ):
+        await ctx.warning(
+            "CellRank selected no terminal states at "
+            f"cellrank_stability_threshold={params.cellrank_stability_threshold}, "
+            "so the pseudotime is macrostate membership rather than a fate "
+            "ordering, and fate probabilities are unavailable. Lower the "
+            "threshold to admit less stable macrostates as terminal."
+        )
+        if adata.uns.get(TRAJECTORY_ORIENTATION_KEY) == "arbitrary":
+            await ctx.warning(
+                "The direction of this macrostate pseudotime is arbitrary: 0 and "
+                "1 could be either end. Pass root_cells to orient it so the root "
+                "sits at the early end."
+            )
+        elif (
+            adata.uns.get(TRAJECTORY_ORIENTATION_KEY) == "root_cells"
+            and params.root_cells
+        ):
+            await ctx.info(
+                f"Macrostate pseudotime oriented so root '{params.root_cells[0]}' "
+                "sits at the early end."
+            )
+
+    if method_used == "palantir" and "palantir_branch_probs" not in adata.obsm:
+        await ctx.warning(
+            "Palantir identified no terminal states, so pseudotime is reported "
+            "without fate probabilities and fate visualizations are unavailable. "
+            "Tissue without distinct differentiation endpoints gives this result; "
+            "pass root_cells if the automatic root sits mid-trajectory."
+        )
+
+
 async def analyze_trajectory(
     data_id: str,
     ctx: "ToolContext",
@@ -842,75 +924,9 @@ async def analyze_trajectory(
     if pseudotime_key is None or pseudotime_key not in adata.obs.columns:
         raise ProcessingError("Failed to compute pseudotime with any available method")
 
-    # The root cell orders the whole trajectory, so an automatic choice is a
-    # result the caller has to see, not a log line.
-    root_cell = adata.uns.get(TRAJECTORY_ROOT_KEY)
-    if root_cell is not None and not params.root_cells:
-        await ctx.warning(
-            f"No root_cells given, so {method_used} started from '{root_cell}', "
-            "chosen as the extreme of the first diffusion component. Pseudotime "
-            "is measured from that cell; pass root_cells to set the origin."
-        )
-    elif params.root_cells:
-        if method_used == "cellrank":
-            if adata.uns.get(TRAJECTORY_ORIENTATION_KEY) != "root_cells":
-                await ctx.warning(
-                    "root_cells was ignored: CellRank orders cells by fate "
-                    "probabilities and takes no root cell. Use 'palantir' or "
-                    "'dpt' to set the origin."
-                )
-        elif len(params.root_cells) > 1:
-            await ctx.warning(
-                f"Only the first of {len(params.root_cells)} root_cells "
-                f"('{params.root_cells[0]}') was used as the origin."
-            )
-        if (
-            method_used == "palantir"
-            and root_cell is not None
-            and root_cell != params.root_cells[0]
-        ):
-            await ctx.warning(
-                f"Palantir measured pseudotime from '{root_cell}', the "
-                f"diffusion-boundary cell nearest the requested root "
-                f"'{params.root_cells[0]}'."
-            )
-
-    n_unreachable = int(adata.obs[pseudotime_key].isna().sum())
-    if n_unreachable:
-        await ctx.warning(
-            f"{n_unreachable} cells have no pseudotime because they are "
-            "unreachable from the root. They are kept as NaN rather than filled."
-        )
-
-    if method_used == "cellrank" and not adata.uns.get(
-        TRAJECTORY_TERMINAL_STATES_KEY, True
-    ):
-        await ctx.warning(
-            "CellRank selected no terminal states at "
-            f"cellrank_stability_threshold={params.cellrank_stability_threshold}, "
-            "so the pseudotime is macrostate membership rather than a fate "
-            "ordering, and fate probabilities are unavailable. Lower the "
-            "threshold to admit less stable macrostates as terminal."
-        )
-        if adata.uns.get(TRAJECTORY_ORIENTATION_KEY) == "arbitrary":
-            await ctx.warning(
-                "The direction of this macrostate pseudotime is arbitrary: 0 and "
-                "1 could be either end. Pass root_cells to orient it so the root "
-                "sits at the early end."
-            )
-        elif adata.uns.get(TRAJECTORY_ORIENTATION_KEY) == "root_cells":
-            await ctx.info(
-                f"Macrostate pseudotime oriented so root '{params.root_cells[0]}' "
-                "sits at the early end."
-            )
-
-    if method_used == "palantir" and "palantir_branch_probs" not in adata.obsm:
-        await ctx.warning(
-            "Palantir identified no terminal states, so pseudotime is reported "
-            "without fate probabilities and fate visualizations are unavailable. "
-            "Tissue without distinct differentiation endpoints gives this result; "
-            "pass root_cells if the automatic root sits mid-trajectory."
-        )
+    await _report_trajectory_diagnostics(
+        adata, params, method_used, pseudotime_key, ctx
+    )
 
     # Store scientific metadata
     from ..utils.adata_utils import store_analysis_metadata

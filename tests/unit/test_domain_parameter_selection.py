@@ -218,3 +218,49 @@ async def test_selection_replays_recorded_preprocessing(normalization):
     assert record["train_fold_preprocessing"].startswith("preprocess_data replay")
     assert normalization in record["train_fold_preprocessing"]
     assert record["n_candidates"] == 15
+
+
+@pytest.mark.asyncio
+async def test_selection_tolerates_non_baseline_candidate_failure_and_resets_memo():
+    from chatspatial.utils.exceptions import ProcessingError
+
+    adata = _tissue(seed=8)
+    X = adata.layers["counts"]
+    size = ds.estimate_nb_size(X, adata.obsm["spatial"])
+    folds = ds.nb_count_split(X, size, 0.7, np.random.default_rng(11))
+    params = SpatialDomainParameters(method="spagcn", parameter_selection="count_split")
+    calls: list[float] = []
+
+    async def _backend(fold, cand, _ctx):
+        assert ds.TRAINING_MEMO.get() is not None
+        calls.append(cand.spagcn_p)
+        if cand.spagcn_p == 0.9:
+            raise RuntimeError("synthetic candidate failure")
+        return fold.obs["band"].to_numpy()
+
+    outcome = await ds.select_parameters_count_split(
+        adata,
+        params,
+        _Ctx(adata),
+        run_backend=_backend,
+        refine=lambda labels, _fold, _thr: labels,
+        folds=folds,
+    )
+    assert ds.TRAINING_MEMO.get() is None
+    assert len(calls) == 5
+    assert (outcome.table["status"].str.startswith("failed:")).sum() == 1
+    assert outcome.summary["n_eligible"] == 4
+
+    async def _failing_baseline(_fold, _cand, _ctx):
+        raise RuntimeError("baseline failed")
+
+    with pytest.raises(ProcessingError, match="call's own configuration failed"):
+        await ds.select_parameters_count_split(
+            adata,
+            params,
+            _Ctx(adata),
+            run_backend=_failing_baseline,
+            refine=lambda labels, _fold, _thr: labels,
+            folds=folds,
+        )
+    assert ds.TRAINING_MEMO.get() is None

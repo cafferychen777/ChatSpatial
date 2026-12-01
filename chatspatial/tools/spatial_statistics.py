@@ -1836,7 +1836,7 @@ def _analyze_join_count(
         with _seeded_numpy_global_rng(_ANALYSIS_SEEDS["join_count"]):
             jc = join_counts.Join_Counts(y, w)
 
-        result = {
+        result: dict[str, Any] = {
             "bb": float(jc.bb),  # Black-Black joins
             "ww": float(jc.ww),  # White-White joins
             "bw": float(jc.bw),  # Black-White joins

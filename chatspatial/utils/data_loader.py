@@ -462,12 +462,12 @@ def _promote_gene_symbols(adata: Any) -> Optional[str]:
     # One mapping from ID to unique name for X and raw, so the active genes
     # keep the names of their raw counterparts. raw holds the complete gene
     # set when present, so its symbols decide the de-duplication.
-    if raw_column is not None:
+    if raw_column is not None and raw_ids is not None and raw_symbols is not None:
         mapping = dict(zip(raw_ids, _symbol_names(raw_ids, raw_symbols), strict=True))
         source = f"raw.var['{raw_column}']"
         missing = [gene_id for gene_id in ids if gene_id not in mapping]
         if missing:
-            if column is None:
+            if column is None or symbols is None:
                 extra_names = list(missing)
             else:
                 lookup = dict(zip(ids, symbols, strict=True))
@@ -482,6 +482,7 @@ def _promote_gene_symbols(adata: Any) -> Optional[str]:
                 mapping[gene_id] = candidate
                 taken.add(candidate)
     else:
+        assert symbols is not None
         mapping = dict(zip(ids, _symbol_names(ids, symbols), strict=True))
         source = f"var['{column}']"
 

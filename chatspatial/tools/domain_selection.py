@@ -33,7 +33,7 @@ import logging
 import time
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Awaitable, Callable
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, cast
 
 import numpy as np
 import pandas as pd
@@ -389,7 +389,9 @@ async def _preprocess_train_fold(
         )
         quiet = _QuietContext(ctx)
         await quiet.set_adata("train", shell)
-        await preprocess_data("train", quiet, PreprocessingParameters(**replay))
+        await preprocess_data(
+            "train", cast("ToolContext", quiet), PreprocessingParameters(**replay)
+        )
         fold = await quiet.get_adata("train")
         recipe = f"preprocess_data replay (normalization={replay.get('normalization')})"
     else:
@@ -507,8 +509,15 @@ RunBackend = Callable[[Any, "SpatialDomainParameters", Any], Awaitable[Any]]
 
 
 async def _fit_candidates(
-    fold, base, candidates, quiet, run_backend, refine, params, score
-):
+    fold: Any,
+    base: "SpatialDomainParameters",
+    candidates: list[dict[str, Any]],
+    quiet: _QuietContext,
+    run_backend: RunBackend,
+    refine: Callable[..., Any],
+    params: "SpatialDomainParameters",
+    score: HeldOutDeviance,
+) -> list[dict[str, Any]]:
     rows = []
     for i, overrides in enumerate(candidates):
         cand = base.model_copy(update=overrides)

@@ -581,6 +581,65 @@ async def infer_cnv(
     return result
 
 
+def _sparse_cnv_median(cnv_matrix: Any) -> float:
+    """Compute the exact median of a sparse CNV matrix without densifying large arrays."""
+    n_total = cnv_matrix.shape[0] * cnv_matrix.shape[1]
+    n_zeros = n_total - cnv_matrix.nnz
+    if n_zeros > n_total / 2:
+        return 0.0
+    if n_total <= 10_000_000:
+        return float(np.median(cnv_matrix.toarray()))
+
+    nz_sorted = np.sort(cnv_matrix.data)
+    zero_pos = int(np.searchsorted(nz_sorted, 0.0))
+
+    def _val_at(idx: int) -> float:
+        if idx < zero_pos:
+            return float(nz_sorted[idx])
+        if idx < zero_pos + n_zeros:
+            return 0.0
+        return float(nz_sorted[idx - n_zeros])
+
+    if n_total % 2 == 1:
+        return _val_at(n_total // 2)
+    return (_val_at(n_total // 2 - 1) + _val_at(n_total // 2)) / 2
+
+
+def _compute_cnv_matrix_statistics(
+    adata_cnv: "ad.AnnData",
+    cnv_matrix: Any,
+) -> dict[str, Any]:
+    """Compute summary CNV statistics and populate per-observation CNV scores."""
+    import scipy.sparse
+
+    statistics: dict[str, Any] = {}
+    if scipy.sparse.issparse(cnv_matrix):
+        # Sparse matrix: compute statistics directly without toarray().
+        mean_val = float(cnv_matrix.mean())
+        mean_sq = float(cnv_matrix.multiply(cnv_matrix).mean())
+        variance = mean_sq - mean_val**2
+        statistics["mean_cnv"] = mean_val
+        statistics["std_cnv"] = float(np.sqrt(max(0.0, variance)))
+        statistics["median_cnv"] = _sparse_cnv_median(cnv_matrix)
+
+        cnv_abs = cnv_matrix.copy()
+        cnv_abs.data = np.abs(cnv_abs.data)
+        cell_cnv_scores = np.array(cnv_abs.mean(axis=1)).flatten()
+        statistics["mean_cell_cnv_score"] = float(np.mean(cell_cnv_scores))
+        statistics["max_cell_cnv_score"] = float(np.max(cell_cnv_scores))
+        adata_cnv.obs[CNV_SCORE_OBS_KEY] = cell_cnv_scores
+    else:
+        statistics["mean_cnv"] = float(np.mean(cnv_matrix))
+        statistics["std_cnv"] = float(np.std(cnv_matrix))
+        statistics["median_cnv"] = float(np.median(cnv_matrix))
+
+        cell_cnv_scores = np.mean(np.abs(cnv_matrix), axis=1)
+        statistics["mean_cell_cnv_score"] = float(np.mean(cell_cnv_scores))
+        statistics["max_cell_cnv_score"] = float(np.max(cell_cnv_scores))
+        adata_cnv.obs[CNV_SCORE_OBS_KEY] = np.asarray(cell_cnv_scores).ravel()
+    return statistics
+
+
 async def _infer_cnv_infercnvpy(
     data_id: str,
     adata: "ad.AnnData",
@@ -735,86 +794,14 @@ async def _infer_cnv_infercnvpy(
         cnv_score_key = "cnv"
 
     # Calculate statistics
-    statistics = {}
+    statistics: dict[str, Any] = {}
     cnv_matrix = None
     if cnv_score_key == "X_cnv" and "X_cnv" in adata_cnv.obsm:
         cnv_matrix = adata_cnv.obsm["X_cnv"]
     elif cnv_score_key == "cnv" and "cnv" in adata_cnv.layers:
         cnv_matrix = adata_cnv.layers["cnv"]
     if cnv_matrix is not None:
-        # ==================== OPTIMIZED: Compute statistics on sparse matrix ====================
-        # Strategy: infercnvpy outputs sparse CSR matrix after noise filtering (Line 448-452)
-        #           Noise filtering sets ~87% values to zero, making sparse computation efficient
-        # Benefit: For 5k cells × 500 windows: save ~19 MB (50%), 1.6x faster
-        # Technical: All statistics (mean, std, median, per-cell scores) can be computed
-        #           directly on sparse matrices without conversion to dense
-
-        import scipy.sparse
-
-        if scipy.sparse.issparse(cnv_matrix):
-            # Sparse matrix - compute statistics without toarray()
-
-            # Mean: use sparse matrix's mean() method
-            statistics["mean_cnv"] = float(cnv_matrix.mean())
-
-            # Std: manual calculation using E[X^2] - E[X]^2
-            mean_val = cnv_matrix.mean()
-            mean_sq = cnv_matrix.multiply(cnv_matrix).mean()
-            variance = float(mean_sq - mean_val**2)
-            statistics["std_cnv"] = float(np.sqrt(max(0.0, variance)))
-
-            # Median: for highly sparse matrices (>50% zeros), median is 0
-            # Otherwise use approximation with non-zero values
-            n_zeros = cnv_matrix.shape[0] * cnv_matrix.shape[1] - cnv_matrix.nnz
-            n_total = cnv_matrix.shape[0] * cnv_matrix.shape[1]
-
-            if n_zeros > n_total / 2:
-                # Majority zeros, median is exactly 0
-                statistics["median_cnv"] = 0.0
-            elif n_total <= 10_000_000:
-                # Small enough to compute exact median via dense conversion
-                statistics["median_cnv"] = float(np.median(cnv_matrix.toarray()))
-            else:
-                # Large matrix: merge sorted non-zero values with
-                # zero count to find exact median without densifying
-                nz_sorted = np.sort(cnv_matrix.data)
-                zero_pos = int(np.searchsorted(nz_sorted, 0.0))
-
-                def _val_at(idx: int) -> float:
-                    if idx < zero_pos:
-                        return float(nz_sorted[idx])
-                    elif idx < zero_pos + n_zeros:
-                        return 0.0
-                    else:
-                        return float(nz_sorted[idx - n_zeros])
-
-                if n_total % 2 == 1:
-                    statistics["median_cnv"] = _val_at(n_total // 2)
-                else:
-                    statistics["median_cnv"] = (
-                        _val_at(n_total // 2 - 1) + _val_at(n_total // 2)
-                    ) / 2
-
-            # Per-cell CNV scores: compute on sparse matrix
-            # abs() preserves sparsity
-            cnv_abs = cnv_matrix.copy()
-            cnv_abs.data = np.abs(cnv_abs.data)
-            cell_cnv_scores = np.array(cnv_abs.mean(axis=1)).flatten()
-            statistics["mean_cell_cnv_score"] = float(np.mean(cell_cnv_scores))
-            statistics["max_cell_cnv_score"] = float(np.max(cell_cnv_scores))
-            adata_cnv.obs[CNV_SCORE_OBS_KEY] = cell_cnv_scores
-
-        else:
-            # Dense matrix - use standard numpy operations
-            statistics["mean_cnv"] = float(np.mean(cnv_matrix))
-            statistics["std_cnv"] = float(np.std(cnv_matrix))
-            statistics["median_cnv"] = float(np.median(cnv_matrix))
-
-            # Calculate per-cell CNV scores
-            cell_cnv_scores = np.mean(np.abs(cnv_matrix), axis=1)
-            statistics["mean_cell_cnv_score"] = float(np.mean(cell_cnv_scores))
-            statistics["max_cell_cnv_score"] = float(np.max(cell_cnv_scores))
-            adata_cnv.obs[CNV_SCORE_OBS_KEY] = np.asarray(cell_cnv_scores).ravel()
+        statistics.update(_compute_cnv_matrix_statistics(adata_cnv, cnv_matrix))
 
     # Count reference vs non-reference cells
     is_reference = adata_cnv.obs[params.reference_key].isin(params.reference_categories)

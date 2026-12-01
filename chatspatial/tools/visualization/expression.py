@@ -215,7 +215,7 @@ async def _create_violin(
     fig = plt.gcf()
     # sc.pl.violin takes no figsize; size the figure it drew instead.
     if params.figure_size:
-        fig.set_size_inches(params.figure_size)
+        fig.set_size_inches(params.figure_size[0], params.figure_size[1])
 
     return fig
 

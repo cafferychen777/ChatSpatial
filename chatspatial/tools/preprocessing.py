@@ -516,7 +516,12 @@ async def _preserve_raw_counts(
     x_is_counts = _holds_integer_counts(adata.X)
 
     if adata.raw is None:
-        raw_source = existing_layer if layer_is_counts and not x_is_counts else adata.X
+        raw_source = (
+            existing_layer
+            if existing_layer is not None and layer_is_counts and not x_is_counts
+            else adata.X
+        )
+        assert raw_source is not None
         adata.raw = ad_module.AnnData(
             X=raw_source.copy(),
             var=adata.var,
