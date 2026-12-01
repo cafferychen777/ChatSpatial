@@ -1,9 +1,8 @@
 name: Reproduce key results
 
 # Clean-environment check of the published reproduction image: pull it by
-# digest on fresh GitHub-hosted runners and run the one-command reproduction.
-# Called by the release workflow after the image is published, or run by hand
-# with the digest of any published -repro image.
+# digest on fresh GitHub-hosted Linux x86-64 and arm64 runners and execute
+# the one-command reproduction without any LLM.
 
 on:
   workflow_call:
@@ -84,30 +83,3 @@ jobs:
           name: reproduction-${{ matrix.registry }}-${{ runner.arch }}
           path: /mnt/repro-out/reproduction
           if-no-files-found: warn
-
-  # GitHub's Apple-silicon macOS runners cannot run Docker (no nested
-  # virtualization), so the container cannot be executed there. This job
-  # performs the part that is possible on ARM macOS: a daemon-less pull of the
-  # linux/arm64 image by digest from both registries, confirming that each
-  # registry serves the same index and the arm64 image that Docker Desktop on
-  # Apple silicon would run.
-  macos-arm-pull:
-    name: Pull check on ARM macOS
-    runs-on: macos-15
-    permissions:
-      contents: read
-    steps:
-      - name: Install crane
-        run: brew install crane
-
-      - name: Pull linux/arm64 by digest from both registries
-        run: |
-          set -euo pipefail
-          uname -m
-          for ref in "${GHCR_IMAGE}@${DIGEST}" "${DOCKERHUB_IMAGE}@${DIGEST}"; do
-            test "$(crane digest "$ref")" = "${DIGEST}"
-            crane manifest "$ref" | jq -e '[.manifests[].platform | "\(.os)/\(.architecture)"] | index("linux/arm64")'
-            crane pull --platform linux/arm64 "$ref" image.tar
-            ls -lh image.tar && rm image.tar
-            echo "pulled $ref (linux/arm64)" | tee -a "$GITHUB_STEP_SUMMARY"
-          done

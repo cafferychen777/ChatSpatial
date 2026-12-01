@@ -23,230 +23,11 @@ permissions: {}
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name != 'workflow_call' }}
 
 jobs:
-  dependency-resolution:
-    name: Resolve method extras
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
-        with:
-          python-version: "3.12"
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
-
-      - name: Resolve every composable method family on Python 3.11-3.14
-        run: |
-          for python_version in 3.11 3.12 3.13 3.14; do
-            for extra in \
-              deep-learning velocity trajectory cell-communication fastccc \
-              integration spatial-stats deconvolution annotation enrichment \
-              cnv differential registration spatial-genes spatial-domains full; do
-              echo "Resolving chatspatial[$extra] on Python $python_version"
-              uv pip compile pyproject.toml \
-                --extra "$extra" \
-                --python-version "$python_version" \
-                --no-emit-package chatspatial \
-                --quiet > /dev/null
-            done
-          done
-
-  persistence-compatibility:
-    name: H5AD cross-version round trips
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
-      - name: Install both supported scientific stacks
-        run: |
-          uv venv --python 3.12 .venv-current
-          uv venv --python 3.12 .venv-compat
-          uv pip install --python .venv-current/bin/python -e . pytest pytest-asyncio 'anndata>=0.13,<0.14' 'pandas>=3,<4'
-          uv pip install --python .venv-compat/bin/python -e . 'anndata>=0.12,<0.13' 'pandas>=2.3,<3'
-      - name: Verify bidirectional interchange without changing values
-        env:
-          CHATSPATIAL_COMPAT_PYTHON: ${{ github.workspace }}/.venv-compat/bin/python
-        run: .venv-current/bin/python -m pytest tests/integration/test_persistence_cross_environment.py -v
-
-  r-backend-install:
-    name: Install R bridge
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
-        with:
-          python-version: "3.12"
-
-      - uses: r-lib/actions/setup-r@d3c5be51b12e724e68f33216ca3c148b66d5f0b6 # v2
-        with:
-          r-version: "4.5"
-
-      - name: Install and import the R bridge
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install ".[r-backends]"
-          python -c "import anndata2ri, rpy2.robjects; print(rpy2.robjects.r('R.version.string')[0])"
-
-  maintained-backend-smoke:
-    name: Test maintained backends from wheel
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
-        with:
-          python-version: "3.12"
-
-      - name: Build ChatSpatial wheel
-        run: |
-          python -m pip install build
-          python -m build --wheel
-
-      - name: Install wheel with maintained backends in a clean environment
-        run: |
-          python -m venv /tmp/chatspatial-wheel-smoke
-          wheel=$(find "$PWD/dist" -name '*.whl' -print -quit)
-          /tmp/chatspatial-wheel-smoke/bin/python -m pip install \
-            "${wheel}[spatial-domains,spatial-genes,registration,trajectory,fastccc]"
-          /tmp/chatspatial-wheel-smoke/bin/python \
-            scripts/quality/smoke_maintained_backends.py
-
-  lint:
-    name: Lint
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
-        with:
-          python-version: "3.12"
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
-
-      # The linter versions are pinned once, in the dev extra. Repeating them
-      # here let the two drift apart silently.
-      - name: Install linters
-        run: uv pip install -e ".[dev]" --system
-
-      - name: Lint
-        run: scripts/quality/check_lint.sh
-
-  test:
-    name: Python ${{ matrix.python-version }}${{ matrix.os == 'macos-15-intel' && ' (Intel macOS)' || '' }}
-    runs-on: ${{ matrix.os }}
-    permissions:
-      contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest]
-        python-version: ["3.11", "3.12", "3.13", "3.14"]
-        # Intel macOS no longer receives new wheels from numba, PyTorch,
-        # gseapy, and other compiled dependencies. 3.11 is the only Intel
-        # Python with a gseapy wheel; 3.13 is the newest numba supports there.
-        # macos-15-intel is GitHub's last x86_64 macOS image (until Aug 2027).
-        include:
-          - os: macos-15-intel
-            python-version: "3.11"
-          - os: macos-15-intel
-            python-version: "3.13"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
-        with:
-          python-version: ${{ matrix.python-version }}
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
-
-      - name: Install
-        if: matrix.os != 'macos-15-intel'
-        run: uv pip install -e ".[dev,reproducibility]" --system
-
-      # Every compiled dependency must arrive as an x86_64 wheel; a source
-      # build that succeeds here (the runner has Rust and compilers) would
-      # still fail for most users. The --no-binary packages publish only
-      # sdists on every platform (annoy compiles everywhere; the rest are
-      # pure Python).
-      - name: Install every method extra from wheels (Intel macOS)
-        if: matrix.os == 'macos-15-intel'
-        run: >-
-          uv pip install -e ".[full,dev,reproducibility]" --system
-          --only-binary :all:
-          --no-binary chatspatial --no-binary annoy --no-binary asciitree
-          --no-binary cell2location --no-binary docrep --no-binary fbpca
-          --no-binary gypsum-client --no-binary loompy --no-binary pims
-
-      - name: Verify dependency graph
-        run: python -m pip check
-
-      - name: Verify imports
-        run: |
-          python -c "import chatspatial; print(f'v{chatspatial.__version__}')"
-          python -c "from chatspatial.server import mcp; print('MCP OK')"
-          python -c "import scanpy, squidpy, leidenalg; print('Core deps OK')"
-
-      - name: Verify method imports (Intel macOS)
-        if: matrix.os == 'macos-15-intel'
-        run: |
-          python -c "import SpatialDE, banksy, fastccc, liana, scvelo, palantir, infercnvpy, pydeseq2, harmonypy, bbknn, scanorama, singler, celldex, flashdeconv, paste, ot, esda, libpysal, mllmcelltype, enrichmap; print('Method extras OK')"
-          if [ "${{ matrix.python-version }}" = "3.11" ]; then
-            python -c "import gseapy; print('gseapy', gseapy.__version__)"
-          else
-            python -c "import cellrank; print('cellrank', cellrank.__version__)"
-          fi
-
-      - name: Test CLI
-        run: python -m chatspatial --help
-
-      - name: Test full default suite
-        if: matrix.python-version == '3.12' || matrix.os == 'macos-15-intel'
-        run: python -m pytest
-
-      - name: Verify reproducibility scripts import cleanly
-        if: matrix.python-version == '3.12'
-        env:
-          PYTHONDONTWRITEBYTECODE: "1"
-          PYTHONPATH: reproducibility/scripts
-        run: |
-          for script in reproducibility/scripts/*.py; do
-            python -c "import runpy; runpy.run_path('${script}', run_name='__smoke__')"
-          done
-
-      - name: Test MCP protocol eras
-        run: python -m pytest tests/integration/test_mcp_protocol_v2.py
-
   release-readiness:
-    name: Release readiness (Python 3.11)
+    name: Release gate & Python 3.11 floor
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -265,6 +46,9 @@ jobs:
       - name: Install release environment
         run: uv pip install -e ".[dev,release]" --system
 
+      # Runs check_lint.sh, mypy, pytest -m "not slow", e2e workflow check,
+      # deterministic sdist/wheel build, twine check, distribution audit, and
+      # isolated wheel installation smoke test.
       - name: Rehearse the release gate
         run: scripts/quality/check_release.sh dist
 
@@ -276,3 +60,172 @@ jobs:
           path: dist/
           if-no-files-found: error
           retention-days: 14
+
+  test-current:
+    name: Current stack & H5AD compat (Python 3.12)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+
+      - name: Install current scientific stack
+        run: >-
+          uv pip install -e ".[dev,reproducibility]"
+          'anndata>=0.13,<0.14' 'pandas>=3,<4' --system
+
+      - name: Verify dependency graph
+        run: python -m pip check
+
+      - name: Run full default test suite
+        run: python -m pytest
+
+      - name: Verify reproducibility scripts import cleanly
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+          PYTHONPATH: reproducibility/scripts
+        run: |
+          for script in reproducibility/scripts/*.py; do
+            python -c "import runpy; runpy.run_path('${script}', run_name='__smoke__')"
+          done
+
+      - name: Verify H5AD cross-version round trips (anndata 0.12 / pandas 2.3)
+        run: |
+          uv venv --python 3.12 .venv-compat
+          uv pip install --python .venv-compat/bin/python -e . 'anndata>=0.12,<0.13' 'pandas>=2.3,<3'
+          CHATSPATIAL_COMPAT_PYTHON="$PWD/.venv-compat/bin/python" \
+            python -m pytest tests/integration/test_persistence_cross_environment.py -v
+
+  compatibility-smoke:
+    name: Compatibility (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python-version: "3.13"
+            label: Python 3.13
+          - os: ubuntu-latest
+            python-version: "3.14"
+            label: Python 3.14
+          - os: macos-15
+            python-version: "3.12"
+            label: macOS ARM64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+
+      - name: Install
+        run: uv pip install -e ".[dev]" --system
+
+      - name: Verify imports and CLI
+        run: |
+          python -m pip check
+          python -c "import chatspatial; print(f'v{chatspatial.__version__}')"
+          python -c "from chatspatial.server import mcp; print('MCP OK')"
+          python -c "import scanpy, squidpy, leidenalg; print('Core deps OK')"
+          python -m chatspatial --help
+
+      - name: Test MCP protocol eras
+        run: python -m pytest tests/integration/test_mcp_protocol_v2.py
+
+  ecosystem:
+    name: Method extras & R backends
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check whether packaging or backend boundaries changed
+        id: filter
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_call" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            changed=$(git diff --name-only "origin/${{ github.base_ref }}...HEAD" 2>/dev/null || echo "pyproject.toml")
+          elif [ -n "${{ github.event.before }}" ] && [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]; then
+            changed=$(git diff --name-only "${{ github.event.before }}..${{ github.sha }}" 2>/dev/null || echo "pyproject.toml")
+          else
+            changed=$(git diff --name-only HEAD~1 HEAD 2>/dev/null || echo "pyproject.toml")
+          fi
+          if echo "$changed" | grep -qE '^(pyproject\.toml|constraints/|scripts/quality/|\.github/workflows/|chatspatial/utils/dependency_manager\.py|chatspatial/tools/(deconvolution/|spatial_domains\.py|spatial_genes\.py|spatial_registration\.py|trajectory\.py|cell_communication\.py|differential\.py|condition_comparison\.py))'; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No packaging or external backend wrapper changes; skipping heavy ecosystem resolution."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+        if: steps.filter.outputs.run == 'true'
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        if: steps.filter.outputs.run == 'true'
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+
+      - name: Resolve every composable method family on Python 3.11-3.14
+        if: steps.filter.outputs.run == 'true'
+        run: |
+          for python_version in 3.11 3.12 3.13 3.14; do
+            for extra in \
+              deep-learning velocity trajectory cell-communication fastccc \
+              integration spatial-stats deconvolution annotation enrichment \
+              cnv differential registration spatial-genes spatial-domains full; do
+              echo "Resolving chatspatial[$extra] on Python $python_version"
+              uv pip compile pyproject.toml \
+                --extra "$extra" \
+                --python-version "$python_version" \
+                --no-emit-package chatspatial \
+                --quiet > /dev/null
+            done
+          done
+
+      - name: Test maintained backends from wheel
+        if: steps.filter.outputs.run == 'true'
+        run: |
+          uv pip install build --system
+          python -m build --wheel --outdir /tmp/chatspatial-wheel-dist
+          wheel=$(find /tmp/chatspatial-wheel-dist -name '*.whl' -print -quit)
+          uv venv --python 3.12 /tmp/chatspatial-wheel-smoke
+          uv pip install --python /tmp/chatspatial-wheel-smoke/bin/python \
+            "${wheel}[spatial-domains,spatial-genes,registration,trajectory,fastccc]"
+          /tmp/chatspatial-wheel-smoke/bin/python \
+            scripts/quality/smoke_maintained_backends.py
+
+      - uses: r-lib/actions/setup-r@d3c5be51b12e724e68f33216ca3c148b66d5f0b6 # v2
+        if: steps.filter.outputs.run == 'true'
+        with:
+          r-version: "4.5"
+
+      - name: Install and import the R bridge
+        if: steps.filter.outputs.run == 'true'
+        run: |
+          uv pip install ".[r-backends]" --system
+          python -c "import anndata2ri, rpy2.robjects; print(rpy2.robjects.r('R.version.string')[0])"

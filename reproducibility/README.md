@@ -53,7 +53,7 @@ archive, mount it at `/data/chatspatial-repro`.
 - `data/` holds the reference values: the DLPFC benchmark results and
   ground-truth labels, and the CARD case-study metrics.
 
-The release workflow (`.github/workflows/docker.yml`) builds this image on top
+The release workflow (`.github/workflows/release.yml`) builds this image on top
 of the release image digest, and `.github/workflows/reproduce.yml` runs it on
 clean Linux x86-64 and arm64 runners.
 
