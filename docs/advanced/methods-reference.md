@@ -207,6 +207,8 @@ Find tissue domains and spatial niches.
 | `n_domains` | 7 | Expected number of domains |
 | `resolution` | 0.5 | Clustering resolution |
 | `spagcn_compat` | `spagcn-1.2.7` | SpaGCN behavior: `spagcn-1.2.7` or `modern` |
+| `cluster_leiden_flavor` | `leidenalg` | Leiden backend for `method="leiden"`: `leidenalg` or `igraph` |
+| `parameter_selection` | `none` | `none` or `count_split` (selects nuisance parameters without annotations by negative-binomial count splitting, holding granularity fixed) |
 
 SpaGCN runs in `spagcn-1.2.7` mode by default and reproduces the labels of the
 published SpaGCN 1.2.7 implementation, whose cluster centers stay fixed during

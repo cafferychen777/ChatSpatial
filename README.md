@@ -144,7 +144,7 @@ compares the results with the reported values:
 
 ```bash
 docker run --rm -v "$PWD/out:/outputs" \
-  cafferyyang777/chatspatial@sha256:ac3ba1ed8235c3d53ca72005d8ad2556cac007f5ddb932ae3e1d1241fa2cf9d8 \
+  cafferyyang777/chatspatial:v1.7.0-repro \
   chatspatial-reproduce
 ```
 

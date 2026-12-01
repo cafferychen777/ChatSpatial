@@ -7,6 +7,69 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v1.7.0] - 2026-12-01
+
+### Added
+
+- `identify_spatial_domains` `parameter_selection="count_split"`
+  (`parameter_selection_seed`): selects spatial-domain nuisance parameters
+  without annotations by negative-binomial count splitting (70% training / 30%
+  test shares), replaying the dataset's recorded preprocessing on the training
+  share and choosing the candidate with the lowest held-out Poisson deviance
+  within ±1 domain of the call's granularity.
+- `unload_data` tool: releases a loaded dataset from the session workspace to
+  reclaim memory (21 MCP tools total).
+- `integrate_samples` tuning parameters for Harmony (`harmony_theta`), BBKNN
+  (`bbknn_neighbors_within_batch`), and Scanorama (`scanorama_knn`,
+  `scanorama_sigma`).
+- `cluster_leiden_flavor` on `identify_spatial_domains` and `leiden_flavor` on
+  `compute_embeddings` (`"leidenalg"` or `"igraph"`) for fast Leiden clustering
+  on large single-cell spatial datasets.
+- `destvi_deterministic` on `deconvolve_data` to opt into deterministic PyTorch
+  execution for DestVI.
+
+### Changed
+
+- `load_data` promotes gene symbols from `var` when `var_names` are Ensembl IDs,
+  preserving the Ensembl IDs in `var["gene_ids"]` across both `adata` and
+  `adata.raw`.
+- `preprocess_data` now reports mitochondrial QC summaries without filtering
+  spots by default (`filter_mito_pct=None`), preserves existing integer
+  `layers["counts"]` when normalizing already-transformed `X`, discards stale
+  embeddings from previous representations, and records its parameter set in
+  `uns["preprocessing"]["parameters"]`.
+- Expression-scale routing across backends: SpaGCN receives integer counts
+  across all count genes with corrected histology image axis and scale geometry;
+  STAGATE and BANKSY build a `log1p` view when `X` holds counts or residuals,
+  and BANKSY clusters on a 50-neighbor graph; Tangram and SingleR align query
+  and reference log-normalized scales; LIANA, CellPhoneDB, GSEA signal-to-noise,
+  EnrichMap, infercnvpy, and Getis-Ord `Gi*` construct log-normalized views from
+  preserved counts when needed; `analyze_cnv` uses all genes in `adata.raw` when
+  `X` holds only highly variable genes.
+- Deterministic seeding and provenance: R deconvolution backends (`CARD`,
+  `RCTD`, `SPOTlight`, `MuSiC`), spatial-statistics permutation nulls, Tangram,
+  and `scvi-tools` models (`scVI`, `scANVI`, `CellAssign`, `DestVI`, `VELOVI`)
+  run under fixed seeds and record effective seeds in result metadata.
+- Runtime concurrency and memory efficiency: MCP tool bodies and blocking file
+  I/O run on worker threads with 64 MiB stacks; concurrent `spacexr` RCTD
+  workers bind distinct PSOCK ports; worker pools size to allocated CPUs rather
+  than total host cores; publication candidates share unchanged expression
+  matrices instead of copying full `AnnData` objects; DLPFC reproduction
+  references in `reproducibility/` are regenerated for ChatSpatial 1.7.0.
+
+### Fixed
+
+- Fixed R-backend cell, label (including `/` in cell-type names), and gene name
+  alignment, dropped-spot restoration in `RCTD` and `CARD`, `RCTD` doublet
+  secondary-type reporting, `CellAssign` count-layer lookup, and `cell2location`
+  full-batch learning rate and `pyro-ppl` compatibility.
+- Fixed CellChat autocrine loop counts to include only interactions called
+  significant by CellChat, Join Count permutation p-values and unlabelled-spot
+  handling, Bonferroni hot/cold spot counts in multi-gene Getis-Ord, automatic
+  DPT root selection on the first diffusion component, scVelo workspace
+  isolation, and H5AD export of `obsm` DataFrames, tuples, and nullable boolean
+  columns.
+
 ## [v1.6.0] - 2026-10-20
 
 ### Added

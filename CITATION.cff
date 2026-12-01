@@ -2,8 +2,8 @@ cff-version: 1.2.0
 message: "If you use this software, please cite it as below."
 type: software
 title: "ChatSpatial: Schema-Enforced Agentic Orchestration for Reproducible and Cross-Platform Spatial Transcriptomics"
-version: "1.6.0"
-date-released: "2026-10-20"
+version: "1.7.0"
+date-released: "2026-12-01"
 doi: "10.5281/zenodo.20647930"
 url: "https://github.com/cafferychen777/ChatSpatial"
 repository-code: "https://github.com/cafferychen777/ChatSpatial"
@@ -18,7 +18,7 @@ abstract: >-
   ChatSpatial is a schema-enforced orchestration framework for spatial transcriptomics
   in which the LLM selects versioned tools and parameters rather than generating
   executable code. Built on the Model Context Protocol (MCP), it exposes 67 methods
-  across 13 analytical categories from fragmented Python and R ecosystems through 20
+  across 13 analytical categories from fragmented Python and R ecosystems through 21
   high-level tools with parameter constraints encoded in auditable schemas, enabling
   researchers to execute complex multi-tool workflows through natural language.
   ChatSpatial prioritizes human-steered discovery through schema-enforced tool-calling
@@ -43,8 +43,8 @@ preferred-citation:
       orcid: "https://orcid.org/0009-0009-9151-2901"
       affiliation: "Texas A&M University"
       email: "cafferychen777@tamu.edu"
-  version: "1.6.0"
-  date-released: "2026-10-20"
+  version: "1.7.0"
+  date-released: "2026-12-01"
   doi: "10.5281/zenodo.20647930"
   url: "https://github.com/cafferychen777/ChatSpatial"
   repository-code: "https://github.com/cafferychen777/ChatSpatial"

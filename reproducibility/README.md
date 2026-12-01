@@ -27,12 +27,13 @@ release archive. The image downloads this archive (about 480 MB) when it runs.
 
 ```bash
 docker run --rm -v "$PWD/out:/outputs" \
-  cafferyyang777/chatspatial@sha256:ac3ba1ed8235c3d53ca72005d8ad2556cac007f5ddb932ae3e1d1241fa2cf9d8 \
+  cafferyyang777/chatspatial:v1.7.0-repro \
   chatspatial-reproduce
 ```
 
-This digest is the v1.5.9 reproduction image (`cafferyyang777/chatspatial:v1.5.9-repro`).
-The same image is available as `ghcr.io/cafferychen777/chatspatial@<digest>`.
+The identical multi-architecture reproduction image is mirrored as
+`ghcr.io/cafferychen777/chatspatial:v1.7.0-repro` (and can also be pulled by its
+immutable `@sha256:<digest>` recorded in each GitHub Actions release summary).
 The table of reference and reproduced values is written to
 `out/reproduction/reproduction_summary.csv`, and the command exits with a
 non-zero status if any value deviates from its reference by more than the
