@@ -2296,7 +2296,11 @@ def test_blockwise_pearson_residuals_equal_scanpys(
 
     assert type(blocked.X) is type(reference.X)
     assert blocked.X.dtype == reference.X.dtype
-    np.testing.assert_array_equal(blocked.X, reference.X)  # NaN == NaN here
+    finite = ~np.isnan(blocked.X)
+    np.testing.assert_array_equal(blocked.X[finite], reference.X[finite])
+    assert np.isnan(blocked.X[:, 3]).all()
+    preprocessing_mod._zero_non_finite_residuals(blocked)
+    np.testing.assert_array_equal(blocked.X, np.nan_to_num(reference.X, nan=0.0))
     assert (
         blocked.uns["pearson_residuals_normalization"]
         == reference.uns["pearson_residuals_normalization"]

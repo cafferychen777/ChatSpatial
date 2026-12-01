@@ -182,6 +182,7 @@ _GENE_SETS = {
 
 
 def _gsea(adata, **kwargs):
+    pytest.importorskip("gseapy")
     return enr.perform_gsea(
         adata, _GENE_SETS, permutation_num=100, min_size=5, pvalue_cutoff=1.0, **kwargs
     )

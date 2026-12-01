@@ -43,7 +43,13 @@ def _grid(side: int = 10) -> np.ndarray:
 # ---------------------------------------------------------------------------
 
 
+def _require_spatial_stats_deps() -> None:
+    pytest.importorskip("esda")
+    pytest.importorskip("libpysal")
+
+
 def _esda_join_counts(labels: np.ndarray, coords: np.ndarray, k: int):
+    _require_spatial_stats_deps()
     from esda.join_counts import Join_Counts
     from libpysal.weights import KNN
 
@@ -53,6 +59,7 @@ def _esda_join_counts(labels: np.ndarray, coords: np.ndarray, k: int):
 
 
 def test_join_count_ignores_unused_categories():
+    _require_spatial_stats_deps()
     coords = _grid()
     labels = np.where(coords[:, 0] < 5, "a", "c")
     adata = ad.AnnData(np.zeros((len(coords), 1), dtype=np.float32))
@@ -73,6 +80,7 @@ def test_join_count_ignores_unused_categories():
 
 
 def test_join_count_excludes_unlabelled_spots():
+    _require_spatial_stats_deps()
     coords = _grid()
     labels = np.where(coords[:, 1] < 5, "x", "y").astype(object)
     labels[[3, 47, 88]] = None
@@ -96,6 +104,7 @@ def test_join_count_excludes_unlabelled_spots():
 
 def test_join_count_reports_positive_autocorrelation_p_value():
     """A segregated grid: like-with-like joins far above every permutation."""
+    _require_spatial_stats_deps()
     coords = _grid(20)
     labels = np.where(coords[:, 0] < 10, "left", "right")
     adata = ad.AnnData(np.zeros((len(coords), 1), dtype=np.float32))
@@ -120,6 +129,7 @@ def test_join_count_reports_positive_autocorrelation_p_value():
 
 
 def test_join_count_p_value_does_not_depend_on_label_coding():
+    _require_spatial_stats_deps()
     coords = _grid(12)
     rng = np.random.default_rng(4)
     labels = np.where(rng.random(len(coords)) < 0.3, "x", "y")
@@ -146,6 +156,7 @@ def test_join_count_p_value_does_not_depend_on_label_coding():
 
 
 def test_getis_ord_matches_esda_with_simulations_kept():
+    _require_spatial_stats_deps()
     from esda.getisord import G_Local
     from libpysal.weights import KNN
 
@@ -309,6 +320,7 @@ def test_isolated_group_warning_matches_per_group_slicing():
 
 
 def test_bivariate_moran_reports_skipped_pairs():
+    _require_spatial_stats_deps()
     adata = _autocorr_adata()
     params = SpatialStatisticsParameters(
         analysis_type="bivariate_moran",
@@ -352,6 +364,7 @@ def _lisa_adata(seed: int, n_genes: int) -> ad.AnnData:
 def test_local_moran_is_bit_identical_to_kept_simulations(
     monkeypatch, seed, n_genes, permutations, fdr
 ):
+    _require_spatial_stats_deps()
     import esda.moran
 
     params = SpatialStatisticsParameters(
@@ -383,14 +396,25 @@ def test_local_moran_is_bit_identical_to_kept_simulations(
 @pytest.mark.parametrize("alternative", [None, "two-sided", "greater", "folded"])
 @pytest.mark.parametrize("permutations", [99, 999])
 def test_exact_permutation_pvalues_match_esda_float64(alternative, permutations):
+    import inspect
+
+    _require_spatial_stats_deps()
     from esda.moran import Moran_Local
     from libpysal.weights import KNN
+
+    supports_alternative = (
+        "alternative" in inspect.signature(Moran_Local.__init__).parameters
+    )
+    if not supports_alternative and alternative is not None:
+        pytest.skip("esda < 2.10 Moran_Local does not take an alternative argument")
 
     rng = np.random.default_rng(permutations)
     coords = rng.uniform(0, 50, size=(300, 2))
     y = rng.poisson(2, 300) + coords[:, 0] / 20
     w = KNN.from_array(coords, k=6)
-    kwargs = {"permutations": permutations, "seed": 7, "alternative": alternative}
+    kwargs: dict = {"permutations": permutations, "seed": 7}
+    if supports_alternative:
+        kwargs["alternative"] = alternative
     kept = Moran_Local(y, w, **kwargs)
     light = Moran_Local(y, w, keep_simulations=False, **kwargs)
 

@@ -416,6 +416,8 @@ def test_export_shares_matrices_and_leaves_source_untouched(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     adata = _dynviz_rich_adata()
+    orig_obs_dtype = adata.obs["label"].dtype
+    orig_raw_dtype = adata.raw.var["kind"].dtype
 
     def _no_full_copy(self, *args, **kwargs):
         raise AssertionError("export must not deep-copy the dataset")
@@ -425,8 +427,10 @@ def test_export_shares_matrices_and_leaves_source_untouched(
     monkeypatch.undo()
 
     # Writing turns string columns into categoricals; that stays on the copy.
-    assert adata.obs["label"].dtype == object
-    assert adata.raw.var["kind"].dtype == object
+    assert adata.obs["label"].dtype == orig_obs_dtype
+    assert not isinstance(adata.obs["label"].dtype, pd.CategoricalDtype)
+    assert adata.raw.var["kind"].dtype == orig_raw_dtype
+    assert not isinstance(adata.raw.var["kind"].dtype, pd.CategoricalDtype)
     assert isinstance(adata.uns["nested"]["table"], pd.DataFrame)
 
     loaded = ad.read_h5ad(out)
@@ -441,9 +445,29 @@ def test_export_shares_matrices_and_leaves_source_untouched(
     assert str(loaded.obs["label"].dtype) == "category"
 
 
+def _assert_adata_roundtrip_equal(left: ad.AnnData, right: ad.AnnData) -> None:
+    np.testing.assert_array_equal(left.X, right.X)
+    pd.testing.assert_frame_equal(left.obs, right.obs)
+    pd.testing.assert_frame_equal(left.var, right.var)
+    for attr in ("layers", "obsm", "varm"):
+        lhs, rhs = getattr(left, attr), getattr(right, attr)
+        keys = {k for k in lhs if k is not None}
+        assert keys == {k for k in rhs if k is not None}
+        for k in keys:
+            np.testing.assert_array_equal(lhs[k], rhs[k])
+    for attr in ("obsp", "varp"):
+        lhs, rhs = getattr(left, attr), getattr(right, attr)
+        assert set(lhs) == set(rhs)
+        for k in lhs:
+            assert (lhs[k] != rhs[k]).nnz == 0
+    assert set(left.uns) == set(right.uns)
+    pd.testing.assert_frame_equal(
+        left.uns["nested"]["table"], right.uns["nested"]["table"]
+    )
+
+
 def test_export_reads_back_equal_to_the_full_copy_route(tmp_path: Path):
     import anndata
-    from anndata.tests.helpers import assert_equal
 
     adata = _dynviz_rich_adata()
     reference = adata.copy()
@@ -456,8 +480,9 @@ def test_export_reads_back_equal_to_the_full_copy_route(tmp_path: Path):
 
     expected = ad.read_h5ad(tmp_path / "reference.h5ad")
     loaded = ad.read_h5ad(out)
-    assert_equal(loaded, expected)
-    assert_equal(loaded.raw.to_adata(), expected.raw.to_adata())
+    _assert_adata_roundtrip_equal(loaded, expected)
+    np.testing.assert_array_equal(loaded.raw.X, expected.raw.X)
+    pd.testing.assert_frame_equal(loaded.raw.var, expected.raw.var)
 
 
 def test_export_writes_object_columns_anndata_cannot_store(tmp_path: Path):

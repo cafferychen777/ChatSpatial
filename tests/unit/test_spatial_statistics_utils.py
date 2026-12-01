@@ -307,7 +307,7 @@ def test_extract_result_summary_spatial_centrality_reports_cluster_and_global_me
 def test_get_optimal_n_jobs_respects_requested_and_auto_rules(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    monkeypatch.setattr("os.cpu_count", lambda: 8)
+    monkeypatch.setattr(ss, "allocated_cpu_count", lambda: 8)
     assert ss._get_optimal_n_jobs(500, requested_n_jobs=-1) == 8
     assert ss._get_optimal_n_jobs(500, requested_n_jobs=3) == 3
     assert ss._get_optimal_n_jobs(500, requested_n_jobs=None) == 1

@@ -137,6 +137,8 @@ def _obs_columns(adata: ad.AnnData, prefix_or_suffix: str) -> pd.DataFrame:
     ],
 )
 def test_local_statistic_permutations_replay(kwargs, marker):
+    pytest.importorskip("esda")
+    pytest.importorskip("libpysal")
     adata = _adata()
     first, result = _run(adata, 1, **kwargs)
     second, _ = _run(adata, 2, **kwargs)
@@ -150,6 +152,8 @@ def test_local_statistic_permutations_replay(kwargs, marker):
 
 
 def test_join_count_and_ripley_replay_and_leave_numpy_global_state():
+    pytest.importorskip("esda")
+    pytest.importorskip("libpysal")
     adata = _adata()
     np.random.seed(5)
     before = np.random.get_state()[1].copy()

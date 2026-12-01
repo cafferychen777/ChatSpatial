@@ -216,6 +216,8 @@ def test_compare_conditions_publishes_the_same_results(monkeypatch, cell_type_ke
 
 @pytest.mark.parametrize("method", ["pathway_ora", "pathway_gsea"])
 def test_enrichment_publishes_the_same_results(monkeypatch, method):
+    if method == "pathway_gsea":
+        pytest.importorskip("gseapy")
     gene_sets = {
         "UP": [f"G{i}" for i in range(10)],
         "OTHER": [f"G{i}" for i in range(20, 35)],

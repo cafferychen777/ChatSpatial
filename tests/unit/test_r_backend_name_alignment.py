@@ -374,7 +374,7 @@ def test_cellphonedb_real_numeric_barcodes_and_awkward_labels():
 
 
 def _with_missing_labels(adata: ad.AnnData) -> ad.AnnData:
-    labels = adata.obs["cell_type"].astype(object).to_numpy()
+    labels = adata.obs["cell_type"].astype(object).to_numpy().copy()
     labels[[0, 1]] = np.nan
     labels[2] = None
     labels[3] = ""

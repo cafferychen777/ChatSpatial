@@ -2544,7 +2544,10 @@ def test_expression_copy_matches_anndata_copy_without_raw_or_layers(
     workspace = sd._expression_copy(adata, mask)
     reference = adata[:, mask].copy() if use_mask else adata.copy()
 
-    assert workspace.raw is None and len(workspace.layers) == 0
+    assert (
+        workspace.raw is None
+        and {k for k in workspace.layers if k is not None} == set()
+    )
     X, X_ref = workspace.X, reference.X
     if sparse_x:
         assert sp.issparse(X) and (X != X_ref).nnz == 0

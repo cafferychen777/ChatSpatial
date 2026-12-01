@@ -556,9 +556,22 @@ def _install_fake_esda(monkeypatch: pytest.MonkeyPatch, recorded: dict) -> None:
             self.Zs = np.zeros(n)
             self.p_sim = np.full(n, 0.5)
 
+    class _FakeKNN:
+        @staticmethod
+        def from_array(coords, k=8):
+            return SimpleNamespace(
+                cardinalities={i: k for i in range(len(coords))}, transform="b"
+            )
+
     fakes = {
         "esda.moran": SimpleNamespace(Moran_Local=_MoranLocal),
         "esda.getisord": SimpleNamespace(G_Local=_GLocal),
+        "libpysal.weights": SimpleNamespace(
+            KNN=_FakeKNN,
+            W=lambda neighbors, weights: SimpleNamespace(
+                neighbors=neighbors, weights=weights
+            ),
+        ),
     }
 
     def _require_module(_name, module_name, *_a, **_k):

@@ -618,14 +618,16 @@ def test_integrate_multiple_samples_bbknn_dispatches_module_call(
     _install_classical_integration_mocks(monkeypatch, captured)
 
     fake_bbknn = ModuleType("bbknn")
-    fake_bbknn.bbknn = lambda adata, batch_key, neighbors_within_batch: captured.update(
-        {
-            "bbknn": {
-                "batch_key": batch_key,
-                "neighbors_within_batch": neighbors_within_batch,
-                "n_obs": adata.n_obs,
+    fake_bbknn.bbknn = (
+        lambda adata, batch_key, neighbors_within_batch, **_kwargs: captured.update(
+            {
+                "bbknn": {
+                    "batch_key": batch_key,
+                    "neighbors_within_batch": neighbors_within_batch,
+                    "n_obs": adata.n_obs,
+                }
             }
-        }
+        )
     )
     monkeypatch.setitem(__import__("sys").modules, "bbknn", fake_bbknn)
 
@@ -658,7 +660,9 @@ def test_integrate_multiple_samples_scanorama_wrapper_path_uses_x_scanorama(
     captured: dict[str, object] = {}
     _install_classical_integration_mocks(monkeypatch, captured)
 
-    def _scanorama_integrate(combined, key, basis, adjusted_basis, knn, sigma):
+    def _scanorama_integrate(
+        combined, key, basis, adjusted_basis, knn, sigma, **_kwargs
+    ):
         del key, basis
         captured["scanorama"] = {"knn": knn, "sigma": sigma}
         _set_obsm(
@@ -1016,7 +1020,7 @@ def test_integrate_multiple_samples_scanorama_raw_fallback_path(
 
     fake_scanorama = ModuleType("scanorama")
 
-    def _integrate(datasets, genes_list, dimred=100, knn=20, sigma=15):
+    def _integrate(datasets, genes_list, dimred=100, knn=20, sigma=15, **_kwargs):
         captured["scanorama"] = {"dimred": dimred, "knn": knn, "sigma": sigma}
         return (
             [np.zeros((ds.shape[0], 3), dtype=np.float32) for ds in datasets],

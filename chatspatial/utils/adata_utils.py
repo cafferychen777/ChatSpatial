@@ -489,8 +489,10 @@ def shallow_copy_adata(adata: "ad.AnnData") -> "ad.AnnData":
 
     # Share layers arrays (direct assignment shares memory)
     # NOTE: adata.layers.copy() does deep copy! Must assign individually.
+    # AnnData 0.13+ exposes None as a virtual alias for X in layers iteration.
     for key in adata.layers:
-        adata_new.layers[key] = adata.layers[key]
+        if key is not None:
+            adata_new.layers[key] = adata.layers[key]
 
     # Share raw if present
     if adata.raw is not None:
@@ -526,7 +528,7 @@ def annotation_candidate(adata: "ad.AnnData") -> "ad.AnnData":
         varm=dict(adata.varm.items()),
         obsp=dict(adata.obsp.items()),
         varp=dict(adata.varp.items()),
-        layers=dict(adata.layers.items()),
+        layers={k: v for k, v in adata.layers.items() if k is not None},
     )
     if adata.raw is not None:
         candidate._raw = ad.Raw(

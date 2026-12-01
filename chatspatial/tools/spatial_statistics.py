@@ -1963,10 +1963,11 @@ def _analyze_local_join_count(
             # Create binary indicator: 1 if cell is this category, 0 otherwise
             y = (adata.obs[cluster_key] == category).astype(int).values
 
-            # Compute Local Join Count statistics
-            ljc = join_counts_local.Join_Counts_Local(
-                connectivity=w, seed=_ANALYSIS_SEEDS["local_join_count"]
-            ).fit(y)
+            # Compute Local Join Count statistics (also seed NumPy global RNG for esda < 2.10)
+            with _seeded_numpy_global_rng(_ANALYSIS_SEEDS["local_join_count"]):
+                ljc = join_counts_local.Join_Counts_Local(
+                    connectivity=w, seed=_ANALYSIS_SEEDS["local_join_count"]
+                ).fit(y)
 
             # Collect results (don't assign to obs yet - avoids fragmentation)
             obs_updates[f"ljc_{category}"] = ljc.LJC

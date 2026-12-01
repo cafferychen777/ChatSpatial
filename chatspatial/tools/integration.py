@@ -532,11 +532,21 @@ def _batch_contiguous_order(batches: pd.Series) -> np.ndarray | None:
     return np.argsort(codes, kind="stable")
 
 
+def _use_exact_knn_on_intel_macos() -> bool:
+    """Whether to bypass annoy's broken x86_64 Clang AVX512 build on Intel macOS."""
+    import platform
+    import sys
+
+    return sys.platform == "darwin" and platform.machine() == "x86_64"
+
+
 def _integrate_scanorama(
     combined: ad.AnnData, batch_key: str, n_pcs: int, *, knn: int, sigma: float
 ) -> None:
     """Apply the Scanpy wrapper or its row-order-preserving raw fallback."""
     scanorama = require("scanorama", feature="Scanorama integration")
+    exact_knn = _use_exact_knn_on_intel_macos()
+    approx_kwargs: dict[str, bool] = {"approx": False} if exact_knn else {}
     try:
         import scanpy.external as sce
 
@@ -550,6 +560,7 @@ def _integrate_scanorama(
                     adjusted_basis="X_scanorama",
                     knn=knn,
                     sigma=sigma,
+                    **approx_kwargs,
                 )
             else:
                 # The wrapper requires each batch's cells to be stored
@@ -569,6 +580,7 @@ def _integrate_scanorama(
                     adjusted_basis="X_scanorama",
                     knn=knn,
                     sigma=sigma,
+                    **approx_kwargs,
                 )
                 restored = np.empty_like(grouped.obsm["X_scanorama"])
                 restored[order] = grouped.obsm["X_scanorama"]
@@ -581,7 +593,12 @@ def _integrate_scanorama(
             datasets = [combined[index].X for index in batch_indices]
             genes = [combined[index].var_names.tolist() for index in batch_indices]
             integrated, _ = scanorama.integrate(
-                datasets, genes, dimred=n_pcs, knn=knn, sigma=sigma
+                datasets,
+                genes,
+                dimred=n_pcs,
+                knn=knn,
+                sigma=sigma,
+                **approx_kwargs,
             )
             combined.obsm["X_scanorama"] = _reassemble_scanorama_embeddings(
                 batch_indices, integrated, combined.n_obs
@@ -620,10 +637,14 @@ def _apply_classical_batch_correction(
         _integrate_harmony(combined, batch_key, theta=settings["theta"])
     elif method == "bbknn":
         bbknn = require("bbknn", feature="BBKNN integration")
+        bbknn_kwargs: dict[str, str] = (
+            {"computation": "cKDTree"} if _use_exact_knn_on_intel_macos() else {}
+        )
         bbknn.bbknn(
             combined,
             batch_key=batch_key,
             neighbors_within_batch=settings["neighbors_within_batch"],
+            **bbknn_kwargs,
         )
     elif method == "scanorama":
         _integrate_scanorama(

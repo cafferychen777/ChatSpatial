@@ -187,7 +187,8 @@ def _prepare_export_adata(
         (export_adata_obj.varp, adata.varp),
     ):
         for key in source:
-            target[key] = source[key]
+            if key is not None:
+                target[key] = source[key]
     if adata.raw is not None:
         export_adata_obj.raw = ad.AnnData(
             X=adata.raw.X,
