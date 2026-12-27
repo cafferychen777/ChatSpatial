@@ -17,6 +17,9 @@
 
 </div>
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-cafferychen777-chatspatial-7f04a639/badge.svg)](https://www.tensorblock.co/mcp/servers/github-cafferychen777-chatspatial-7f04a639)
+
+
 <p align="center">
   <img src="assets/images/overview.jpg" alt="ChatSpatial Overview" width="900">
 </p>
